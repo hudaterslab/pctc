@@ -9187,24 +9187,18 @@ class FrameReader:
             "!", parser,
             "!", decoder
         ]
-        # 1) 디코딩 직후(GPU 디코더면 GPU 메모리에 있을 때) 초당 max_fps장만 남깁니다. max-rate는 버리기만 하고
-        #    같은 그림을 복제하지 않습니다. 버린 장은 크기 조절·내려받기를 하지 않습니다(1080p: CPU 29% → 16%).
+        # 1) 디코딩 직후 초당 max_fps장만 남깁니다. 버린 장은 크기 조절·변환을 하지 않습니다.
+        #    drop-only·max-rate는 GStreamer 1.20에서 프레임 속도 정보가 없는 카메라(Hanwha, framerate 0/1)면
+        #    assertion으로 죽어(4호기 11/27) 고정 속도로 맞춥니다. 카메라가 이보다 느리면 같은 그림을 복제합니다.
         if self.max_fps:
-            cmd.extend(["!", "videorate", "drop-only=true", f"max-rate={max(1, int(round(float(self.max_fps))))}"])
-        # 2) 크기 조절·NV12: GPU 디코더면 vaapipostproc(GPU), 아니면 CPU. videoconvert는 GPU 패딩 메모리를
-        #    파이썬이 읽기 좋은 촘촘한(Dense) NV12로 폅니다(스트라이드 찌그러짐 방지).
-        if decoder_kind == "vaapi":
-            cmd.extend([
-                "!", "vaapipostproc",
-                "!", f"video/x-raw,format=NV12,width={out_w},height={out_h}",
-                "!", "videoconvert"
-            ])
-        else:
-            cmd.extend([
-                "!", "videoconvert",
-                "!", "videoscale",
-                "!", f"video/x-raw,format=NV12,width={out_w},height={out_h}"
-            ])
+            cmd.extend(["!", "videorate", "!", f"video/x-raw,framerate={max(1, int(round(float(self.max_fps))))}/1"])
+        # 2) 크기 조절·NV12(CPU). vah264dec 출력을 vaapipostproc로 줄이면 1.20에서 0장이라(4호기 11/27) 쓰지 않습니다.
+        #    videoconvert는 디코더 출력을 파이썬이 읽기 좋은 촘촘한(Dense) NV12로 폅니다(스트라이드 찌그러짐 방지).
+        cmd.extend([
+            "!", "videoconvert",
+            "!", "videoscale",
+            "!", f"video/x-raw,format=NV12,width={out_w},height={out_h}"
+        ])
         # 3) 1장짜리 대기 칸: 파이썬이 늦게 읽으면 다 만든 오래된 그림 한 장을 통째로 버립니다. 대기 칸이 없으면
         #    파이프에 막힌 동안 디코더·네트워크 수신까지 멈추고, 그 사이 패킷이 버려져 그림이 깨집니다.
         cmd.extend([
@@ -9312,8 +9306,10 @@ class FrameReader:
                 if count >= 2:
                     self._gst_skip_until = time.time() + 300.0
                 reason = "first_frame_timeout" if no_first_frame.is_set() else "no_frame_before_exit"
+                if gst_stderr_thread is not None:
+                    gst_stderr_thread.join(timeout=0.5)
                 logger.warning(f"[CAM:{self.ip}] GStreamer에서 영상 프레임을 받지 못했습니다({reason}, 연속 {count}회). "
-                               f"다른 수신 방식으로 넘어갑니다.")
+                               f"다른 수신 방식으로 넘어갑니다. GStreamer 출력: {' | '.join(list(gst_stderr_lines)[-2:]) or '-'}")
                 return False
             return True
         except Exception as e:
