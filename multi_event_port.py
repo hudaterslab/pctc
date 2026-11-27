@@ -5661,7 +5661,8 @@ def yt_plc_target(plc, lane, cfg):
                 if row["trolley_mm"][0] <= plc["trolley_pos"] < row["trolley_mm"][1]), None)
     return {"cps_lane": lane, "trolley_lane": row and row["lane"], "locked": plc["spreader_twistLock"],
             "screen": row and row["screen"],
-            "size": "40ft" if plc["spreader_twinMode"] else f"{plc['spreader_length']}ft"}
+            # 트윈이면 PLC가 길이를 400으로 보냅니다. 모드를 바꿀 때 길이·트윈이 1~33초 어긋나 둘 중 하나만 봐도 트윈입니다(2호기 11/27).
+            "size": "40ft" if plc["spreader_twinMode"] or plc["spreader_length"] == 400 else f"{plc['spreader_length']}ft"}
 
 
 def yt_plc_over(target, chassis_box, axis, frame_size):
@@ -11232,8 +11233,8 @@ def plc_cps_problem(data):
     위치(mm)는 0점을 몰라(호이스트는 레일 아래로 내려가면 음수일 수 있음) 정수인지만 봅니다."""
     bad = [k for k in PLC_FLAG_KEYS if not isinstance(data.get(k), bool)]
     bad += [k for k in PLC_INT_KEYS if type(data.get(k)) is not int]   # bool도 int라서 type으로 봅니다
-    if not bad and data["spreader_length"] not in (20, 40, 45):
-        bad.append(f"spreader_length={data['spreader_length']}(20·40·45가 아님)")
+    if not bad and data["spreader_length"] not in (20, 40, 45, 400):   # 400 = 트윈(yt_plc_target)
+        bad.append(f"spreader_length={data['spreader_length']}(20·40·45·400(트윈)이 아님)")
     lane = data.get("lane")
     return ", ".join(bad) or None, None if type(lane) is int and lane >= 1 else f"lane={lane}"
 
