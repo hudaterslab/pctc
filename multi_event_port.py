@@ -5981,7 +5981,6 @@ class YTDischargeMonitor:
         self.frame_key = None
         self.snapshot = {"timestamp": None, "units": []}
         self._plc_note = None   # PLC·CPS 매칭 결과 로그(바뀔 때만)
-        self._stats = None      # 10초 통계([YT] stats)
 
     def update(self, fid, t, tracks, roi_poly=None, frame_size=None, plc=None, lane=None):
         """프레임 하나를 반영합니다. tracks는 topdown 트랙 [x1, y1, x2, y2, 추적 번호, 점수, 클래스] 배열(t_topdown),
@@ -5999,7 +5998,6 @@ class YTDischargeMonitor:
             chassis = [o for o in objects if o.name in cfg["empty_chassis_classes"]]
             containers = [o for o in objects if o.name in cfg["container_classes"]]
             spreaders = [o for o in objects if o.name in cfg["spreader_classes"]]
-            self._log_stats(t, len(containers))
             roi = polygon_contour(roi_poly if roi_poly is not None else []) if cfg["use_roi"] else None
             if roi is not None:
                 roi = roi.tolist()
@@ -6038,22 +6036,6 @@ class YTDischargeMonitor:
             self._log_plc(target)
             self.snapshot = {"timestamp": t, "units": [unit.view(t, cfg) for unit in self.units]}
             return self.snapshot
-
-    def _log_stats(self, t, n_containers):
-        """10초마다 topdown에서 컨테이너·탱크를 본 프레임 수를 남깁니다. 단말 녹화 스크립트(~/record.py)가 이 줄로
-        YT 카메라 작업 여부를 정합니다. 컨테이너·탱크를 한 번도 못 본 10초는 남기지 않습니다(콘 [CONE_NG] stats와 같음)."""
-        s = self._stats
-        if s is None or t < s["t0"]:
-            s = self._stats = {"t0": t, "n": 0, "seen": 0, "max": 0}
-        s["n"] += 1
-        s["seen"] += n_containers > 0
-        s["max"] = max(s["max"], n_containers)
-        if t - s["t0"] >= 10.0:
-            if s["seen"]:
-                logger.info(f"[YT] stats {self.name} frames={s['n']} container_frames={s['seen']} "
-                            f"max_containers={s['max']} units={len(self.units)} "
-                            f"armed={sum(unit.armed for unit in self.units)}")
-            self._stats = None
 
     def _log_plc(self, target):
         """PLC로 고른 YT가 바뀔 때 한 줄 남깁니다(plc_lanes 보정·오탐 분석용: 양하 때 CPS 차선 = 트롤리 차선이어야 맞음)."""
