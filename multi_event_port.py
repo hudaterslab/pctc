@@ -5815,6 +5815,9 @@ class _YTUnit:
         self.container_seen = None
         self.evaluation = None
         self.dev_since = None
+        self.drop = None          # PLC 낙하 위치 방식(plc_drop)에서 이 YT가 낙하 바닥면에 걸린 상태(check_drop)
+        self.drop_since = None
+        self.drop_logged = None   # "헤드를 못 봄" 로그를 남긴 창 번호(창마다 한 번)
         # PLC·CPS로 본 이 YT: None(영상만) 또는 {"over": 잠근 컨테이너가 이 YT 위(yt_plc_over), "size", "cps_lane",
         # "trolley_lane"}. YTDischargeMonitor.update가 프레임마다 정합니다.
         self.plc = None
@@ -5871,6 +5874,7 @@ class _YTUnit:
         self.container_seen = None
         self.evaluation = None
         self.dev_since = None
+        self.drop = self.drop_since = None
 
     def observe(self, head, chassis, t, cfg, hint, gantry=False):
         """이번 프레임의 헤드·샤시를 반영합니다(둘 중 하나는 None일 수 있음). gantry는 PLC로 본 갠트리 이동 중(최근 5초)."""
@@ -6020,6 +6024,38 @@ class _YTUnit:
             self.evaluation = None
             self.dev_since = None
 
+    def check_drop(self, drop, t):
+        """PLC 낙하 위치 방식(plc_drop, 11/28): 창이 열린 동안 짐이 내려앉을 바닥면 F(drop["box"])에 걸린 시간을 셉니다.
+        이번 정차에서 헤드를 봤으면 헤드 상자가 F에 min_ioa 넘게 들어감(head_under_load). 지금 짐에 가려졌으면 마지막으로 본
+        헤드 상자를 씁니다. 가로로 비켜 내리는 건 정상 작업이라 헤드가 F 밖이면 안 셉니다. 헤드를 못 봤으면 F가 샤시 앞뒤 끝
+        밖으로 overhang_px 넘게 나감(head_unseen_overhang: 안 보이는 헤드가 그 끝에 있을 수 있음)."""
+        self.container = self.container_seen = self.evaluation = self.dev_since = None   # 이 방식에서는 컨테이너 이탈을 안 셈
+        hit = None
+        if drop["open"]:
+            F = drop["box"]
+            if self.head is not None and self.head_seen >= self.stop_since:
+                box = self.head.box
+                ioa = _yt_intersection(box, F) / max(1.0, _yt_box_area(box))
+                if ioa >= drop["min_ioa"]:
+                    hit = {"reason": "head_under_load", "box": list(box), "ioa": round(ioa, 3),
+                           "source": "current" if self.head_seen == t else "remembered"}
+            elif _yt_intersection(self.chassis_box, F) > 0:
+                # shortcut: 세로 차선(226)만 봅니다(F와 같음). 가로 차선 카메라에 쓰려면 x 끝으로 바꿉니다.
+                over = max(self.chassis_box[1] - F[1], F[3] - self.chassis_box[3])
+                if self.drop_logged != drop["carry"]:
+                    self.drop_logged = drop["carry"]
+                    logger.info(f"[YT] {self.name} YT{self.uid} 낙하 위치가 샤시에 걸리는데 헤드를 못 봐 헤드압착 판정 못 함: "
+                                f"짐이 샤시 끝 밖으로 {over:.0f}px 나가는지로 봄(기준 {drop['overhang_px']:.0f}px)")
+                if over >= drop["overhang_px"]:
+                    hit = {"reason": "head_unseen_overhang", "box": list(self.chassis_box), "overhang_px": round(over, 1),
+                           "source": "unseen"}
+        if hit is None:
+            self.drop = self.drop_since = None
+            return
+        self.drop_since = t if self.drop_since is None else self.drop_since
+        hit["sec"] = round(t - self.drop_since, 2)
+        self.drop = hit
+
     def evaluate(self, obj, size, cfg):
         """컨테이너 중심을 하락 예측 지점으로 보고, 규격 길이만큼의 바닥면이 적재영역 안인지 봅니다.
 
@@ -6085,7 +6121,7 @@ class _YTUnit:
             "load_area": self.load_area(cfg),
             "container": container, "evaluation": copy.deepcopy(self.evaluation),
             "deviation_sec": round(deviation_sec, 2), "deviation_hold_sec": cfg["deviation_hold_sec"],
-            "plc": copy.deepcopy(self.plc),
+            "plc": copy.deepcopy(self.plc), "drop": copy.deepcopy(self.drop),
         }
 
 
@@ -6105,6 +6141,18 @@ class YTDischargeMonitor:
         # 가상 샤시 값(virtual_chassis). 헤드+샤시 짝을 볼 때마다 그 짝으로 바꿉니다(_learn_chassis).
         self.hint = dict(self.config["virtual_chassis"])
         self.gantry_at = None   # PLC gantry_cmd가 마지막으로 true였던 시각
+        # PLC 낙하 위치 방식(카메라 설정 yt_head_crush.plc_drop, 226 보정값이라 코드 기본값 없음, _plc_drop). 값이 빠지면 안 씀.
+        drop_cfg = self.config.get("plc_drop")
+        missing = [k for k in ("ref_w", "ref_h", "land_t0", "land_x0", "land_q", "land_y", "width_px", "len_px",
+                               "lock_lift", "t_still", "t_still_sec", "hold_sec", "min_ioa", "hds_margin_w", "hds_margin_l")
+                   if k not in (drop_cfg or {})]
+        self.drop_cfg = drop_cfg if drop_cfg and not missing else None
+        if drop_cfg and missing:
+            logger.warning(f"[YT] {name} plc_drop에 {', '.join(missing)} 값이 없어 PLC 낙하 위치 판정을 안 씀(컨테이너 추적으로 판정)")
+        self._lock_prev, self._lock_h, self._lifted = None, None, False
+        self._plc_hist = deque()   # (시각, trolley_pos, hoist_pos), t_still_sec 동안
+        self._drop_open = False
+        self.carry = 0             # 낙하 위치 창이 열린 횟수
 
     def update(self, fid, t, tracks, roi_poly=None, frame_size=None, plc=None, lane=None):
         """프레임 하나를 반영합니다. tracks는 topdown 트랙 [x1, y1, x2, y2, 추적 번호, 점수, 클래스] 배열(t_topdown),
@@ -6163,12 +6211,15 @@ class YTDischargeMonitor:
                 matched.add(unit.uid)
                 unit.observe(None, ch, t, cfg, self.hint)
             target = yt_plc_target(plc, lane, cfg) if frame_size else None
+            drop = self._plc_drop(t, plc, frame_size)
             for unit in self.units:
                 unit.update_arming(t, cfg)
                 unit.plc = None if target is None else {
                     "over": yt_plc_over(target, unit.chassis_box, unit.axis, frame_size), "size": target["size"],
                     "cps_lane": target["cps_lane"], "trolley_lane": target["trolley_lane"]}
-                if unit.armed:
+                if unit.armed and drop is not None:
+                    unit.check_drop(drop, t)
+                elif unit.armed:
                     unit.track_container(containers, spreaders, t, cfg)
                     unit.keep_alive(heads + chassis + containers + spreaders + vehicles, t, cfg)
             for unit in self.units:
@@ -6178,8 +6229,73 @@ class YTDischargeMonitor:
                     unit.log_restart(t, cfg, f"{what} {gone:.1f}초 동안 안 보임(기준 {cfg['release_sec']:g}초)")
             self.units = [unit for unit in self.units if t - unit.last_seen <= cfg["release_sec"]]
             self._log_plc(target)
-            self.snapshot = {"timestamp": t, "units": [unit.view(t, cfg) for unit in self.units]}
+            self.snapshot = {"timestamp": t, "units": [unit.view(t, cfg) for unit in self.units], "drop": drop}
             return self.snapshot
+
+    def _plc_drop(self, t, plc, frame_size):
+        """PLC 낙하 위치 방식(plc_drop, 226 11/28): 짐(스프레더)이 내려앉을 바닥면 F를 트롤리 위치·스프레더 길이로 정합니다.
+        226 모델은 매달린 컨테이너를 못 잡아서 컨테이너 상자 대신 이것으로 헤드압착·위험구역을 봅니다.
+        F는 컨테이너 위·운전석 지붕 높이(보정한 높이)에서 가운데 x = land_x0 + land_q × (T − land_t0), y = land_y,
+        차선 방향 길이 len_px[스프레더 길이](트윈·400이면 "400"), 폭 width_px입니다(ref_w × ref_h 화면 기준 → 실제 화면으로 늘림).
+        창(open)은 트롤리가 t_still_sec 동안 t_still 안에서 서 있고 F 가운데가 화면 안이며 다음 중 하나일 때 열립니다.
+          carry: 잠근 뒤 hoist_pos가 lock_lift 넘게 줄었음(들어 올림, 풀 때까지 유지). 위치값만 씁니다(*_cmd 안 씀).
+          loading: 안 잠김·착지 안 함이고 빈 스프레더가 내려옴(hoist_pos가 t_still_sec 동안 descend_min 넘게 늘었거나
+            land_h에서 near_landing 안). 서 있는 스프레더(226 대기 T 2385, H 1500)는 안 엽니다.
+        방식을 못 쓰면(plc_drop 없음·PLC 없음) None이고, 그때는 컨테이너 추적 방식으로 판정합니다(4호기)."""
+        pd = self.drop_cfg
+        if pd is None or plc is None or frame_size is None:
+            self._lock_prev, self._lock_h, self._lifted, self._drop_open = None, None, False, False
+            self._plc_hist.clear()
+            return None
+        T, H = plc["trolley_pos"], plc["hoist_pos"]
+        locked = plc["spreader_twistLock"] is True
+        if not locked:
+            self._lock_h, self._lifted = None, False
+        elif self._lock_prev is False:
+            # 잠긴 순간의 높이. 앱을 켠 뒤·PLC가 끊겼다 돌아왔을 때 이미 잠겨 있으면 이번 운반은 안 봅니다.
+            self._lock_h = H
+        if self._lock_h is not None and self._lock_h - H >= pd["lock_lift"]:
+            self._lifted = True
+        self._lock_prev = locked
+        hist, span = self._plc_hist, float(pd["t_still_sec"])
+        hist.append((t, T, H))
+        while len(hist) > 1 and hist[1][0] <= t - span:
+            hist.popleft()
+        full = hist[0][0] <= t - span
+        still = full and max(s[1] for s in hist) - min(s[1] for s in hist) <= pd["t_still"]
+        descending = full and H - hist[0][2] >= pd.get("descend_min", 50)
+        near = "land_h" in pd and abs(H - pd["land_h"]) <= pd.get("near_landing", 400)
+        if self._lifted:
+            kind = "carry"
+        elif not locked and plc["spreader_landPin"] is not True and (descending or near):
+            kind = "loading"
+        else:
+            kind = None
+        key = "400" if plc["spreader_twinMode"] or plc["spreader_length"] == 400 else str(plc["spreader_length"])
+        length = pd["len_px"].get(key)
+        sx, sy = frame_size[0] / pd["ref_w"], frame_size[1] / pd["ref_h"]
+        cx, cy = (pd["land_x0"] + pd["land_q"] * (T - pd["land_t0"])) * sx, pd["land_y"] * sy
+        box = zone = None
+        if length is not None:
+            # shortcut: 세로 차선(226, 트롤리가 x로 움직임)만 됩니다. 가로 차선 카메라는 가운데 식부터 y로 바꿔야 합니다.
+            half_l, half_w = length * sy / 2.0, pd["width_px"] * sx / 2.0
+            box = [cx - half_w, cy - half_l, cx + half_w, cy + half_l]
+            zone = _yt_expand(box, pd["hds_margin_w"] * pd["width_px"] * sx, pd["hds_margin_l"] * length * sy)
+        open_ = kind is not None and still and box is not None and 0 <= cx < frame_size[0]
+        if open_ != self._drop_open:
+            self._drop_open = open_
+            self.carry += 1 if open_ else 0
+            what = {"carry": "잠근 짐 운반", "loading": "빈 스프레더 내려옴(적하)", None: "운반·내려옴 아님"}[kind]
+            logger.info(f"[YT] plc {self.name} 낙하 위치 {'열림' if open_ else '닫힘'}({what}): T={T} H={H} "
+                        f"lock_H={self._lock_h} 잠김 {locked} 착지 {plc['spreader_landPin']} 트롤리 정지 {still} 길이 {key} "
+                        f"F={[round(v) for v in box] if box else None}")
+        return {"open": open_, "kind": kind, "box": box, "hds_zone": zone, "carry": self.carry,
+                "size": "40ft twin" if key == "400" else f"{key}ft",
+                "hold_sec": float(pd["hold_sec"]), "min_ioa": float(pd["min_ioa"]),
+                # 헤드를 못 본 YT: F가 샤시 끝 밖으로 이만큼 넘게 나가면 알람(기본 스프레더 길이 F의 10%)
+                "overhang_px": float(pd["overhang_px"]) * sy if "overhang_px" in pd else 0.1 * (length or 0.0) * sy,
+                "T": T, "H": H, "lock_H": self._lock_h, "spreader_length": plc["spreader_length"],
+                "twin": plc["spreader_twinMode"]}
 
     def _log_stats(self, t, containers):
         """topdown에서 본 컨테이너·탱크를 10초씩 모아, 하나라도 봤으면 한 줄 남깁니다(11/27).
@@ -6269,7 +6385,31 @@ class YTHeadCrushDetector(_YTDetectorBase):
         snapshot = kwargs.get('yt_snapshot') or {}
         hold = float(self.config["deviation_hold_sec"])
         triggered = []
+        drop = snapshot.get("drop")
         for unit in snapshot.get("units", []):
+            hit = unit["drop"]
+            if drop is not None and hit is not None and unit["armed"] and hit["sec"] >= drop["hold_sec"]:
+                # PLC 낙하 위치 방식(plc_drop, 11/28): 내려앉을 바닥면에 헤드가 들어감 / 헤드를 못 봤는데 짐이 샤시 끝 밖으로 나감
+                alarm = _yt_event_object(unit["head_label"], hit["box"], unit["head_score"], unit["head_tid"],
+                                         unit["head_class_id"])
+                triggered.append({
+                    'tid': alarm['tid'],
+                    'bbox': [float(v) for v in hit["box"]],
+                    'frame': frame.copy() if frame is not None else None,
+                    'fid': fid,
+                    'privacy_tracks': kwargs.get('privacy_tracks', []),
+                    'privacy_fid': fid,
+                    'objects': [alarm],
+                    'decision_trace': {
+                        'detector': 'YTHeadCrushDetector', 'reason': hit["reason"], 'direction': hit["reason"],
+                        'unit': unit["uid"], 'cycle': unit["cycle"], 'window': drop["kind"], 'hit': hit,
+                        'hold_sec': drop["hold_sec"], 'min_ioa': drop["min_ioa"], 'overhang_px': drop["overhang_px"],
+                        'footprint': drop["box"], 'trolley_pos': drop["T"], 'hoist_pos': drop["H"],
+                        'lock_hoist_pos': drop["lock_H"], 'spreader_length': drop["spreader_length"],
+                        'spreader_twin': drop["twin"], 'chassis_box': unit["chassis_box"], 'plc': unit["plc"],
+                    },
+                })
+                continue
             container, evaluation = unit["container"], unit["evaluation"]
             if not unit["armed"] or container is None or not evaluation or not evaluation["deviated"]:
                 continue
@@ -6318,6 +6458,12 @@ class YTZonePersonDetector(_YTDetectorBase):
     def danger_zones(self, snapshot):
         """감시 중인 YT마다 (YT 상태, 위험구역 [x1, y1, x2, y2]). 화면(Camera.draw)도 이 구역을 그립니다.
         PLC·CPS를 쓸 수 있으면 잠근 컨테이너가 그 YT 위에 매달려 있는 동안(unit["plc"]["over"])만 구역을 켭니다."""
+        drop = snapshot.get("drop")
+        if drop is not None:
+            # PLC 낙하 위치 방식(plc_drop, 11/28): YT와 관계없이 낙하 바닥면 F를 hds_margin만큼 넓힌 구역, 창이 열린 동안만
+            where = {"uid": None, "cycle": drop["carry"], "chassis_box": drop["box"],
+                     "plc": {k: drop[k] for k in ("kind", "T", "H", "lock_H", "spreader_length", "twin", "box")}}
+            return [(where, drop["hds_zone"])] if drop["open"] else []
         ratio = float(self.config["danger_zone_width_ratio"])
         return [(unit, yt_danger_zone(unit["chassis_box"], unit["axis"], ratio))
                 for unit in snapshot.get("units", [])
@@ -6427,6 +6573,11 @@ def yt_draw_overlay(image, snapshot, scale=(1.0, 1.0), ui=1.0):
             else:
                 status += " | ALIGNED"
         label(status, unit["load_area"], (0, 0, 255), 0.45)
+    drop = snapshot.get("drop")
+    if drop is not None and drop["open"]:
+        # PLC 낙하 바닥면(plc_drop, 자홍). 위험구역(노랑)은 Camera.draw가 danger_zones로 그립니다.
+        rect(drop["box"], (255, 0, 255), 2)
+        label(f"DROP {drop['size']}", drop["box"], (255, 0, 255), 0.45)
     return image
 # ============================================================================
 # [YT 헤드압착 모듈 끝]
