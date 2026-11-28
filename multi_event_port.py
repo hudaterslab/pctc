@@ -6248,10 +6248,11 @@ class YTDischargeMonitor:
         창(open)은 트롤리가 t_still_sec 동안 t_still 안에서 서 있고 F 가운데가 화면 안이며 다음 중 하나일 때 열립니다.
           carry: 잠근 뒤 hoist_pos가 lock_lift 넘게 줄었음(들어 올림, 풀 때까지 유지). 위치값만 씁니다(*_cmd 안 씀).
             approach_h가 있고 plc_lanes가 있으면(11/28: H 2000을 지날 때 51/53번 트롤리가 아직 움직임) 차선으로 판단합니다.
-              다가옴(approach) = H ≥ approach_h, 가장 가까운 차선 가운데(plc_lanes 트롤리 범위의 가운데)가 snap_t 안,
-              직전에 다른 값이었던 T보다 그 가운데에 멀어지지 않음.
+              다가옴(approach) = H ≥ approach_h, 호이스트가 내려오는 중(descending), 가장 가까운 차선 가운데(plc_lanes
+              트롤리 범위의 가운데)가 snap_t 안, 직전에 다른 값이었던 T보다 그 가운데에 멀어지지 않음.
               T가 차선 범위 안: 서 있거나 다가오면 열고 실제 T로 그림. 범위 밖이지만 snap_t 안: 다가오거나
-              (서 있고 H ≥ approach_h)면 열고 그 차선 가운데로 그림. 어느 차선 가운데와도 snap_t 넘게 멀면 안 엶.
+              (서 있고 H ≥ approach_h이고 내려오는 중)이면 열고 그 차선 가운데로 그림. 어느 차선 가운데와도 snap_t 넘게
+              멀면 안 엶.
             approach_h나 plc_lanes가 없으면 서 있을 때만 실제 T로 엽니다(a5b7fe9와 같음).
           loading: 안 잠김·착지 안 함이고 빈 스프레더가 내려옴(hoist_pos가 t_still_sec 동안 descend_min 넘게 늘었거나
             land_h에서 near_landing 안이면서 올라가는 중이 아님). 서 있는 스프레더(226 대기 T 2385, H 1500)는 안 엽니다.
@@ -6297,13 +6298,15 @@ class YTDischargeMonitor:
             # 속도로 설 자리를 예측하지 않고(PLC 1초 간격이라 위치값보다 나쁨) 가장 가까운 차선 가운데로 붙입니다.
             centre = min(((r["trolley_mm"][0] + r["trolley_mm"][1]) / 2.0 for r in lanes), key=lambda c: abs(T - c))
             high, snap = H >= pd["approach_h"], abs(T - centre) <= pd.get("snap_t", 335)
-            approach = high and snap and self._t_prev is not None and abs(T - centre) <= abs(self._t_prev - centre)
+            # 호이스트가 내려오는 중(descending)이어야 합니다: 운반 높이(226 H 2000)로 차선을 지나가면 안 엶(11/28 12:58 20ft).
+            approach = (high and descending and snap and self._t_prev is not None
+                        and abs(T - centre) <= abs(self._t_prev - centre))
             if any(r["trolley_mm"][0] <= T < r["trolley_mm"][1] for r in lanes):
                 gate = still or approach   # 차선 범위 안: 실제 T로 그림
             elif snap:
                 # 차선 범위 밖·가까운 차선 가운데가 snap_t 안: 서 있어도 그 가운데로 그림
                 # (차선 사이에서 잠깐 멈춘 트롤리의 실제 T로 그리면 옆 차선 헤드가 걸림, 11/28 K1 T 3492)
-                t_drop, gate = centre, approach or (still and high)
+                t_drop, gate = centre, approach or (still and high and descending)
             else:
                 gate = False   # 어느 차선과도 멀면 서 있어도 안 엶
         key = "400" if plc["spreader_twinMode"] or plc["spreader_length"] == 400 else str(plc["spreader_length"])
