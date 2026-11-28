@@ -487,7 +487,8 @@ def load_system_config():
             "PLATE": {"plate": 0.1},
             "TOPDOWN": {name: 0.25 for name in TOPDOWN_CLASS_NAMES},
             "HANJIN_V2": {"person": 0.5, "signalman": 0.5},
-            "HELMET": {"helmet": 0.85, "no_helmet": 0.85},   # hai 현장 값
+            # 머리 크롭에서 점수 중앙값이 0.83이라 hai 값 0.85면 절반이 빠지고, 0.25면 모자 쓴 사람(0.28)이 들어옵니다(11/28 PL64 시험).
+            "HELMET": {"helmet": 0.5, "no_helmet": 0.5},
             "SIDE": {"container": 0.25, "tank": 0.25, "spreader": 0.25, "person": 0.5, "YT_HEADER": 0.25},
             "CONE": {"cone": 0.01},
             "CONTAINER_OCR_DET": {"BIC": 0.25, "TYPE": 0.25}
@@ -5416,6 +5417,32 @@ def hanjin_persons_as_topdown(rows):
     return det
 
 
+def helmet_on_person_crops(model, fr, src, persons, side=640, max_crops=3):
+    """안전모 모델을 사람 머리 둘레의 원본 해상도 side×side 크롭에서 돌리고 fr 좌표 검출 [x1, y1, x2, y2, 점수, 클래스]로 돌려줍니다(11/28).
+    전체 프레임(640)에서는 측면 카메라 머리가 약 9px라 못 찾고, 원본 1:1 크롭이면 약 26px로 찾습니다(PL64 시험: 46 사람-프레임 중
+    전체 0, 크롭 25). persons: fr 좌표 사람 검출. 사람이 없으면 돌리지 않고, 앞 크롭 가운데 가까이 있는 사람은 그 크롭으로 봅니다.
+    src(원본)가 없으면 fr에서 자릅니다."""
+    if persons is None or len(persons) == 0:
+        return np.empty((0, 6))
+    src = fr if src is None else src
+    k = src.shape[1] / fr.shape[1]
+    out, done = [], []
+    for p in sorted(persons, key=lambda p: -p[4])[:max_crops]:
+        cx, cy = (p[0] + p[2]) / 2 * k, (p[1] + 0.15 * (p[3] - p[1])) * k   # 머리 쪽(사람 위 15%)
+        if any(abs(cx - x) < side * 0.35 and abs(cy - y) < side * 0.35 for x, y in done):
+            continue
+        x0 = int(np.clip(cx - side / 2, 0, max(0, src.shape[1] - side)))
+        y0 = int(np.clip(cy - side / 2, 0, max(0, src.shape[0] - side)))
+        d = detection_array(model.infer(src[y0:y0 + side, x0:x0 + side]))
+        if len(d):
+            d = d.copy()
+            d[:, [0, 2]] = (d[:, [0, 2]] + x0) / k
+            d[:, [1, 3]] = (d[:, [1, 3]] + y0) / k
+            out.append(d)
+        done.append((cx, cy))
+    return np.vstack(out) if out else np.empty((0, 6))
+
+
 def format_ai_fps_log(cam):
     """카메라 AI FPS 로그 한 줄. 메인 루프가 CURRENT_FPS_LOG_INTERVAL_SEC(기본 60초)마다 카메라별로 남깁니다.
     ai_fps는 초당 추론·이벤트 판정 횟수(Camera.current_fps, 화면의 AI FPS와 같음)입니다."""
@@ -6497,6 +6524,9 @@ class NoHelmetDetector(BaseEventDetector):
     trigger_total_sec가 되면 한 번 냅니다. 그때 머리 크롭 색이 주황·노랑 안전모 색이면 내지 않고 그 사람을 더 보지 않습니다
     (hai 현장에서 그런 안전모를 미착용으로 잘못 봄). ROI가 있으면 발과 머리가 ROI 안일 때만 봅니다."""
     gui_name = "NO-HELMET"
+    # 크레인 측면 카메라는 사람이 멀어 640 추론 프레임에서 머리가 약 9px라 안전모 모델이 못 찾습니다(11/28 시험).
+    # 원본(1920)을 받아 사람 머리 둘레를 원본 해상도로 잘라 봅니다(helmet_on_person_crops). 추론 프레임 크기는 그대로입니다.
+    stream_max_width = 1920
     PERSON_ID = TOPDOWN_CLASS_NAMES.index("PERSON")
     NO_HELMET_ID = HELMET_CLASS_NAMES.index("no_helmet")
 
@@ -12106,7 +12136,7 @@ def main():
     run_output_retention_cleanup(output_retention_days)
 
 
-    def run_camera_inference(cam, fr):
+    def run_camera_inference(cam, fr, source_fr=None):
         """카메라에 설정된 이벤트가 쓰는 모델만 추론합니다. 과속: 메인 모델 V2, Backreach·YT: topdown.
         topdown 검출은 topdown 이벤트가 없는 카메라(또는 모델을 못 올렸을 때) None입니다."""
         d_main_res = np.empty((0, 6))
@@ -12129,11 +12159,12 @@ def main():
                     cam.last_topdown_res = hanjin_persons_as_topdown(model.infer(fr))
                 else:
                     cam.last_topdown_res = detection_array(model.infer(fr))
-                # 안전모 머리는 사람과 같은 프레임에서 찾습니다(다른 프레임이면 움직이는 사람과 머리가 어긋남).
+                # 안전모 머리는 사람과 같은 프레임(같은 프레임의 원본 source_fr)에서 사람 머리 둘레만 잘라 찾습니다.
                 # 같은 워커 스레드에서 바로 run_logic이 읽습니다(last_topdown_res와 같음).
                 if NO_HELMET_EVENT in cam.events:
                     helmet = event_models.get(HELMET_MODEL)
-                    cam.last_helmet_res = detection_array(helmet.infer(fr)) if helmet is not None else None
+                    cam.last_helmet_res = helmet_on_person_crops(helmet, fr, source_fr, cam.last_topdown_res) \
+                        if helmet is not None else None
                 # 새로 추론한 검출의 스프레더로 Backreach 감시 ON·OFF를 정합니다(다시 쓰는 검출은 세지 않음).
                 cam.update_backreach_gate(cam.last_topdown_res)
             d_topdown = cam.last_topdown_res
@@ -12194,7 +12225,7 @@ def main():
 
                 try:
                     # 추론과 로직을 한 워커에서 순차 처리하여 스레드 통신 오버헤드 제거
-                    d_main_res, d_topdown = run_camera_inference(self.cam, fr)
+                    d_main_res, d_topdown = run_camera_inference(self.cam, fr, source_fr)
                     t_main, t_topdown, alarms, new_events = self.cam.run_logic(fr, fid, d_main_res, d_topdown)
                     infer_meta = self.cam.build_inference_log(fid, fr, d_main_res, d_topdown, t_main, t_topdown, alarms, new_events)
                     # 수신기의 프레임 메타(받은 시각, 과속 수신기는 PTS)를 덧붙입니다.
@@ -12286,7 +12317,9 @@ def main():
                 fr, fid, connected, source_fr = worker.cam.process_frame(include_source=True)
                 last_fid = last_processed_fids.get(worker.cam.ip, -1)
                 if fid != last_fid:
-                    worker.frame_buffer.put((fr, fid, connected, source_fr if is_gui_mode else None))
+                    # 원본은 GUI 화면용이고, 안전모 카메라는 머리 크롭에도 씁니다(helmet_on_person_crops).
+                    worker.frame_buffer.put((fr, fid, connected,
+                                             source_fr if is_gui_mode or NO_HELMET_EVENT in worker.cam.events else None))
                     last_processed_fids[worker.cam.ip] = fid
 
             # ---------------------------------------------------------
