@@ -424,7 +424,7 @@ def load_system_config():
             "backreach": {"enabled": True, "cooldown_sec": 600, "api_event_type": 12, "blur_face": True, "blur_plate": True,
                           "idle_infer_fps": 3.0, "spreader_on_sec": 3.0, "spreader_miss_frames": 3},
             # YT 헤드압착(관제 11)과 양하 중 위험구역 사람 진입(관제 10 QC_APRON_HDS). Backreach와 같은 topdown을 씁니다.
-            # 판단 기준값(정지 10초, 이탈 5초 등)은 YT_DEFAULT_CONFIG이고, 바꿀 값만 yt_head_crush에 적습니다(두 이벤트가 같이 씀).
+            # 판단 기준값(정지 5초, 이탈 5초 등)은 YT_DEFAULT_CONFIG이고, 바꿀 값만 yt_head_crush에 적습니다(두 이벤트가 같이 씀).
             # 사람 진입만 쓰는 값(person_hold_sec, 끊김 허용 프레임 person_miss_frames, 위험구역 가로 비율
             # danger_zone_width_ratio)은 yt_zone_person에 적습니다.
             # 헤드압착은 목숨과 연결되어 쿨다운이 50초이고, 위험이 이어지면 같은 컨테이너에도 다시 알람합니다
@@ -5582,7 +5582,7 @@ class BackreachDetector(BaseEventDetector):
 # [YT 헤드압착 모듈 시작] 항만 AI 이벤트 02 - YT 헤드압착 위험 감지
 # ----------------------------------------------------------------------------
 # 판단 순서 (협의안 v2 슬라이드 4·5):
-#   YT·샤시 인식 → YT 정지 + 빈 샤시 10초 → 양하 감시 시작 →
+#   YT·샤시 인식 → YT(헤드나 빈·반 샤시) 정지 5초 → 양하 감시 시작 →
 #   스프레더 결착 컨테이너 인식·규격(20ft/40ft) → 적재영역(빨강) 설정 →
 #   하락 예측 지점이 적재영역을 벗어난 상태가 5초 이상 → yt_head_crush (4번, 관제 11)
 #   감시 중 빈 샤시로 만든 위험구역(노랑)에 작업자 → yt_zone_person (5번, 관제 10)
@@ -5594,14 +5594,14 @@ class BackreachDetector(BaseEventDetector):
 #     topdown PERSON·VEHICLE·YT 상자로 합니다.
 #   - 감시 상태: 카메라마다 YTDischargeMonitor 하나(Camera.yt_monitor)를 프레임마다 한 번 갱신하고,
 #     두 이벤트는 그 결과(yt_snapshot)를 받아 판단만 합니다.
-#   - 감시 시작(정차·빈 샤시)은 영상으로만 합니다. PLC 값을 쓸 수 있으면(plc_cps.use_for_events) 컨테이너가
+#   - 감시 시작(정차)은 영상으로만 합니다. PLC 값을 쓸 수 있으면(plc_cps.use_for_events) 컨테이너가
 #     매달린 YT를 트롤리 위치로 골라(plc_lanes) 그 YT만 이탈 시간·위험구역 사람을 셉니다. CPS가 안내한 차선과 달라도
 #     셉니다(다른 차선에 내리는 것은 괜찮고, 그 자리 YT와 겹치는 것이 위험).
 # ============================================================================
 # 클래스 이름은 Backreach와 같은 topdown 표(TOPDOWN_CLASS_NAMES)입니다.
 YT_DEFAULT_CONFIG = {
-    # 양하 감시 시작: YT가 멈춘 상태에서 빈 샤시가 이 시간 동안 보이면 감시합니다.
-    "arm_stop_sec": 10.0,
+    # 양하 감시 시작: YT 헤드나 빈·반 샤시가 이 시간 동안 서 있으면 감시합니다(빈 샤시가 없어도 됨, 11/28).
+    "arm_stop_sec": 5.0,
     # 샤시 길이 대비 이 비율보다 많이 움직이면 정지 시간을 처음부터 다시 잽니다.
     "stop_move_ratio": 0.05,
     # 감시 중에는 컨테이너가 헤드를 일부 가려 박스가 흔들리므로, 이 비율 넘게 움직여야 출발로 봅니다.
@@ -5614,6 +5614,8 @@ YT_DEFAULT_CONFIG = {
     "container_classes": {"CONTAINER_40FT": "40ft", "CONTAINER_20FT": "20ft", "TANK_20FT": "20ft"},
     # 스프레더와 겹친 컨테이너만 하역 중으로 봅니다.
     "spreader_classes": ["SPREADER"],
+    # 짐(일반화물) 실은 YT는 VEHICLE 하나로 잡힐 때가 많아, 감시 중 그 자리에 보이면 YT가 있는 것으로 봅니다(keep_alive).
+    "vehicle_classes": ["VEHICLE"],
     # 사람 진입(5번)이 보는 topdown 클래스
     "person_classes": ["PERSON"],
     # 적재영역(빨강) = 샤시 박스를 차선 방향으로 샤시 길이 × 이 비율만큼 넓힌 영역입니다.
@@ -5625,8 +5627,8 @@ YT_DEFAULT_CONFIG = {
     "deviation_hold_sec": 5.0,
     # 검출이 이 시간 이하로 끊기면 상태를 유지합니다.
     "lost_grace_sec": 1.0,
-    # YT가 이 시간 동안 보이지 않으면 감시를 끝냅니다. 감시 전에는 헤드, 감시 중에는 그 자리의 헤드·빈 샤시·컨테이너 중
-    # 하나라도 보이면 YT가 있는 것으로 봅니다(감시 중 헤드만 안 보이는 건 괜찮음, _YTUnit.keep_alive).
+    # YT가 이 시간 동안 보이지 않으면 감시를 끝냅니다. 감시 전에는 헤드나 샤시, 감시 중에는 그 자리의 헤드·빈 샤시·컨테이너·스프레더·
+    # 차량 중 하나라도 보이면 YT가 있는 것으로 봅니다(하역 중 헤드·샤시가 짐에 가려지는 건 괜찮음, _YTUnit.keep_alive).
     "release_sec": 3.0,
     # 하역 중 컨테이너를 찾는 범위 = YT 박스를 샤시 폭 × 이 비율만큼 사방으로 넓힌 영역입니다.
     # 사람 진입(5번)의 위험구역(노랑)과는 관계없습니다(그 가로는 danger_zone_width_ratio).
@@ -5643,6 +5645,13 @@ YT_DEFAULT_CONFIG = {
     # 작업 차선 ROI(초록, 카메라 roi_poly_norm)가 있으면 그 안에 중심이 있는 YT만 감시합니다. 없으면 화면 전체입니다.
     # Backreach와 같은 카메라면 Backreach 다각형 ROI를 같이 씁니다.
     "use_roi": True,
+    # 헤드만 보이고 샤시가 안 보인 YT는 헤드 뒤(헤드가 움직여 온 쪽)에 가상 샤시를 두고 감시합니다(11/28).
+    # 헤드+샤시 짝을 볼 때마다 차선 방향·샤시 길이(반 샤시는 상자 2배)·폭·헤드와의 간격을 그 짝으로 바꾸고, 아래는 짝을 보기
+    # 전 처음 값입니다. axis "auto"는 헤드가 움직인 방향(그것도 모르면 헤드 상자의 짧은 변)을 차선 방향으로 보고,
+    # length_px·width_px가 None이면 헤드 상자로 어림합니다(폭 = 헤드 폭, 길이 = 헤드 길이 × 4.5).
+    # head_side는 헤드가 처음부터 서 있어 움직인 방향을 모를 때 헤드 쪽입니다: -1 = 작은 좌표(세로 차선이면 위), 1 = 큰 좌표.
+    # 2호기 226(세로 화면, 아래에서 위로 달림)이 -1입니다. 다른 카메라는 yt_head_crush에 적습니다.
+    "virtual_chassis": {"axis": "auto", "length_px": None, "width_px": None, "gap_px": 0, "head_side": -1},
     # PLC로 컨테이너가 매달린 YT 고르기(plc_cps.use_for_events가 켜져 있고 값이 최신일 때만, 아니면 영상만).
     # 차선마다 트롤리 위치 범위(mm, [시작, 끝))와 화면에서 그 차선이 차지하는 띠(차선을 가로지르는 방향 0~1, [시작, 끝)).
     # 스프레더가 잠겨 있으면 트롤리가 있는 차선의 띠 안에 샤시 가운데가 있는 YT만 "컨테이너가 위에 매달린 YT"로 봅니다
@@ -5781,22 +5790,26 @@ def _yt_pair_heads(heads, chassis, half_classes=()):
 
 
 class _YTUnit:
-    """한 자리에 멈춘 YT 한 대(헤드 + 샤시)의 양하 감시 상태."""
+    """한 자리에 멈춘 YT 한 대의 양하 감시 상태. 헤드+샤시, 헤드만(헤드 뒤에 가상 샤시), 샤시만 보인 YT가 있습니다(11/28).
+    head나 chassis 중 하나는 None일 수 있습니다(chassis가 None이면 hint로 가상 샤시를 만듦)."""
 
-    def __init__(self, uid, head, chassis, t, half=False, name=""):
+    def __init__(self, uid, head, chassis, t, half=False, name="", hint=None):
         self.uid = uid
         self.name = name   # 로그의 카메라 이름(CAM:번호(ip))
-        self.waited = False   # 이번 정차에서 "10초가 찼는데 감시를 못 켬"을 남겼는지
+        self.waited = False   # 이번 정차에서 "정차 시간이 찼는데 감시를 못 켬"을 남겼는지
         self.half = half   # 반 샤시(상자 = 비어 있는 절반)
         self.cycle = 0
         self.armed = False
         self.armed_at = None
         self.stop_since = t
         self.empty_seen = None
-        self.head_seen = t
+        self.head_seen = None if head is None else t
         self.last_seen = t
         self.head = head
-        self.anchor = _yt_center(head.box)
+        self.chassis = chassis   # 마지막으로 본 빈·반 샤시(샤시만 보인 YT에 헤드를 짝지을 때, view의 헤드 대신)
+        self.travel = None       # 헤드가 마지막으로 움직인 (dx, dy). 가상 샤시를 그 반대쪽(지나온 쪽)에 둡니다.
+        # 헤드를 봤으면 헤드 가운데로, 샤시만 봤으면 샤시 가운데로 정지를 잽니다.
+        self.anchor = _yt_center((head or chassis).box)
         self.container = None
         self.container_seen = None
         self.evaluation = None
@@ -5804,7 +5817,12 @@ class _YTUnit:
         # PLC·CPS로 본 이 YT: None(영상만) 또는 {"over": 잠근 컨테이너가 이 YT 위(yt_plc_over), "size", "cps_lane",
         # "trolley_lane"}. YTDischargeMonitor.update가 프레임마다 정합니다.
         self.plc = None
-        self.set_geometry(head.box, chassis.box)
+        if chassis is None:
+            self.set_virtual(head.box, hint)
+        else:
+            # "detected" 헤드+샤시, "virtual" 헤드만(가상 샤시), "chassis_only" 샤시만(헤드 상자 = 샤시 상자)
+            self.chassis_source = "detected" if head is not None else "chassis_only"
+            self.set_geometry((head or chassis).box, chassis.box)
 
     def set_geometry(self, head_box, chassis_box, half=None):
         if half is not None:
@@ -5816,7 +5834,34 @@ class _YTUnit:
         # length = 샤시 전체(40ft) 길이. 반 샤시 상자는 그 절반이라 2배로 봅니다.
         self.length = max(1.0, max(width, height) * (2.0 if self.half else 1.0))
         self.width = max(1.0, min(width, height))
-        self.head_side = 1 if _yt_center(head_box)[self.axis] > _yt_center(chassis_box)[self.axis] else -1
+        # 0 = 헤드를 못 봐 어느 쪽이 헤드인지 모름(샤시만 보인 YT)
+        self.head_side = 0 if self.head is None else \
+            1 if _yt_center(head_box)[self.axis] > _yt_center(chassis_box)[self.axis] else -1
+
+    def set_virtual(self, head_box, hint):
+        """샤시가 안 보인 YT: 헤드 뒤(지나온 쪽)에 가상 샤시(전체 길이)를 둡니다. 차선 방향·크기·간격은 이 카메라에서
+        마지막으로 본 헤드+샤시 짝(hint, YTDischargeMonitor._learn_chassis), 짝을 본 적 없으면 virtual_chassis 값입니다.
+        헤드 쪽은 헤드가 멈추기 전 움직인 방향(YT는 헤드가 앞)이고, 처음부터 서 있었으면 virtual_chassis.head_side입니다."""
+        axis = {"y": 1, "x": 0}.get(hint["axis"])
+        if axis is None:
+            # 헤드 상자는 정사각형에 가까워 움직인 방향을 먼저 보고, 그것도 없으면 짧은 변을 차선 방향으로 봅니다.
+            axis = (1 if abs(self.travel[1]) >= abs(self.travel[0]) else 0) if self.travel else \
+                (1 if head_box[3] - head_box[1] <= head_box[2] - head_box[0] else 0)
+        cross = 1 - axis
+        # 40ft 샤시(약 12.2m) ÷ 위에서 본 헤드 길이(약 2.7m) ≈ 4.5. 폭은 헤드 ≈ 샤시(약 2.5m)입니다.
+        length = hint["length_px"] or 4.5 * (head_box[axis + 2] - head_box[axis])
+        width = hint["width_px"] or head_box[cross + 2] - head_box[cross]
+        gap = float(hint["gap_px"] or 0.0)
+        side = hint["head_side"] if not self.travel or not self.travel[axis] else (1 if self.travel[axis] > 0 else -1)
+        box = [0.0] * 4
+        if side > 0:   # 헤드가 큰 좌표 쪽이면 샤시는 작은 좌표 쪽
+            box[axis], box[axis + 2] = head_box[axis] - gap - length, head_box[axis] - gap
+        else:
+            box[axis], box[axis + 2] = head_box[axis + 2] + gap, head_box[axis + 2] + gap + length
+        middle = (head_box[cross] + head_box[cross + 2]) / 2.0
+        box[cross], box[cross + 2] = middle - width / 2.0, middle + width / 2.0
+        self.chassis_source = "virtual"
+        self.set_geometry(head_box, box, False)
 
     def disarm(self):
         self.armed = False
@@ -5826,38 +5871,51 @@ class _YTUnit:
         self.evaluation = None
         self.dev_since = None
 
-    def observe(self, head, chassis, t, cfg):
-        center = _yt_center(head.box)
+    def observe(self, head, chassis, t, cfg, hint):
+        """이번 프레임의 헤드·샤시를 반영합니다(둘 중 하나는 None일 수 있음)."""
+        if chassis is not None:
+            self.chassis = chassis
+        if head is None and self.head is not None:
+            # 헤드로 재는 YT인데 이번 프레임은 그 자리(샤시 박스 안)에 샤시만 보임: 샤시를 본 것으로만 둡니다.
+            self.empty_seen = self.last_seen = t
+            return
+        if head is not None and self.head is None:
+            # 샤시만 보던 YT에 헤드가 붙음: 한 YT로 합쳐 정차 시간은 이어 세고, 이제부터 헤드로 잽니다.
+            self.head = head
+            self.anchor = _yt_center(head.box)
+            self.chassis_source = "detected"
+            self.set_geometry(head.box, self.chassis_box)
+        box = (head or chassis).box
+        center = _yt_center(box)
         ratio = cfg["depart_move_ratio"] if self.armed else cfg["stop_move_ratio"]
         moved = math.dist(center, self.anchor) > ratio * self.length
         if moved:
             # YT가 움직였으면 새 정차로 보고 처음부터 다시 판단합니다.
-            self.log_restart(t, cfg, f"헤드 {math.dist(center, self.anchor):.0f}px 움직임(기준 {ratio * self.length:.0f}px)")
-            if chassis is None:
-                dx, dy = center[0] - self.anchor[0], center[1] - self.anchor[1]
-                chassis_box = [self.chassis_box[0] + dx, self.chassis_box[1] + dy,
-                               self.chassis_box[2] + dx, self.chassis_box[3] + dy]
-            else:
-                chassis_box = chassis.box
+            self.log_restart(t, cfg, f"{'헤드' if head is not None else '샤시'} {math.dist(center, self.anchor):.0f}px "
+                                     f"움직임(기준 {ratio * self.length:.0f}px)")
+            dx, dy = center[0] - self.anchor[0], center[1] - self.anchor[1]
+            self.travel = (dx, dy)
             self.anchor = center
             self.stop_since = t
             self.waited = False
             self.empty_seen = None
             self.disarm()
-            self.set_geometry(head.box, chassis_box,
-                              None if chassis is None else chassis.name in cfg["half_chassis_classes"])
-        elif not self.armed and chassis is not None:
+            if chassis is None and self.chassis_source != "virtual":
+                self.set_geometry(head.box, [self.chassis_box[0] + dx, self.chassis_box[1] + dy,
+                                             self.chassis_box[2] + dx, self.chassis_box[3] + dy])
+        if chassis is not None and (moved or not self.armed or self.chassis_source == "virtual"):
             # 감시 전에는 최신 박스를 따라가고, 감시 중에는 정차 위치(와 빈·반 샤시)를 고정합니다.
-            self.set_geometry(head.box, chassis.box, chassis.name in cfg["half_chassis_classes"])
-        self.head = head
-        self.head_seen = t
+            # 가상 샤시는 감시 중이어도 짝지은 샤시가 보이면 그 샤시로 바꿉니다.
+            if head is not None:
+                self.chassis_source = "detected"
+            self.set_geometry(box, chassis.box, chassis.name in cfg["half_chassis_classes"])
+        elif chassis is None and self.chassis_source == "virtual" and (moved or not self.armed):
+            self.set_virtual(head.box, hint)
+        if head is not None:
+            self.head = head
+            self.head_seen = t
         self.last_seen = t
         if chassis is not None and chassis.name in cfg["empty_chassis_classes"]:
-            self.empty_seen = t
-
-    def note_empty_chassis(self, chassis, t):
-        """헤드가 안 보인 프레임에도 정차 자리(샤시 박스 안)에 빈 샤시가 보이면 빈 샤시를 본 것으로 둡니다."""
-        if any(_yt_point_in_box(_yt_center(c.box), self.chassis_box) for c in chassis):
             self.empty_seen = t
 
     def log_restart(self, t, cfg, reason):
@@ -5880,26 +5938,24 @@ class _YTUnit:
     def update_arming(self, t, cfg):
         if self.armed:
             return
-        recent_empty = (self.empty_seen is not None and self.empty_seen >= self.stop_since
-                        and t - self.empty_seen <= cfg["lost_grace_sec"])
-        # 10초가 찬 순간 헤드가 안 보여도 release_sec(3초) 안에 봤으면 켭니다(10초를 세는 동안의 헤드 끊김 허용과 같은 기준).
-        head_recent = t - self.head_seen <= cfg["release_sec"]
-        if head_recent and recent_empty and t - self.stop_since >= cfg["arm_stop_sec"]:
+        # 정차 시간이 찬 순간 헤드나 빈·반 샤시 중 하나를 release_sec(3초) 안에 봤으면 켭니다(빈 샤시가 없어도 됨, 11/28:
+        # 226은 빈·반 샤시를 20%만 잡음). 짐 실은 YT도 켜지지만 스프레더에 매달린 컨테이너가 없으면 알람할 것이 없습니다.
+        seen = [f"{what} {t - at:.1f}초 전" for what, at in (("헤드", self.head_seen), ("빈·반 샤시", self.empty_seen))
+                if at is not None and at >= self.stop_since and t - at <= cfg["release_sec"]]
+        if t - self.stop_since < cfg["arm_stop_sec"]:
+            return
+        if seen:
             self.armed = True
             self.armed_at = t
             self.cycle += 1
+            source = {"detected": "", "virtual": "(가상 샤시)", "chassis_only": "(샤시만, 헤드 못 봄)"}[self.chassis_source]
             logger.info(f"[YT] {self.name} YT{self.uid} 감시 시작: 정차 {t - self.stop_since:.1f}초, "
-                        f"헤드 {t - self.head_seen:.1f}초 전·빈 샤시 {t - self.empty_seen:.1f}초 전에 봄")
-        elif t - self.stop_since >= cfg["arm_stop_sec"] and not self.waited:
+                        f"{'·'.join(seen)}에 봄{source}")
+        elif not self.waited:
             # 정차 시간이 찼는데 못 켠 이유를 이번 정차에 한 번만 남깁니다(조건이 채워지면 그때 켜짐).
             self.waited = True
-            if not head_recent:
-                why = f"헤드를 {t - self.head_seen:.1f}초 동안 못 봄(기준 {cfg['release_sec']:g}초)"
-            elif self.empty_seen is None or self.empty_seen < self.stop_since:
-                why = "이번 정차에서 빈 샤시를 못 봄"
-            else:
-                why = f"빈 샤시를 {t - self.empty_seen:.1f}초 동안 못 봄(기준 {cfg['lost_grace_sec']:g}초)"
-            logger.info(f"[YT] {self.name} YT{self.uid} 정차 {t - self.stop_since:.1f}초가 찼는데 감시를 못 켬: {why}")
+            logger.info(f"[YT] {self.name} YT{self.uid} 정차 {t - self.stop_since:.1f}초가 찼는데 감시를 못 켬: "
+                        f"헤드·빈 샤시를 {cfg['release_sec']:g}초 안에 못 봄")
 
     def load_area(self, cfg):
         margin = cfg["load_margin_ratio"] * self.length
@@ -5911,8 +5967,9 @@ class _YTUnit:
         return _yt_expand(_yt_union(self.head_box, self.chassis_box), margin, margin)
 
     def keep_alive(self, objects, t, cfg):
-        """감시 중에는 헤드가 안 보여도 그 자리(container_search_zone)에 YT 헤드·빈 샤시·컨테이너가 하나라도 보이면
-        YT가 있는 것으로 봅니다. YT가 출발하거나(observe) 그 자리에 release_sec 동안 아무것도 없으면 감시가 끝납니다."""
+        """감시 중에는 헤드가 안 보여도 그 자리(container_search_zone)에 YT 헤드·빈 샤시·컨테이너·스프레더·차량이 하나라도
+        보이면 YT가 있는 것으로 봅니다. 하역 중에는 헤드·샤시가 내려오는 짐·스프레더에 가려지고, 일반화물은 컨테이너로 잘 안
+        잡히지만 스프레더는 거의 늘 잡힙니다(226 검출률 98%, 11/28). YT가 출발하거나(observe) 그 자리에 release_sec 동안 아무것도 없으면 감시가 끝납니다."""
         zone = self.container_search_zone(cfg)
         if any(_yt_point_in_box(_yt_center(o.box), zone) for o in objects):
             self.last_seen = t
@@ -5974,7 +6031,9 @@ class _YTUnit:
         cross_out = abs(cross_offset) > cfg["cross_offset_ratio"] * self.width
         head_over = over_high if self.head_side > 0 else over_low
         tail_over = over_low if self.head_side > 0 else over_high
-        if head_over > 0:
+        if self.head_side == 0 and max(over_low, over_high) > 0:
+            direction = "end"   # 샤시만 보인 YT: 헤드를 못 봐 어느 끝으로 넘쳤는지 모름
+        elif head_over > 0:
             direction = "head"
         elif tail_over > 0:
             direction = "tail"
@@ -6004,12 +6063,14 @@ class _YTUnit:
             container = {"label": obj.name, "size": self.container["size"], "box": list(obj.box),
                          "tid": obj.tid, "score": obj.score, "class_id": obj.cls, "visible": self.container_seen == t,
                          "spreader_box": list(spreader.box) if spreader is not None else None}
+        head = self.head or self.chassis   # 샤시만 보인 YT는 헤드 자리에 샤시(이벤트 객체도 샤시)
         return {
             "uid": self.uid, "cycle": self.cycle, "armed": self.armed,
             "head_box": list(self.head_box), "chassis_box": list(self.chassis_box),
             "chassis_half": self.half, "chassis_length": round(self.length, 1),
-            "head_tid": self.head.tid, "head_score": self.head.score,
-            "head_label": self.head.name, "head_class_id": self.head.cls,
+            "chassis_source": self.chassis_source,
+            "head_tid": head.tid, "head_score": head.score,
+            "head_label": head.name, "head_class_id": head.cls,
             "axis": "y" if self.axis == 1 else "x", "head_side": self.head_side,
             "stopped_sec": round(t - self.stop_since, 2),
             "load_area": self.load_area(cfg),
@@ -6032,6 +6093,8 @@ class YTDischargeMonitor:
         self.snapshot = {"timestamp": None, "units": []}
         self._plc_note = None   # PLC·CPS 매칭 결과 로그(바뀔 때만)
         self._stats = None      # 10초 동안 topdown에서 본 컨테이너·탱크 수([YT] stats 로그)
+        # 가상 샤시 값(virtual_chassis). 헤드+샤시 짝을 볼 때마다 그 짝으로 바꿉니다(_learn_chassis).
+        self.hint = dict(self.config["virtual_chassis"])
 
     def update(self, fid, t, tracks, roi_poly=None, frame_size=None, plc=None, lane=None):
         """프레임 하나를 반영합니다. tracks는 topdown 트랙 [x1, y1, x2, y2, 추적 번호, 점수, 클래스] 배열(t_topdown),
@@ -6050,6 +6113,7 @@ class YTDischargeMonitor:
             containers = [o for o in objects if o.name in cfg["container_classes"]]
             self._log_stats(t, containers)
             spreaders = [o for o in objects if o.name in cfg["spreader_classes"]]
+            vehicles = [o for o in objects if o.name in cfg["vehicle_classes"]]
             roi = polygon_contour(roi_poly if roi_poly is not None else []) if cfg["use_roi"] else None
             if roi is not None:
                 roi = roi.tolist()
@@ -6058,31 +6122,45 @@ class YTDischargeMonitor:
 
             matched = set()
             half_classes = cfg["half_chassis_classes"]
-            for head, ch in _yt_pair_heads(heads, chassis, half_classes):
-                unit = self._match_unit(head.box, matched)
+            pairs = _yt_pair_heads(heads, chassis, half_classes)
+            for head, ch in pairs:
+                if ch is not None:
+                    self._learn_chassis(head, ch, half_classes)
+                unit = self._match_unit(head.box, matched) or self._match_chassis_only(head, ch, matched, half_classes)
                 if unit is None:
-                    if ch is None:
-                        continue
-                    unit = _YTUnit(self.next_uid, head, ch, t, ch.name in half_classes, self.name)
+                    # 샤시와 짝이 안 된 헤드도 감시합니다(헤드 뒤에 가상 샤시, 11/28).
+                    unit = _YTUnit(self.next_uid, head, ch, t, ch is not None and ch.name in half_classes, self.name,
+                                   self.hint)
                     self.next_uid += 1
                     self.units.append(unit)
                 matched.add(unit.uid)
-                unit.observe(head, ch, t, cfg)
+                unit.observe(head, ch, t, cfg, self.hint)
+            for ch in chassis:
+                if any(ch is paired for _, paired in pairs):
+                    continue
+                # 헤드와 짝이 안 된 빈·반 샤시: 그 자리(샤시 박스 안)에 YT가 있으면 그 YT가 본 것으로, 없으면 샤시만 보인 YT로 감시합니다.
+                unit = next((u for u in self.units if _yt_point_in_box(_yt_center(ch.box), u.chassis_box)), None)
+                if unit is None:
+                    unit = _YTUnit(self.next_uid, None, ch, t, ch.name in half_classes, self.name)
+                    self.next_uid += 1
+                    self.units.append(unit)
+                elif unit.uid in matched:
+                    continue
+                matched.add(unit.uid)
+                unit.observe(None, ch, t, cfg, self.hint)
             target = yt_plc_target(plc, lane, cfg) if frame_size else None
             for unit in self.units:
-                if unit.uid not in matched:
-                    unit.note_empty_chassis(chassis, t)
                 unit.update_arming(t, cfg)
                 unit.plc = None if target is None else {
                     "over": yt_plc_over(target, unit.chassis_box, unit.axis, frame_size), "size": target["size"],
                     "cps_lane": target["cps_lane"], "trolley_lane": target["trolley_lane"]}
                 if unit.armed:
                     unit.track_container(containers, spreaders, t, cfg)
-                    unit.keep_alive(heads + chassis + containers, t, cfg)
+                    unit.keep_alive(heads + chassis + containers + spreaders + vehicles, t, cfg)
             for unit in self.units:
                 gone = t - unit.last_seen
                 if gone > cfg["release_sec"]:
-                    what = "그 자리에 헤드·빈 샤시·컨테이너가" if unit.armed else "헤드가"
+                    what = "그 자리에 헤드·빈 샤시·컨테이너·스프레더·차량이" if unit.armed else "헤드·빈 샤시가"
                     unit.log_restart(t, cfg, f"{what} {gone:.1f}초 동안 안 보임(기준 {cfg['release_sec']:g}초)")
             self.units = [unit for unit in self.units if t - unit.last_seen <= cfg["release_sec"]]
             self._log_plc(target)
@@ -6126,13 +6204,32 @@ class YTDischargeMonitor:
         center = _yt_center(head_box)
         limit = 0.5 * math.hypot(head_box[2] - head_box[0], head_box[3] - head_box[1])
         for unit in self.units:
-            if unit.uid in exclude:
+            if unit.uid in exclude or unit.head is None:
                 continue
             # 감시 중 고정한 박스가 아니라 마지막으로 본 헤드 위치와 비교해야 출발하는 YT를 따라갑니다.
             dist = math.dist(center, _yt_center(unit.head.box))
             if dist <= max(limit, unit.width) and (best_dist is None or dist < best_dist):
                 best, best_dist = unit, dist
         return best
+
+    def _match_chassis_only(self, head, ch, exclude, half_classes):
+        """헤드가 붙을 샤시만 보던 YT: 헤드와 짝지은 샤시가 그 YT 샤시 박스 안에 있거나, 이번에 샤시가 안 보였으면
+        그 YT가 마지막으로 본 샤시와 헤드가 짝지어지면(_yt_pair_heads 간격) 그 YT입니다."""
+        for unit in self.units:
+            if unit.head is not None or unit.uid in exclude:
+                continue
+            if (_yt_point_in_box(_yt_center(ch.box), unit.chassis_box) if ch is not None
+                    else _yt_pair_heads([head], [unit.chassis], half_classes)[0][1] is not None):
+                return unit
+        return None
+
+    def _learn_chassis(self, head, ch, half_classes):
+        """헤드+샤시 짝의 차선 방향·샤시 길이(반 샤시는 상자 2배)·폭·헤드와의 간격을 가상 샤시 값(hint)으로 둡니다."""
+        w, h = ch.box[2] - ch.box[0], ch.box[3] - ch.box[1]
+        axis, half = (1 if h >= w else 0), ch.name in half_classes
+        self.hint.update(axis="y" if axis else "x", length_px=max(w, h) * (2.0 if half else 1.0), width_px=min(w, h))
+        if not half:   # 반 샤시는 헤드와의 사이에 실린 20ft가 있을 수 있어 간격은 배우지 않습니다.
+            self.hint["gap_px"] = max(0.0, max(head.box[axis], ch.box[axis]) - min(head.box[axis + 2], ch.box[axis + 2]))
 
     def armed(self):
         """양하 감시 중인 YT가 있는지. 있으면 topdown을 매 프레임 추론합니다(Camera.backreach_inference_due)."""
@@ -6192,7 +6289,7 @@ class YTHeadCrushDetector(_YTDetectorBase):
 
 
 class YTZonePersonDetector(_YTDetectorBase):
-    """YT 양하 감시 중(YT 헤드+빈 샤시가 10초 정지)에 위험구역(노랑) 안에 작업자가 있으면 알람합니다.
+    """YT 양하 감시 중(YT 헤드나 빈·반 샤시가 5초 정지)에 위험구역(노랑) 안에 작업자가 있으면 알람합니다.
     위험구역은 감시 중인 YT마다 빈 샤시 박스로 만듭니다(yt_danger_zone, 가로 비율 danger_zone_width_ratio).
     사람 박스가 구역에 조금이라도 겹치거나 닿으면 안으로 봅니다. 안으로 안 잡힌 프레임이 연속 person_miss_frames
     이하면 머문 시간을 이어 셉니다(검출 깜빡임)."""
@@ -6299,12 +6396,14 @@ def yt_draw_overlay(image, snapshot, scale=(1.0, 1.0), ui=1.0):
         cv2.putText(image, text, (max(0, x), max(th(12), y - th(6))), cv2.FONT_HERSHEY_SIMPLEX, size * ui, color, th(1))
 
     for unit in snapshot.get("units", []):
+        # 가상 샤시(헤드만 보임)·샤시만 보인 YT 표시(글꼴이 한글을 못 그려 영어로)
+        source = {"virtual": " VIRTUAL", "chassis_only": " NO HEAD"}.get(unit["chassis_source"], "")
         if not unit["armed"]:
-            label(f"YT {unit['uid']} WAIT {unit['stopped_sec']:.0f}s", unit["chassis_box"], (200, 200, 200), 0.4)
+            label(f"YT {unit['uid']}{source} WAIT {unit['stopped_sec']:.0f}s", unit["chassis_box"], (200, 200, 200), 0.4)
             continue
         rect(unit["load_area"], (0, 0, 255), 2)
         evaluation = unit["evaluation"]
-        status = f"YT {unit['uid']} DISCHARGE"
+        status = f"YT {unit['uid']}{source} DISCHARGE"
         if evaluation:
             deviated = evaluation["deviated"]
             # 빨간 적재영역과 구분되도록 예측 바닥면은 이탈 시 자홍, 정상 시 초록으로 그립니다.
@@ -10284,7 +10383,7 @@ class Camera:
     def backreach_inference_due(self, now=None):
         """topdown(Backreach·YT)을 이번 프레임에 추론할지. Backreach 감시가 ON이거나 YT 양하 감시 중이면
         매 프레임, 아니면(이벤트를 낼 수 없는 동안) backreach.idle_infer_fps(기본 3, 0 = 줄이지 않음)장만 추론하고
-        그 사이는 직전 검출을 다시 씁니다(화면·추적은 계속). Backreach OFF·YT가 멈춰 10초를 기다리는 동안은 초당 3장으로
+        그 사이는 직전 검출을 다시 씁니다(화면·추적은 계속). Backreach OFF·YT가 멈춰 5초를 기다리는 동안은 초당 3장으로
         스프레더·YT를 충분히 찾고, 감시가 시작되면 객체·5초 이탈·사람 진입을 놓치지 않게 매 프레임 추론합니다.
         1280 모델이 NPU를 많이 써서, 감시 OFF인 동안 아낀 NPU를 콘 카메라가 씁니다.
         해측 추락 방지는 위험 구역 근처(near_zone_m)에 사람이 보이는 동안 매 프레임 추론합니다.
