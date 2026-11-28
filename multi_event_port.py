@@ -744,6 +744,8 @@ def detection_array(rows):
 
 def create_roi_snapshot(cam, frame):
     """현재 카메라 프레임에 ROI와 설정된 이벤트 명만 그립니다."""
+    # 보정(rectify)을 켠 카메라도 ROI 사진(/roi/img)과 관제가 주는 roiSettings는 원본 화면 좌표로 둡니다(1·2단계 모두).
+    # 관제가 보정 화면 좌표로 ROI를 그리게 되면 여기와 roiSettings 받는 곳에서 H_f(rectify_matrix)로 바꿔야 합니다.
     img = frame.copy()
 
     # 1. ROI Polygon 그리기(해측 카메라는 위험 구역)
@@ -1684,7 +1686,7 @@ def send_event_image_to_receiver(image_path, event_name, crane_id, cctv_id, bbox
 _ENCODE_SLOTS = threading.BoundedSemaphore(max(1, int(SYS_CFG["video_record"]["max_parallel"])))
 
 
-def transcode_to_h264(src, dst, fps=None):
+def transcode_to_h264(src, dst, fps=None, vf="pad=ceil(iw/2)*2:ceil(ih/2)*2"):
     """관제 영상은 H.264로 보냅니다(API 담당자 요청). OpenCV는 H.264로 바로 못 써서(avc1 실패)
     mp4v로 쓴 녹화 파일을 FFmpeg libx264로 바꿉니다. 브라우저에서 바로 재생되게 yuv420p·앞쪽 moov(+faststart),
     홀수 크기는 짝수로 채웁니다. fps를 주면 저장된 시각 대신 초당 fps장 간격으로 다시 매겨(입력 -r)
@@ -1698,7 +1700,7 @@ def transcode_to_h264(src, dst, fps=None):
         cmd += ["-r", f"{float(fps):.3f}"]
     max_kbps = int(float(cfg["max_kbps"] or 0))
     rate_cap = ["-maxrate", f"{max_kbps}k", "-bufsize", f"{2 * max_kbps}k"] if max_kbps > 0 else []
-    cmd += ["-i", src, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264",
+    cmd += ["-i", src, "-vf", vf, "-c:v", "libx264",
             "-preset", str(cfg["preset"]), "-crf", str(cfg["crf"]), *rate_cap,
             "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", "-threads", "1", dst]
     try:
@@ -1713,6 +1715,60 @@ def transcode_to_h264(src, dst, fps=None):
         logger.warning(f"[VIDEO] H.264 변환 실패({os.path.basename(src)}) rc={result.returncode}: {err}")
         return False
     return True
+
+
+# ----------------------------------------------------------------------------
+# 보정(rectify, 11/28 1단계): 카메라 설정 rectify(cameras.json, 코드 기본값 없음)
+#   {"ref_w": 720, "ref_h": 1280, "H": [9개, 행 우선], "send": false}
+# H는 ref_w×ref_h 원본 화면 좌표 → 같은 크기 보정 화면(바닥 차선이 세로, 가로선이 가로) 좌표입니다. 판정·검출은 늘 원본으로
+# 하고, 증거 사진·영상을 보정본(<이름>_rect.jpg·.mp4)으로 한 벌 더 남깁니다. send true(2단계)면 관제에 보정 사진·영상·
+# 보정 좌표를 보냅니다. 226 행렬은 바닥이 보정 화면 y 0~1036/1280에 들어가고 양옆이 조금 잘립니다(1단계는 그대로 둠).
+# ----------------------------------------------------------------------------
+RECTIFY_FILL = (40, 40, 40)   # 보정 화면에서 원본이 없는 곳
+
+
+def rectify_matrix(cfg, width, height):
+    """width×height 화면용 보정 행렬 H_f = S·H·S⁻¹, S = diag(width/ref_w, height/ref_h, 1). cfg가 없으면 None.
+    cfg는 카메라 설정 rectify 또는 이벤트 meta의 rectify(ref_w·ref_h = 그 사진 크기, H = 그 크기용 H_f)입니다."""
+    if not cfg:
+        return None
+    S = np.diag([width / float(cfg["ref_w"]), height / float(cfg["ref_h"]), 1.0])
+    return S @ np.asarray(cfg["H"], dtype=float).reshape(3, 3) @ np.linalg.inv(S)
+
+
+def rectify_box(Hf, box, width, height):
+    """상자 [x1, y1, x2, y2]의 네 꼭짓점을 H_f로 옮긴 뒤 감싸는 상자(화면 안으로 자름)."""
+    x1, y1, x2, y2 = [float(v) for v in box[:4]]
+    pts = cv2.perspectiveTransform(np.array([[[x1, y1], [x2, y1], [x2, y2], [x1, y2]]], dtype=float), Hf)[0]
+    xs, ys = np.clip(pts[:, 0], 0, width - 1), np.clip(pts[:, 1], 0, height - 1)
+    return [int(round(xs.min())), int(round(ys.min())), int(round(xs.max())), int(round(ys.max()))]
+
+
+def rectify_image(img, Hf):
+    return cv2.warpPerspective(img, Hf, (img.shape[1], img.shape[0]), borderMode=cv2.BORDER_CONSTANT,
+                               borderValue=RECTIFY_FILL)
+
+
+def rect_path(path):
+    """보정본 파일 이름: <이름>_rect.<확장자>"""
+    stem, ext = os.path.splitext(path)
+    return f"{stem}_rect{ext}"
+
+
+def rectify_video(src, dst, Hf, size, fps=None):
+    """녹화 원본(src, H.264로 바꾸는 것과 같은 mp4v)을 보정 영상(dst, H.264)으로 한 번 더 인코딩합니다(transcode_to_h264와
+    같은 변환 줄·nice·스레드 1). FFmpeg perspective는 원본 밖을 가장자리 색으로 늘려 채우므로, 어두운 테두리 1px을 붙여 돌린 뒤
+    잘라 사진(warpPerspective)과 같은 색으로 채웁니다. 네 점(왼위·오위·왼아래·오아래)은 보정 화면 모서리(테두리 밖 1px)를
+    H_f⁻¹로 원본에 옮긴 것입니다(sense=source). 실패하면 False(원본 영상만 남음)."""
+    w, h = int(size[0]), int(size[1])
+    inv = np.linalg.inv(Hf)
+    quad = []
+    for x, y in ((-1, -1), (w + 1, -1), (-1, h + 1), (w + 1, h + 1)):
+        p = inv @ [x, y, 1.0]
+        quad += [p[0] / p[2] + 1, p[1] / p[2] + 1]
+    vf = (f"pad=iw+2:ih+2:1:1:color=0x282828,perspective={':'.join(f'{v:.3f}' for v in quad)}:sense=source,"
+          f"crop={w}:{h}:1:1,pad=ceil(iw/2)*2:ceil(ih/2)*2")
+    return transcode_to_h264(src, dst, fps, vf=vf)
 
 
 def send_event_video_to_receiver(video_path, event_meta, width, height, frame_count, fps, codec="h264"):
@@ -1779,6 +1835,26 @@ def _save_and_send_task(img, img_path, api_img, api_img_path, api_params):
                                   extra={"saved_path" if ok else "failed_path": path})
         if not ok:
             return
+    rect = api_params.get('rect')
+    if rect is not None:
+        # 보정 사진(가린 사진을 보정): 증거 사진 보정본과, 보정 좌표로 상자를 다시 그린 관제 사진 보정본. 실패하면 원본만.
+        try:
+            warped = rectify_image(img, rect["Hf"])
+            rect_api = _draw_event_api_image(warped, api_params['event_name'], rect["bbox"], rect["tid"], rect["bboxes"])
+            for path, image, label in ((rect_path(img_path), warped, "event_image_rect"),
+                                       (rect_path(api_img_path), rect_api, "api_image_rect")):
+                if not _write_image_file(path, image, label=label, event_id=event_id):
+                    raise OSError(f"저장 실패 {path}")
+        except Exception as e:
+            logger.warning(f"[RECTIFY] 보정 사진을 못 만들어 원본만 남깁니다 event_id={event_id}: {e}")
+            rect = None
+    if rect is not None and rect["send"]:
+        # 보정 2단계: 관제에 보정 사진과 보정 좌표를 보냅니다(사진 크기는 원본과 같음).
+        api_img_path = rect_path(api_img_path)
+        api_params = dict(api_params, bboxes=rect["bboxes"])
+    elif rect is not None:
+        logger.info(f"[RECTIFY] send false(1단계)라 관제에는 원본을 보냅니다. 보냈다면: 사진 {rect_path(api_img_path)}, "
+                    f"상자 {len(rect['bboxes'])}개, {rect['ref_w']}x{rect['ref_h']} event_id={event_id}")
     plate_future = api_params.get('plate_future')
     if api_params['event_name'] == SPEEDING_EVENT and plate_future is None:
         # 번호판을 읽지 않는 과속 이벤트(원본 추출 꺼짐): 차량번호가 없어 관제로 보내지 않음
@@ -1825,8 +1901,16 @@ def _save_and_send_task(img, img_path, api_img, api_img_path, api_params):
                 # 관제 사진을 번호판이 읽힌 원본 장면(write_api_scene)으로 바꿉니다. 판정 순간 화면은 차가 이미 지나가
                 # 번호판이 안 보일 때가 많습니다. 상자 좌표·크기도 그 사진 기준으로 보냅니다.
                 try:
-                    shutil.copyfile(scene["path"], api_img_path)
-                    params.update(bboxes=[dict(b, box=list(scene["box"])) for b in api_params['bboxes']],
+                    box = list(scene["box"])
+                    if rect is not None and rect["send"]:
+                        # 보정 2단계 + 원본 장면(FULLRES): 장면 사진도 그 크기용 H_f로 보정해 보냅니다.
+                        Hs = rectify_matrix(rect, *scene["size"])
+                        if not cv2.imwrite(api_img_path, rectify_image(cv2.imread(scene["path"]), Hs)):
+                            raise OSError(f"cv2.imwrite 실패: {api_img_path}")
+                        box = rectify_box(Hs, box, *scene["size"])
+                    else:
+                        shutil.copyfile(scene["path"], api_img_path)
+                    params.update(bboxes=[dict(b, box=box) for b in api_params['bboxes']],
                                   img_width=scene["size"][0], img_height=scene["size"][1])
                 except Exception as e:
                     logger.warning(f"[SPEEDING API] 관제 사진을 원본 장면으로 못 바꿔 판정 순간 사진을 보냅니다. event_id={event_id}: {e}")
@@ -1885,10 +1969,11 @@ def _write_jsonl_records(path, records):
         logger.error(f"[InferLog] JSONL write failed: {path} | {e}")
 
 def save_event_image_with_mark(frame, ip, event_type, bbox, tid, crane_id, cctv_id, objects_meta, event_id, event_ts,
-                               api_event_type, ocr_future=None, plate_future=None):
+                               api_event_type, ocr_future=None, plate_future=None, rectify=None):
     """원본 프레임 이미지를 로컬에 저장하고 탐지 메타데이터를 API 큐에 등록합니다.
     ocr_future(콘 NG)가 있으면 컨테이너 번호를 읽은 뒤 detectedObjects에 넣어 보냅니다(container_ocr_api_fields).
-    plate_future(과속)가 있으면 번호판을 읽은 뒤 regNo를 넣어 보냅니다(speeding_api_objects)."""
+    plate_future(과속)가 있으면 번호판을 읽은 뒤 regNo를 넣어 보냅니다(speeding_api_objects).
+    rectify(카메라 설정)가 있으면 보정 좌표(rect_bboxes)·보정 행렬을 돌려주는 meta에 넣고, 보정 사진은 저장 일꾼이 만듭니다."""
     if IMAGE_SAVER_POOL._work_queue.qsize() > 50:
         logger.warning("이미지 저장 큐가 포화 상태입니다. 저장을 스킵합니다.")
         return
@@ -1938,8 +2023,22 @@ def save_event_image_with_mark(frame, ip, event_type, bbox, tid, crane_id, cctv_
             'img_width': w,
             'img_height': h,
             'ocr_future': ocr_future,
-            'plate_future': plate_future
+            'plate_future': plate_future,
+            'rect': None
         }
+        if rectify:
+            try:
+                # 보정 좌표: 상자 네 꼭짓점을 이 사진 크기용 H_f로 옮긴 감싸는 상자. meta의 rectify는 카메라 설정과 같은 모양
+                # (ref_w·ref_h = 이 사진 크기, H = H_f)이라 녹화기가 영상 크기에 맞춰 다시 쓸 수 있습니다.
+                Hf = rectify_matrix(rectify, w, h)
+                rect = {"ref_w": w, "ref_h": h, "H": [float(v) for v in Hf.flatten()], "send": bool(rectify.get("send"))}
+                rect_bboxes = [dict(b, box=rectify_box(Hf, b["box"], w, h)) for b in ai_detected_bboxes]
+                api_params['rect'] = dict(rect, Hf=Hf, bboxes=rect_bboxes, bbox=rectify_box(Hf, [x1, y1, x2, y2], w, h),
+                                          tid=tid)
+                evidence_paths.update(rect_bboxes=rect_bboxes, rectify=rect, rect_image_path=rect_path(img_path),
+                                      rect_api_img_path=rect_path(api_img_path))
+            except Exception as e:
+                logger.warning(f"[RECTIFY] 보정 설정을 못 써 원본만 남깁니다(cameras.json rectify 확인) event_id={event_id}: {e}")
 
         IMAGE_SAVER_POOL.submit(_save_and_send_task, img, img_path, api_img, api_img_path, api_params)
         append_event_audit_record(
@@ -2573,6 +2672,12 @@ class VideoRecorder:
             why = "관제 activeStreaming false" if RECEIVER_ACTIVE_STREAMING is False else f"{receiver_site().upper()} 기본값"
             logger.info(f"[VIDEO API] 영상을 관제로 보내지 않습니다({why}, 사진만). 단말에 남김: {fpath} event_id={event_id}")
             return
+        rect = meta.get("rectify")
+        if rect and rect.get("send") and meta.get("rect_video_path"):
+            fpath, codec = meta["rect_video_path"], "h264"   # 보정 2단계: 보정 영상을 보냅니다(크기는 원본과 같음)
+        elif rect:
+            logger.info(f"[RECTIFY] send {bool(rect.get('send'))}라 관제에는 원본 영상을 보냅니다. 보정 영상: "
+                        f"{meta.get('rect_video_path') or '못 만듦'}, {size[0]}x{size[1]} event_id={event_id}")
         try:
             submit_event_send(send_event_video_to_receiver, fpath, copy.deepcopy(meta),
                               size[0], size[1], frame_count, fps, codec)
@@ -2635,8 +2740,19 @@ class VideoRecorder:
             span = state["last_ts"] - state["first_ts"]
             # 재생 속도 = 실제로 녹화한 장수 ÷ 걸린 시간. 1분 구간이면 영상도 약 1분입니다.
             fps = (frames - 1) / span if frames > 1 and span > 0 else clip["fps"]
-            codec = self._finish_clip(state["raw"], state["fpath"], fps)
             meta = clip["meta"]
+            rect_cfg = meta.get("rectify") if isinstance(meta, dict) else None
+            if rect_cfg:
+                # 보정 영상: H.264 변환(_finish_clip)이 녹화 원본(mp4v)을 지우기 전에 같은 원본으로 한 번 더 인코딩합니다.
+                # 녹화 화면에 그린 상자·글자도 같이 보정됩니다. 실패하면 원본 영상만(rect_video_path None).
+                rect_video = rect_path(state["fpath"])
+                try:
+                    ok = rectify_video(state["raw"], rect_video, rectify_matrix(rect_cfg, *state["size"]), state["size"], fps)
+                except Exception as e:
+                    logger.warning(f"[RECTIFY] 보정 영상을 못 만들어 원본만 남깁니다({os.path.basename(rect_video)}): {e}")
+                    ok = False
+                meta["rect_video_path"] = rect_video if ok else None
+            codec = self._finish_clip(state["raw"], state["fpath"], fps)
             if isinstance(meta, dict):
                 meta.update({"video_path": state["fpath"], "infer_log_path": state["infer_log_path"],
                              "recorded_fps": round(fps, 3), "video_frames": frames, "video_codec": codec})
@@ -11351,6 +11467,8 @@ class Camera:
                         ocr_future=ocr_future,
                         # 과속: 관제 사진은 번호판(원본 추출 뒤 PLR)을 읽은 뒤 regNo를 넣어 보냅니다.
                         plate_future=plate_future_for(event_id) if ename == SPEEDING_EVENT and fullres_enabled(ename) else None,
+                        # 보정(cameras.json rectify): 증거를 보정본으로 한 벌 더 남깁니다(판정·검출은 원본 그대로).
+                        rectify=self.conf.get("rectify"),
                     )
                     if evidence_paths:
                         event_meta.update(evidence_paths)
@@ -12051,6 +12169,7 @@ class HealthCheckDaemon:
         if not isinstance(data, dict):
             return []
 
+        # 보정(rectify)을 켠 카메라도 roiSettings는 원본 화면 좌표로 받습니다(create_roi_snapshot 주석).
         roi_settings = data.get("roiSettings")
         if not roi_settings:
             return []
