@@ -6158,7 +6158,8 @@ class YTDischargeMonitor:
         self._lock_prev, self._lock_h, self._lifted = None, None, False
         self._plc_hist = deque()   # (시각, trolley_pos, hoist_pos), t_still_sec 동안
         self._t_last = self._t_prev = None   # 마지막 T와 그 전에 다른 값이었던 T(다가옴 판단)
-        self._drop_open = False
+        self._drop_held = None     # 열려 있는 창의 종류·F·위험구역·T(닫힐 때 close_grace_sec 동안 이어 씀)
+        self._grace_since = None   # 열린 창이 닫힐 조건이 된 시각
         self.carry = 0             # 낙하 위치 창이 열린 횟수
 
     def update(self, fid, t, tracks, roi_poly=None, frame_size=None, plc=None, lane=None):
@@ -6259,7 +6260,8 @@ class YTDischargeMonitor:
         방식을 못 쓰면(plc_drop 없음·PLC 없음) None이고, 그때는 컨테이너 추적 방식으로 판정합니다(4호기)."""
         pd = self.drop_cfg
         if pd is None or plc is None or frame_size is None:
-            self._lock_prev, self._lock_h, self._lifted, self._drop_open = None, None, False, False
+            self._lock_prev, self._lock_h, self._lifted = None, None, False
+            self._drop_held = self._grace_since = None   # PLC가 끊기면 바로 닫음
             self._plc_hist.clear()
             self._t_last = self._t_prev = None
             return None
@@ -6326,14 +6328,34 @@ class YTDischargeMonitor:
                 dy = pd["ground_y"] * sy - cy
                 zone = [zone[0] + dx, zone[1] + dy, zone[2] + dx, zone[3] + dy]
         open_ = kind is not None and (gate if kind == "carry" else still) and box is not None and 0 <= cx < frame_size[0]
-        if open_ != self._drop_open:
-            self._drop_open = open_
-            self.carry += 1 if open_ else 0
+
+        def note(opened):
+            self.carry += 1 if opened else 0
             what = {"carry": "잠근 짐 운반", "loading": "빈 스프레더 내려옴(적하)", None: "운반·내려옴 아님"}[kind]
-            logger.info(f"[YT] plc {self.name} 낙하 위치 {'열림' if open_ else '닫힘'}({what}): T={T} H={H} "
+            logger.info(f"[YT] plc {self.name} 낙하 위치 {'열림' if opened else '닫힘'}({what}): T={T} H={H} "
                         f"lock_H={self._lock_h} 잠김 {locked} 착지 {plc['spreader_landPin']} 트롤리 정지 {still} "
                         f"다가옴 {approach} 차선 가운데 {centre} F의 T={t_drop} 길이 {key} "
                         f"F={[round(v) for v in box] if box else None} HDS={[round(v) for v in zone] if zone else None}")
+
+        held = self._drop_held
+        if held is not None and (kind not in (None, held["kind"]) or (held["kind"] == "carry" and not locked)
+                                 or (held["kind"] == "loading" and (locked or plc["spreader_landPin"] is True))):
+            # 바로 닫음: 창 종류가 바뀜, 운반은 풀림, 적하는 잠김·착지
+            note(False)
+            held = self._drop_held = self._grace_since = None
+        if open_:
+            if held is None:
+                note(True)
+            self._drop_held, self._grace_since = {"kind": kind, "box": box, "zone": zone, "t_drop": t_drop}, None
+        elif held is not None:
+            # 닫힐 조건이어도 close_grace_sec(기본 0) 안에는 같은 창으로 보고 마지막 F·위험구역·T로 이어 셉니다
+            # (운반 중 트롤리·호이스트가 같이 잠깐 멈추면 다가옴이 끊겨 헤드압착·사람 진입 시간이 처음부터 다시 세짐, 11/28 K1)
+            self._grace_since = t if self._grace_since is None else self._grace_since
+            if t - self._grace_since < float(pd.get("close_grace_sec", 0.0)):
+                kind, box, zone, t_drop, open_ = held["kind"], held["box"], held["zone"], held["t_drop"], True
+            else:
+                note(False)
+                self._drop_held = self._grace_since = None
         return {"open": open_, "kind": kind, "box": box, "hds_zone": zone, "carry": self.carry,
                 "size": "40ft twin" if key == "400" else f"{key}ft",
                 "hold_sec": float(pd["hold_sec"]), "min_ioa": float(pd["min_ioa"]),
