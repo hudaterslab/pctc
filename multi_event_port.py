@@ -6157,6 +6157,7 @@ class YTDischargeMonitor:
             logger.warning(f"[YT] {name} plc_drop에 {', '.join(missing)} 값이 없어 PLC 낙하 위치 판정을 안 씀(컨테이너 추적으로 판정)")
         self._lock_prev, self._lock_h, self._lifted = None, None, False
         self._plc_hist = deque()   # (시각, trolley_pos, hoist_pos), t_still_sec 동안
+        self._t_last = self._t_prev = None   # 마지막 T와 그 전에 다른 값이었던 T(다가옴 판단)
         self._drop_open = False
         self.carry = 0             # 낙하 위치 창이 열린 횟수
 
@@ -6246,6 +6247,12 @@ class YTDischargeMonitor:
         차선 방향 길이 len_px[스프레더 길이](트윈·400이면 "400"), 폭 width_px입니다(ref_w × ref_h 화면 기준 → 실제 화면으로 늘림).
         창(open)은 트롤리가 t_still_sec 동안 t_still 안에서 서 있고 F 가운데가 화면 안이며 다음 중 하나일 때 열립니다.
           carry: 잠근 뒤 hoist_pos가 lock_lift 넘게 줄었음(들어 올림, 풀 때까지 유지). 위치값만 씁니다(*_cmd 안 씀).
+            approach_h가 있고 plc_lanes가 있으면(11/28: H 2000을 지날 때 51/53번 트롤리가 아직 움직임) 차선으로 판단합니다.
+              다가옴(approach) = H ≥ approach_h, 가장 가까운 차선 가운데(plc_lanes 트롤리 범위의 가운데)가 snap_t 안,
+              직전에 다른 값이었던 T보다 그 가운데에 멀어지지 않음.
+              T가 차선 범위 안: 서 있거나 다가오면 열고 실제 T로 그림. 범위 밖이지만 snap_t 안: 다가오거나
+              (서 있고 H ≥ approach_h)면 열고 그 차선 가운데로 그림. 어느 차선 가운데와도 snap_t 넘게 멀면 안 엶.
+            approach_h나 plc_lanes가 없으면 서 있을 때만 실제 T로 엽니다(a5b7fe9와 같음).
           loading: 안 잠김·착지 안 함이고 빈 스프레더가 내려옴(hoist_pos가 t_still_sec 동안 descend_min 넘게 늘었거나
             land_h에서 near_landing 안이면서 올라가는 중이 아님). 서 있는 스프레더(226 대기 T 2385, H 1500)는 안 엽니다.
         방식을 못 쓰면(plc_drop 없음·PLC 없음) None이고, 그때는 컨테이너 추적 방식으로 판정합니다(4호기)."""
@@ -6253,8 +6260,11 @@ class YTDischargeMonitor:
         if pd is None or plc is None or frame_size is None:
             self._lock_prev, self._lock_h, self._lifted, self._drop_open = None, None, False, False
             self._plc_hist.clear()
+            self._t_last = self._t_prev = None
             return None
         T, H = plc["trolley_pos"], plc["hoist_pos"]
+        if T != self._t_last:   # 직전에 다른 값이었던 T(PLC는 1초쯤마다 바뀌고 프레임마다 같은 값이 옴)
+            self._t_prev, self._t_last = self._t_last, T
         locked = plc["spreader_twistLock"] is True
         if not locked:
             self._lock_h, self._lifted = None, False
@@ -6280,31 +6290,47 @@ class YTDischargeMonitor:
             kind = "loading"
         else:
             kind = None
+        approach, centre, t_drop, gate = False, None, T, still
+        # 차선은 PLC 차선 판정(yt_plc_target)과 같은 plc_lanes에서 읽습니다. approach_h가 없으면 안 씁니다(기본 plc_lanes는 더미).
+        lanes = self.config["plc_lanes"] if "approach_h" in pd else []
+        if self._lifted and lanes:
+            # 속도로 설 자리를 예측하지 않고(PLC 1초 간격이라 위치값보다 나쁨) 가장 가까운 차선 가운데로 붙입니다.
+            centre = min(((r["trolley_mm"][0] + r["trolley_mm"][1]) / 2.0 for r in lanes), key=lambda c: abs(T - c))
+            high, snap = H >= pd["approach_h"], abs(T - centre) <= pd.get("snap_t", 335)
+            approach = high and snap and self._t_prev is not None and abs(T - centre) <= abs(self._t_prev - centre)
+            if any(r["trolley_mm"][0] <= T < r["trolley_mm"][1] for r in lanes):
+                gate = still or approach   # 차선 범위 안: 실제 T로 그림
+            elif snap:
+                # 차선 범위 밖·가까운 차선 가운데가 snap_t 안: 서 있어도 그 가운데로 그림
+                # (차선 사이에서 잠깐 멈춘 트롤리의 실제 T로 그리면 옆 차선 헤드가 걸림, 11/28 K1 T 3492)
+                t_drop, gate = centre, approach or (still and high)
+            else:
+                gate = False   # 어느 차선과도 멀면 서 있어도 안 엶
         key = "400" if plc["spreader_twinMode"] or plc["spreader_length"] == 400 else str(plc["spreader_length"])
         length = pd["len_px"].get(key)
         sx, sy = frame_size[0] / pd["ref_w"], frame_size[1] / pd["ref_h"]
-        cx, cy = (pd["land_x0"] + pd["land_q"] * (T - pd["land_t0"])) * sx, pd["land_y"] * sy
+        cx, cy = (pd["land_x0"] + pd["land_q"] * (t_drop - pd["land_t0"])) * sx, pd["land_y"] * sy
         box = zone = None
         if length is not None:
             # shortcut: 세로 차선(226, 트롤리가 x로 움직임)만 됩니다. 가로 차선 카메라는 가운데 식부터 y로 바꿔야 합니다.
             half_l, half_w = length * sy / 2.0, pd["width_px"] * sx / 2.0
             box = [cx - half_w, cy - half_l, cx + half_w, cy + half_l]
             zone = _yt_expand(box, pd["hds_margin_w"] * pd["width_px"] * sx, pd["hds_margin_l"] * length * sy)
-        open_ = kind is not None and still and box is not None and 0 <= cx < frame_size[0]
+        open_ = kind is not None and (gate if kind == "carry" else still) and box is not None and 0 <= cx < frame_size[0]
         if open_ != self._drop_open:
             self._drop_open = open_
             self.carry += 1 if open_ else 0
             what = {"carry": "잠근 짐 운반", "loading": "빈 스프레더 내려옴(적하)", None: "운반·내려옴 아님"}[kind]
             logger.info(f"[YT] plc {self.name} 낙하 위치 {'열림' if open_ else '닫힘'}({what}): T={T} H={H} "
-                        f"lock_H={self._lock_h} 잠김 {locked} 착지 {plc['spreader_landPin']} 트롤리 정지 {still} 길이 {key} "
-                        f"F={[round(v) for v in box] if box else None}")
+                        f"lock_H={self._lock_h} 잠김 {locked} 착지 {plc['spreader_landPin']} 트롤리 정지 {still} "
+                        f"다가옴 {approach} 차선 가운데 {centre} 길이 {key} F={[round(v) for v in box] if box else None}")
         return {"open": open_, "kind": kind, "box": box, "hds_zone": zone, "carry": self.carry,
                 "size": "40ft twin" if key == "400" else f"{key}ft",
                 "hold_sec": float(pd["hold_sec"]), "min_ioa": float(pd["min_ioa"]),
                 # 헤드를 못 본 YT: F가 샤시 끝 밖으로 이만큼 넘게 나가면 알람(기본 스프레더 길이 F의 10%)
                 "overhang_px": float(pd["overhang_px"]) * sy if "overhang_px" in pd else 0.1 * (length or 0.0) * sy,
                 "T": T, "H": H, "lock_H": self._lock_h, "spreader_length": plc["spreader_length"],
-                "twin": plc["spreader_twinMode"]}
+                "twin": plc["spreader_twinMode"], "approach": approach, "lane_t": centre}
 
     def _log_stats(self, t, containers):
         """topdown에서 본 컨테이너·탱크를 10초씩 모아, 하나라도 봤으면 한 줄 남깁니다(11/27).
@@ -6415,7 +6441,8 @@ class YTHeadCrushDetector(_YTDetectorBase):
                         'hold_sec': drop["hold_sec"], 'min_ioa': drop["min_ioa"], 'overhang_px': drop["overhang_px"],
                         'footprint': drop["box"], 'trolley_pos': drop["T"], 'hoist_pos': drop["H"],
                         'lock_hoist_pos': drop["lock_H"], 'spreader_length': drop["spreader_length"],
-                        'spreader_twin': drop["twin"], 'chassis_box': unit["chassis_box"], 'plc': unit["plc"],
+                        'spreader_twin': drop["twin"], 'approach': drop["approach"], 'lane_centre_t': drop["lane_t"],
+                        'chassis_box': unit["chassis_box"], 'plc': unit["plc"],
                     },
                 })
                 continue
@@ -6471,7 +6498,8 @@ class YTZonePersonDetector(_YTDetectorBase):
         if drop is not None:
             # PLC 낙하 위치 방식(plc_drop, 11/28): YT와 관계없이 낙하 바닥면 F를 hds_margin만큼 넓힌 구역, 창이 열린 동안만
             where = {"uid": None, "cycle": drop["carry"], "chassis_box": drop["box"],
-                     "plc": {k: drop[k] for k in ("kind", "T", "H", "lock_H", "spreader_length", "twin", "box")}}
+                     "plc": {k: drop[k] for k in ("kind", "T", "H", "lock_H", "spreader_length", "twin", "box",
+                                                  "approach", "lane_t")}}
             return [(where, drop["hds_zone"])] if drop["open"] else []
         ratio = float(self.config["danger_zone_width_ratio"])
         return [(unit, yt_danger_zone(unit["chassis_box"], unit["axis"], ratio))
