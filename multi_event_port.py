@@ -185,8 +185,12 @@ YT_ZONE_PERSON_EVENT = "yt_zone_person"
 YT_EVENTS = (YT_HEAD_CRUSH_EVENT, YT_ZONE_PERSON_EVENT)
 # 해측 추락 방지: 크레인에서 비스듬히 내려다보는 카메라 묶음(보통 3대)으로 안벽 끝 위험 구역의 사람을 봅니다.
 SEASIDE_PERSON_EVENT = "seaside_person"
-# topdown 모델(같은 엔진·추적기)을 쓰는 이벤트입니다.
-PERSON_TOPDOWN_EVENTS = (BACKREACH_EVENT, *YT_EVENTS, SEASIDE_PERSON_EVENT)
+# 안전모 미착용(hai multi_event.py HelmetDetector를 옮김, 11/28): 사람은 한진 모델(해측과 같은 사람 자리), 머리는 안전모 전용 모델.
+NO_HELMET_EVENT = "no_helmet"
+# 한진 모델 사람만 쓰는 이벤트(topdown 자리에서 한진 모델을 돌림). 해측은 person_model로 topdown도 고를 수 있습니다.
+HANJIN_PERSON_EVENTS = (SEASIDE_PERSON_EVENT, NO_HELMET_EVENT)
+# 사람 자리(엔진 결과 last_topdown_res·추적기 trk_topdown)를 쓰는 이벤트입니다.
+PERSON_TOPDOWN_EVENTS = (BACKREACH_EVENT, *YT_EVENTS, *HANJIN_PERSON_EVENTS)
 # topdown.dxnn 모델 키(system_config.json models 등의 키)입니다. 이 모델을 쓰는 이벤트(Backreach·YT)는 모두
 # 엔진 하나와 추적기 하나(Camera.trk_topdown)를 같이 씁니다. 사람·차량도 9클래스 topdown이 찾습니다.
 TOPDOWN_MODEL = "TOPDOWN"
@@ -199,6 +203,9 @@ TOPDOWN_CLASS_NAMES = ("YT_HEADER", "CONTAINER_40FT", "CONTAINER_20FT", "YT_CHAS
 HANJIN_MODEL = "HANJIN_V2"
 HANJIN_CLASS_NAMES = ("helmet", "head", "person", "normalvehicle", "lowerbody", "signalman", "trunklinetruck", "xband")
 HANJIN_PERSON_IDS = tuple(HANJIN_CLASS_NAMES.index(name) for name in ("person", "signalman"))
+# helmet_260622.dxnn(안전모 전용, PPU, 2클래스) 모델 키. 안전모 미착용 이벤트가 사람 머리의 착용 여부를 봅니다.
+HELMET_MODEL = "HELMET"
+HELMET_CLASS_NAMES = ("helmet", "no_helmet")
 # Backreach·YT 이벤트 tid = 이 값 + topdown 추적 번호(과속 1,000,000+·콘 900,000+와 겹치지 않게).
 TOPDOWN_TID_BASE = 3_000_000
 # 개인정보 블러용으로 topdown 클래스 번호를 메인 모델 번호로 바꿉니다(사람=얼굴 블러, 차량·YT=번호판 블러).
@@ -224,7 +231,7 @@ SIDE_CLASS_NAMES = ("container", "tank", "spreader", "person", "YT_HEADER")
 CONTAINER_OCR_DET_CLASS_NAMES = ("BIC", "TYPE")
 # 모델의 클래스 이름(model_confidences에 이름으로 적음). 이름이 빈 칸은 아직 없는 클래스입니다(번호로는 적을 수 있음).
 MODEL_CLASS_NAMES = {"MAIN_V2": SPEEDING_CLASS_NAMES, TOPDOWN_MODEL: TOPDOWN_CLASS_NAMES,
-                     HANJIN_MODEL: HANJIN_CLASS_NAMES, "FACE": ("face",),
+                     HANJIN_MODEL: HANJIN_CLASS_NAMES, HELMET_MODEL: HELMET_CLASS_NAMES, "FACE": ("face",),
                      "PLATE": ("plate",), "SIDE": SIDE_CLASS_NAMES, "CONE": ("cone",),
                      "CONTAINER_OCR_DET": CONTAINER_OCR_DET_CLASS_NAMES}
 
@@ -431,7 +438,13 @@ def load_system_config():
             # 제외 구역은 cameras.json 카메라의 event_config.seaside_person에 마법사가 적습니다.
             # person_model: 사람 검출 모델 "HANJIN_V2"(hanjin_cctv_v2, 옆·비스듬한 시점) 또는 "TOPDOWN"(topdown PERSON).
             SEASIDE_PERSON_EVENT: {"enabled": True, "cooldown_sec": 60, "api_event_type": 14,
-                                   "blur_face": True, "blur_plate": False, "groups": {}, "person_model": "HANJIN_V2"}
+                                   "blur_face": True, "blur_plate": False, "groups": {}, "person_model": "HANJIN_V2"},
+            # 안전모 미착용(hai에서 옮김). 관제에 이벤트 번호가 없어 api_event_type None = 단말에만 저장(11/28 사용자 결정).
+            # 사람 머리 쪽(위 40%)에 미착용 머리가 겹친 상태가 min_streak_sec 넘게 이어진 구간을 window_sec 안에서
+            # 합쳐 trigger_total_sec가 되면 냅니다(사이가 max_gap_sec 안이면 같은 구간). 머리 위쪽 끝이 화면 위 ignore_top_ratio 안인 사람은 보지 않습니다.
+            NO_HELMET_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": None, "blur_face": True,
+                              "blur_plate": True, "min_streak_sec": 2.0, "trigger_total_sec": 4.0, "max_gap_sec": 1.5,
+                              "window_sec": 30.0, "ignore_top_ratio": 0.2}
         },
         # NPU 모델 8개. 키는 model_confidences·model_output_formats·model_engine_pool_sizes와 같습니다.
         # - MAIN_V2(speeding 640x384, SPEEDING_CLASS_NAMES): 과속 카메라의 차량·컨테이너·리치스태커·야드트럭.
@@ -442,7 +455,8 @@ def load_system_config():
         # - CONE(cone 640x384, 1클래스 콘): 콘 NG 모서리 크롭(1280x736을 반으로 줄여 넣음)
         # - CONTAINER_OCR_DET(container_ocr_detector 1280x736, 2클래스: 0 BIC, 1 TYPE): 컨테이너 번호 OCR의 글자 영역.
         #   콘 NG가 처음 난 뒤에 올립니다(container_ocr).
-        # - HANJIN_V2(hanjin_cctv_v2, PPU, 8클래스): 해측 추락 방지 사람(person·signalman). 해측 카메라에만 올림
+        # - HANJIN_V2(hanjin_cctv_v2, PPU, 8클래스): 해측 추락 방지·안전모 미착용 사람(person·signalman). 그 카메라에만 올림
+        # - HELMET(helmet_260622, PPU, 2클래스: 0 helmet, 1 no_helmet): 안전모 미착용 머리. 안전모 카메라에만 올림
         # side·cone은 raw 출력이어야 합니다(PPU는 장치에서 0.25 미만을 버려 콘 0.01 기준을 못 씀).
         "models": {
             "MAIN_V2": "speeding.dxnn",
@@ -450,6 +464,7 @@ def load_system_config():
             "PLATE": "plate.dxnn",
             "TOPDOWN": "topdown.dxnn",
             "HANJIN_V2": "hanjin_cctv_v2.dxnn",
+            "HELMET": "helmet_260622.dxnn",
             "SIDE": "side.dxnn",
             "CONE": "cone.dxnn",
             "CONTAINER_OCR_DET": "container_ocr_detector.dxnn"
@@ -472,6 +487,7 @@ def load_system_config():
             "PLATE": {"plate": 0.1},
             "TOPDOWN": {name: 0.25 for name in TOPDOWN_CLASS_NAMES},
             "HANJIN_V2": {"person": 0.5, "signalman": 0.5},
+            "HELMET": {"helmet": 0.85, "no_helmet": 0.85},   # hai 현장 값
             "SIDE": {"container": 0.25, "tank": 0.25, "spreader": 0.25, "person": 0.5, "YT_HEADER": 0.25},
             "CONE": {"cone": 0.01},
             "CONTAINER_OCR_DET": {"BIC": 0.25, "TYPE": 0.25}
@@ -482,6 +498,7 @@ def load_system_config():
             "PLATE": "yolo",
             "TOPDOWN": "yolo",
             "HANJIN_V2": "ppu",
+            "HELMET": "ppu",
             "SIDE": "yolo",
             "CONE": "yolo",
             "CONTAINER_OCR_DET": "yolo"
@@ -496,6 +513,7 @@ def load_system_config():
             "PLATE": 1,
             "TOPDOWN": 2,
             "HANJIN_V2": 2,
+            "HELMET": 1,
             "SIDE": 2,
             "CONE": 2,
             "CONTAINER_OCR_DET": 1
@@ -5363,10 +5381,12 @@ def event_model_keys(events):
     keys = []
     if SPEEDING_EVENT in events:
         keys.append("MAIN_V2")
-    if any(name in events for name in PERSON_TOPDOWN_EVENTS if name != SEASIDE_PERSON_EVENT):
+    if any(name in events for name in PERSON_TOPDOWN_EVENTS if name not in HANJIN_PERSON_EVENTS):
         keys.append(TOPDOWN_MODEL)
     if SEASIDE_PERSON_EVENT in events and seaside_person_model() not in keys:
         keys.append(seaside_person_model())
+    if NO_HELMET_EVENT in events:
+        keys += [key for key in (person_pass_model(events), HELMET_MODEL) if key not in keys]
     return keys
 
 
@@ -5378,9 +5398,11 @@ def seaside_person_model():
 
 def person_pass_model(events):
     """카메라의 topdown 자리(검출·추적기 trk_topdown)에서 돌릴 모델 키. Backreach·YT가 있으면 topdown,
-    해측만 있으면 seaside_person_model(), 둘 다 없으면 None."""
-    if any(name in events for name in PERSON_TOPDOWN_EVENTS if name != SEASIDE_PERSON_EVENT):
-        return TOPDOWN_MODEL   # shortcut: 해측을 Backreach·YT와 한 카메라에 켜면 해측도 topdown PERSON을 씀. 그런 카메라가 생기면 모델을 따로 돌림
+    안전모가 있으면 한진 모델, 해측만 있으면 seaside_person_model(), 모두 없으면 None."""
+    if any(name in events for name in PERSON_TOPDOWN_EVENTS if name not in HANJIN_PERSON_EVENTS):
+        return TOPDOWN_MODEL   # shortcut: 해측·안전모를 Backreach·YT와 한 카메라에 켜면 topdown PERSON을 씀. 그런 카메라가 생기면 모델을 따로 돌림
+    if NO_HELMET_EVENT in events:
+        return HANJIN_MODEL
     return seaside_person_model() if SEASIDE_PERSON_EVENT in events else None
 
 
@@ -6466,6 +6488,140 @@ class SeaSidePersonDetector(BaseEventDetector):
 # ============================================================================
 
 
+class NoHelmetDetector(BaseEventDetector):
+    """안전모 미착용(no_helmet). hai multi_event.py HelmetDetector의 판정을 그대로 옮겼습니다(11/28).
+    사람은 한진 모델 사람(topdown_tracks, topdown PERSON 번호), 머리는 안전모 모델의 no_helmet(helmet_tracks)입니다.
+    사람 위 40% 안·좌우 15% 여유 안의 미착용 머리 중 머리 면적 대비 겹침(IoA)이 0.5 이상인 것을 그 사람 머리로 봅니다.
+    사람마다 세션(같은 추적 번호 또는 IoU 0.3)을 두고, min_streak_sec 넘게 이어진 구간을 window_sec 안에서 합쳐
+    trigger_total_sec가 되면 한 번 냅니다. 그때 머리 크롭 색이 주황·노랑 안전모 색이면 내지 않고 그 사람을 더 보지 않습니다
+    (hai 현장에서 그런 안전모를 미착용으로 잘못 봄). ROI가 있으면 발과 머리가 ROI 안일 때만 봅니다."""
+    gui_name = "NO-HELMET"
+    PERSON_ID = TOPDOWN_CLASS_NAMES.index("PERSON")
+    NO_HELMET_ID = HELMET_CLASS_NAMES.index("no_helmet")
+
+    def __init__(self, config, roi_poly=None, roi_lines=None):
+        super().__init__(config, roi_poly, roi_lines)
+        self.sessions = []
+        self.min_streak_sec = float(config.get("min_streak_sec", 2.0))
+        self.trigger_total_sec = float(config.get("trigger_total_sec", 4.0))
+        self.max_gap_sec = float(config.get("max_gap_sec", 1.5))
+        self.window_sec = float(config.get("window_sec", 30.0))
+        self.ignore_top_ratio = float(config.get("ignore_top_ratio", 0.2))
+        self.red_helmet_tids = set()
+
+    def _in_roi(self, point):
+        return self.roi_poly.size == 0 or cv2.pointPolygonTest(self.roi_poly, (float(point[0]), float(point[1])), False) >= 0
+
+    @staticmethod
+    def _head_crop(frame, box):
+        """머리 박스 위쪽 절반(안전모 색 확인용)."""
+        if frame is None:
+            return None
+        h_img, w_img = frame.shape[:2]
+        x1, y1, x2, y2 = (int(v) for v in box[:4])
+        x1, y1, x2, y2 = max(0, x1), max(0, y1), min(w_img, x2), min(h_img, y2)
+        if y2 <= y1 or x2 <= x1:
+            return None
+        roi = frame[y1:y1 + int((y2 - y1) * 0.5), x1:x2]
+        return roi.copy() if roi.size else None
+
+    @staticmethod
+    def _is_red_helmet(crops):
+        """크롭 평균 색의 중앙값이 H 10~40(OpenCV)·S 60 이상·R 100 이상이면 True(hai 기준 그대로)."""
+        h_means, s_means, r_means = [], [], []
+        for roi in crops:
+            if roi is None or roi.size == 0:
+                continue
+            hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+            r_means.append(float(np.mean(roi[:, :, 2])))
+            h_means.append(float(np.mean(hsv[:, :, 0])))
+            s_means.append(float(np.mean(hsv[:, :, 1])))
+        if not h_means:
+            return False
+        return 10 <= np.median(h_means) <= 40 and np.median(s_means) >= 60 and np.median(r_means) >= 100
+
+    def process(self, tracks, track_map, frame, fid, **kwargs):
+        """tracks·track_map(메인 모델)은 쓰지 않습니다. topdown_tracks·helmet_tracks는 [x1, y1, x2, y2, 추적 번호, 점수, 클래스]."""
+        now = time.time()
+        persons = kwargs.get('topdown_tracks')
+        persons = [p for p in (persons if persons is not None else []) if int(p[6]) == self.PERSON_ID]
+        heads = [t for t in kwargs.get('helmet_tracks', []) if int(t[6]) == self.NO_HELMET_ID]
+        ignore_y = frame.shape[0] * self.ignore_top_ratio if frame is not None else 0
+
+        found = []
+        for p in persons:
+            p_tid = int(p[4])
+            px1, py1, px2, py2 = (float(v) for v in p[:4])
+            if p_tid in self.red_helmet_tids or py1 <= ignore_y or not self._in_roi(((px1 + px2) / 2, py2)):
+                continue
+            ph, pw = max(1.0, py2 - py1), max(1.0, px2 - px1)
+            best, best_ioa = None, 0.0
+            for head in heads:
+                hx1, hy1, hx2, hy2 = (float(v) for v in head[:4])
+                hcx, hcy = (hx1 + hx2) / 2, (hy1 + hy2) / 2
+                if hcy > py1 + ph * 0.4 or not px1 - pw * 0.15 <= hcx <= px2 + pw * 0.15:
+                    continue
+                inter = max(0.0, min(hx2, px2) - max(hx1, px1)) * max(0.0, min(hy2, py2) - max(hy1, py1))
+                ioa = inter / max(1.0, (hx2 - hx1) * (hy2 - hy1))
+                if ioa > best_ioa:
+                    best, best_ioa = head, ioa
+            if best is None or best_ioa < 0.5 or not self._in_roi(((best[0] + best[2]) / 2, (best[1] + best[3]) / 2)):
+                continue
+            found.append({
+                'tid': p_tid, 'head_bbox': [float(v) for v in best[:4]], 'person_bbox': [px1, py1, px2, py2],
+                'objects': [{'label': 'no_helmet', 'box': [int(v) for v in best[:4]], 'score': float(best[5]),
+                             'tid': int(best[4]), 'class_id': self.NO_HELMET_ID}],
+                'context': {'person_tid': p_tid, 'no_helmet_tid': int(best[4]), 'no_helmet_score': float(best[5]),
+                            'ioa_with_person': round(best_ioa, 3), 'min_ioa': 0.5,
+                            'roi_checked': bool(self.roi_poly.size)},
+            })
+
+        for nh in found:
+            session = next((s for s in self.sessions if s['last_tid'] == nh['tid']
+                            or calculate_iou(nh['person_bbox'], s['last_person_bbox']) > 0.3), None)
+            crop = self._head_crop(frame, nh['head_bbox'])
+            if session is None:
+                session = {'start_time': now, 'last_seen_time': now, 'streaks': [[now, now]], 'triggered': False,
+                           'crops': deque(maxlen=5)}
+                self.sessions.append(session)
+            elif now - session['last_seen_time'] <= self.max_gap_sec:
+                session['streaks'][-1][1] = now
+            else:
+                session['streaks'].append([now, now])
+            session.update(last_seen_time=now, last_tid=nh['tid'], last_person_bbox=nh['person_bbox'],
+                           bbox=nh['head_bbox'], fid=fid, objects=nh['objects'], context=nh['context'])
+            if crop is not None:
+                session['crops'].append(crop)
+
+        triggered, active = [], []
+        for session in self.sessions:
+            if session['last_tid'] in self.red_helmet_tids or now - session['start_time'] > self.window_sec:
+                continue
+            valid = [end - start for start, end in session['streaks'] if end - start >= self.min_streak_sec]
+            if not session['triggered'] and sum(valid) >= self.trigger_total_sec:
+                session['triggered'] = True
+                if self._is_red_helmet(session['crops']):
+                    self.red_helmet_tids.add(session['last_tid'])
+                else:
+                    triggered.append({
+                        # 번호는 YT·Backreach·해측과 같은 규칙(TOPDOWN_TID_BASE + 사람 추적 번호)이라 화면에서 그 사람이 빨갛게 됩니다.
+                        'tid': TOPDOWN_TID_BASE + session['last_tid'], 'bbox': session['bbox'],
+                        'frame': frame.copy() if frame is not None else None, 'fid': session['fid'],
+                        'privacy_tracks': kwargs.get('privacy_tracks'), 'privacy_fid': fid,
+                        'objects': session['objects'],
+                        'decision_trace': {
+                            'detector': 'NoHelmetDetector', 'reason': 'no_helmet_duration_exceeded',
+                            'session_age_sec': round(now - session['start_time'], 3),
+                            'total_valid_sec': round(sum(valid), 3), 'trigger_total_sec': self.trigger_total_sec,
+                            'min_streak_sec': self.min_streak_sec, 'max_gap_sec': self.max_gap_sec,
+                            'valid_streaks': [round(v, 3) for v in valid], 'red_helmet_veto': False,
+                            'roi_buffer_size': len(session['crops']), **session['context']},
+                    })
+            active.append(session)
+        self.sessions = active
+        return triggered
+
+
 EVENT_REGISTRY = {
     BACKREACH_EVENT: BackreachDetector,
     SPEEDING_EVENT: SpeedingDetector,
@@ -6473,6 +6629,7 @@ EVENT_REGISTRY = {
     YT_HEAD_CRUSH_EVENT: YTHeadCrushDetector,
     YT_ZONE_PERSON_EVENT: YTZonePersonDetector,
     SEASIDE_PERSON_EVENT: SeaSidePersonDetector,
+    NO_HELMET_EVENT: NoHelmetDetector,
 }
 
 # ==========================================
@@ -9850,7 +10007,7 @@ class Camera:
     ALERTED_KEEP_SEC = 600.0
 
     def __init__(self, ip, conf, det_main_v2, det_face, det_plate, cam_id,
-                 det_topdown=None, radar_provider=None):
+                 det_topdown=None, radar_provider=None, det_helmet=None):
         self.ip = ip
         self.camera_key = ip
         self.conf = conf
@@ -9885,12 +10042,15 @@ class Camera:
         self.trk_speed = MotionTracker()
         # topdown 추적기. topdown을 쓰는 이벤트(Backreach·YT)가 같이 씁니다.
         self.trk_topdown = SimpleTracker()
+        # 안전모 전용 모델(helmet·no_helmet) 추적기와 그 모델의 마지막 검출(run_camera_inference가 채움).
+        self.trk_helmet = SimpleTracker()
+        self.last_helmet_res = None
 
         # 영상 수신기는 이벤트들의 수신 이름표(stream_spec)를 모아 카메라마다 하나 만듭니다(_reader_spec).
         # 추론용 프레임은 이 카메라 모델 중 가장 큰 입력 크기 안으로 줄이고, 원본 프레임도 함께 받습니다.
         self._reader_inference_size = None
         input_sizes = [(int(d.input_width), int(d.input_height))
-                       for d in (det_main_v2, det_topdown)
+                       for d in (det_main_v2, det_topdown, det_helmet)
                        if d is not None and getattr(d, 'input_width', None) and getattr(d, 'input_height', None)]
         if CONE_NG_EVENT in self.events:
             # 콘 판정은 원본 프레임(side·cone 모델)으로 하고, 추론용 프레임(화면·녹화·NG 사진)은 640 안으로
@@ -10081,7 +10241,8 @@ class Camera:
         그 사이는 직전 검출을 다시 씁니다(화면·추적은 계속). Backreach OFF·YT가 멈춰 10초를 기다리는 동안은 초당 3장으로
         스프레더·YT를 충분히 찾고, 감시가 시작되면 객체·5초 이탈·사람 진입을 놓치지 않게 매 프레임 추론합니다.
         1280 모델이 NPU를 많이 써서, 감시 OFF인 동안 아낀 NPU를 콘 카메라가 씁니다.
-        해측 추락 방지는 위험 구역 근처(near_zone_m)에 사람이 보이는 동안 매 프레임 추론합니다."""
+        해측 추락 방지는 위험 구역 근처(near_zone_m)에 사람이 보이는 동안 매 프레임 추론합니다.
+        안전모 카메라는 늘 매 프레임 추론합니다(머리는 작고 몇 초 이어져야 판정이라 줄이면 놓침)."""
         now = time.monotonic() if now is None else now
         handler = self.handlers.get(BACKREACH_EVENT) or self.handlers.get(SEASIDE_PERSON_EVENT)
         idle_fps = float((handler.config if handler is not None else {}).get("idle_infer_fps", 3.0) or 0.0)
@@ -10089,6 +10250,7 @@ class Camera:
         seaside = self.handlers.get(SEASIDE_PERSON_EVENT)
         seaside_near = seaside is not None and seaside.near(now)
         due = (self._read_backreach_state()[0] == 1 or yt_armed or seaside_near or idle_fps <= 0
+               or NO_HELMET_EVENT in self.handlers
                or self._last_backreach_infer is None or now - self._last_backreach_infer >= 1.0 / idle_fps)
         if due:
             self._last_backreach_infer = now
@@ -10652,6 +10814,15 @@ class Camera:
                     'privacy_tracks': topdown_privacy_tracks(t_topdown),
                     'topdown_tracks': t_topdown,
                     'camera_key': self.camera_key,
+                }
+            elif ename == NO_HELMET_EVENT:
+                # 안전모: 사람 자리의 한진 사람 추적과 안전모 모델 머리 추적(trk_helmet)을 받습니다. 블러는 해측과 같습니다.
+                helmet = self.last_helmet_res if self.last_helmet_res is not None else np.empty((0, 6))
+                t_helmet = self.trk_helmet.update(helmet)
+                kwargs = {
+                    'privacy_tracks': topdown_privacy_tracks(t_topdown),
+                    'topdown_tracks': t_topdown,
+                    'helmet_tracks': t_helmet if len(t_helmet) else np.empty((0, 7)),
                 }
 
             try:
@@ -11851,6 +12022,7 @@ def main():
             event_models.get("MAIN_V2") if "MAIN_V2" in event_model_keys(events) else None,
             d_face, d_plate, cam_id=cam_id,
             det_topdown=event_models.get(person_pass_model(events)) if person_pass_model(events) else None,
+            det_helmet=event_models.get(HELMET_MODEL) if NO_HELMET_EVENT in events else None,
         )
 
     cams = []
@@ -11936,10 +12108,15 @@ def main():
                 model = event_models.get(key)
                 if model is None:
                     cam.last_topdown_res = None
-                elif key == HANJIN_MODEL:   # 해측만 켠 카메라: 한진 모델의 사람만 topdown PERSON으로
+                elif key == HANJIN_MODEL:   # 해측·안전모 카메라: 한진 모델의 사람만 topdown PERSON으로
                     cam.last_topdown_res = hanjin_persons_as_topdown(model.infer(fr))
                 else:
                     cam.last_topdown_res = detection_array(model.infer(fr))
+                # 안전모 머리는 사람과 같은 프레임에서 찾습니다(다른 프레임이면 움직이는 사람과 머리가 어긋남).
+                # 같은 워커 스레드에서 바로 run_logic이 읽습니다(last_topdown_res와 같음).
+                if NO_HELMET_EVENT in cam.events:
+                    helmet = event_models.get(HELMET_MODEL)
+                    cam.last_helmet_res = detection_array(helmet.infer(fr)) if helmet is not None else None
                 # 새로 추론한 검출의 스프레더로 Backreach 감시 ON·OFF를 정합니다(다시 쓰는 검출은 세지 않음).
                 cam.update_backreach_gate(cam.last_topdown_res)
             d_topdown = cam.last_topdown_res
