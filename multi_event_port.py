@@ -6253,7 +6253,8 @@ class YTDischargeMonitor:
               트롤리 범위의 가운데)가 snap_t 안, 직전에 다른 값이었던 T보다 그 가운데에 멀어지지 않음.
               T가 차선 범위 안: 서 있거나 다가오면 열고 실제 T로 그림. 범위 밖이지만 snap_t 안: 다가오거나
               (서 있고 H ≥ approach_h이고 내려오는 중)이면 열고 그 차선 가운데로 그림. 어느 차선 가운데와도 snap_t 넘게
-              멀면 안 엶.
+              멀면(보정 안 된 차선, lane "unknown") 서 있고 (H ≥ approach_h이고 내려오는 중이거나 land_h에서
+              near_landing 안)일 때만 실제 T로 엶.
             approach_h나 plc_lanes가 없으면 서 있을 때만 실제 T로 엽니다(a5b7fe9와 같음).
           loading: 안 잠김·착지 안 함이고 빈 스프레더가 내려옴(hoist_pos가 t_still_sec 동안 descend_min 넘게 늘었거나
             land_h에서 near_landing 안이면서 올라가는 중이 아님). 서 있는 스프레더(226 대기 T 2385, H 1500)는 안 엽니다.
@@ -6286,31 +6287,37 @@ class YTDischargeMonitor:
         descending = full and H - hist[0][2] >= pd.get("descend_min", 50)
         # 풀고 올라가는 빈 스프레더(H가 줄어듦)는 land_h 근처를 지나가도 적하로 안 봅니다(11/28).
         rising = full and hist[0][2] - H >= pd.get("descend_min", 50)
-        near = "land_h" in pd and abs(H - pd["land_h"]) <= pd.get("near_landing", 400) and not rising
+        land_band = "land_h" in pd and abs(H - pd["land_h"]) <= pd.get("near_landing", 400)
+        near = land_band and not rising
         if self._lifted:
             kind = "carry"
         elif not locked and plc["spreader_landPin"] is not True and (descending or near):
             kind = "loading"
         else:
             kind = None
-        approach, centre, t_drop, gate = False, None, T, still
+        approach, centre, t_drop, gate, lane = False, None, T, still, None
         # 차선은 PLC 차선 판정(yt_plc_target)과 같은 plc_lanes에서 읽습니다. approach_h가 없으면 안 씁니다(기본 plc_lanes는 더미).
         lanes = self.config["plc_lanes"] if "approach_h" in pd else []
         if self._lifted and lanes:
             # 속도로 설 자리를 예측하지 않고(PLC 1초 간격이라 위치값보다 나쁨) 가장 가까운 차선 가운데로 붙입니다.
-            centre = min(((r["trolley_mm"][0] + r["trolley_mm"][1]) / 2.0 for r in lanes), key=lambda c: abs(T - c))
+            row = min(lanes, key=lambda r: abs(T - (r["trolley_mm"][0] + r["trolley_mm"][1]) / 2.0))
+            centre = (row["trolley_mm"][0] + row["trolley_mm"][1]) / 2.0
+            band = next((r for r in lanes if r["trolley_mm"][0] <= T < r["trolley_mm"][1]), None)
             high, snap = H >= pd["approach_h"], abs(T - centre) <= pd.get("snap_t", 335)
+            lane = band["lane"] if band else row["lane"] if snap else "unknown"
             # 호이스트가 내려오는 중(descending)이어야 합니다: 운반 높이(226 H 2000)로 차선을 지나가면 안 엶(11/28 12:58 20ft).
             approach = (high and descending and snap and self._t_prev is not None
                         and abs(T - centre) <= abs(self._t_prev - centre))
-            if any(r["trolley_mm"][0] <= T < r["trolley_mm"][1] for r in lanes):
+            if band is not None:
                 gate = still or approach   # 차선 범위 안: 실제 T로 그림
             elif snap:
                 # 차선 범위 밖·가까운 차선 가운데가 snap_t 안: 서 있어도 그 가운데로 그림
                 # (차선 사이에서 잠깐 멈춘 트롤리의 실제 T로 그리면 옆 차선 헤드가 걸림, 11/28 K1 T 3492)
                 t_drop, gate = centre, approach or (still and high and descending)
             else:
-                gate = False   # 어느 차선과도 멀면 서 있어도 안 엶
+                # 보정 안 된 차선(어느 차선 가운데와도 snap_t 넘게 멂): 서 있고 짐이 내려오거나(H ≥ approach_h)
+                # 착지 높이 근처면 실제 T로 엶. 운반 높이로 멈춘 것(안 내려옴·착지 높이 아님)은 안 엶(11/28)
+                gate = still and ((high and descending) or land_band)
         key = "400" if plc["spreader_twinMode"] or plc["spreader_length"] == 400 else str(plc["spreader_length"])
         length = pd["len_px"].get(key)
         sx, sy = frame_size[0] / pd["ref_w"], frame_size[1] / pd["ref_h"]
@@ -6334,7 +6341,8 @@ class YTDischargeMonitor:
             what = {"carry": "잠근 짐 운반", "loading": "빈 스프레더 내려옴(적하)", None: "운반·내려옴 아님"}[kind]
             logger.info(f"[YT] plc {self.name} 낙하 위치 {'열림' if opened else '닫힘'}({what}): T={T} H={H} "
                         f"lock_H={self._lock_h} 잠김 {locked} 착지 {plc['spreader_landPin']} 트롤리 정지 {still} "
-                        f"다가옴 {approach} 차선 가운데 {centre} F의 T={t_drop} 길이 {key} "
+                        f"다가옴 {approach} 차선 {f'미등록 T={T}' if lane == 'unknown' else lane} 차선 가운데 {centre} "
+                        f"F의 T={t_drop} 길이 {key} "
                         f"F={[round(v) for v in box] if box else None} HDS={[round(v) for v in zone] if zone else None}")
 
         held = self._drop_held
@@ -6362,7 +6370,9 @@ class YTDischargeMonitor:
                 # 헤드를 못 본 YT: F가 샤시 끝 밖으로 이만큼 넘게 나가면 알람(기본 스프레더 길이 F의 10%)
                 "overhang_px": float(pd["overhang_px"]) * sy if "overhang_px" in pd else 0.1 * (length or 0.0) * sy,
                 "T": T, "H": H, "lock_H": self._lock_h, "spreader_length": plc["spreader_length"],
-                "twin": plc["spreader_twinMode"], "approach": approach, "lane_t": centre, "t_drop": t_drop}
+                "twin": plc["spreader_twinMode"], "approach": approach, "lane_t": centre, "t_drop": t_drop,
+                # 차선 번호(plc_lanes), "unknown" = 보정 안 된 차선, None = 차선 판단 안 씀(approach_h·plc_lanes 없음)
+                "lane": lane}
 
     def _log_stats(self, t, containers):
         """topdown에서 본 컨테이너·탱크를 10초씩 모아, 하나라도 봤으면 한 줄 남깁니다(11/27).
@@ -6474,6 +6484,7 @@ class YTHeadCrushDetector(_YTDetectorBase):
                         'footprint': drop["box"], 'trolley_pos': drop["T"], 'hoist_pos': drop["H"],
                         'lock_hoist_pos': drop["lock_H"], 'spreader_length': drop["spreader_length"],
                         'spreader_twin': drop["twin"], 'approach': drop["approach"], 'lane_centre_t': drop["lane_t"],
+                        'lane': drop["lane"],
                         'chassis_box': unit["chassis_box"], 'plc': unit["plc"],
                     },
                 })
@@ -6532,7 +6543,7 @@ class YTZonePersonDetector(_YTDetectorBase):
             # 바닥 높이 자리로 옮김, _plc_drop), 창이 열린 동안만
             where = {"uid": None, "cycle": drop["carry"], "chassis_box": drop["box"],
                      "plc": {k: drop[k] for k in ("kind", "T", "H", "lock_H", "spreader_length", "twin", "box",
-                                                  "approach", "lane_t", "t_drop")}}
+                                                  "approach", "lane_t", "t_drop", "lane")}}
             return [(where, drop["hds_zone"])] if drop["open"] else []
         ratio = float(self.config["danger_zone_width_ratio"])
         return [(unit, yt_danger_zone(unit["chassis_box"], unit["axis"], ratio))
