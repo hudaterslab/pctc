@@ -5807,9 +5807,10 @@ class _YTUnit:
         self.last_seen = t
         self.head = head
         self.chassis = chassis   # 마지막으로 본 빈·반 샤시(샤시만 보인 YT에 헤드를 짝지을 때, view의 헤드 대신)
-        self.travel = None       # 헤드가 마지막으로 움직인 (dx, dy). 가상 샤시를 그 반대쪽(지나온 쪽)에 둡니다.
+        self.travel = None       # 헤드가 마지막으로 달려온 (dx, dy). 가상 샤시를 그 반대쪽(지나온 쪽)에 둡니다.
         # 헤드를 봤으면 헤드 가운데로, 샤시만 봤으면 샤시 가운데로 정지를 잽니다.
         self.anchor = _yt_center((head or chassis).box)
+        self.drive_from = self.anchor   # travel을 재는 기준점(헤드가 헤드 길이 이상 달릴 때마다, 갠트리 이동 중에 옮김)
         self.container = None
         self.container_seen = None
         self.evaluation = None
@@ -5871,8 +5872,8 @@ class _YTUnit:
         self.evaluation = None
         self.dev_since = None
 
-    def observe(self, head, chassis, t, cfg, hint):
-        """이번 프레임의 헤드·샤시를 반영합니다(둘 중 하나는 None일 수 있음)."""
+    def observe(self, head, chassis, t, cfg, hint, gantry=False):
+        """이번 프레임의 헤드·샤시를 반영합니다(둘 중 하나는 None일 수 있음). gantry는 PLC로 본 갠트리 이동 중(최근 5초)."""
         if chassis is not None:
             self.chassis = chassis
         if head is None and self.head is not None:
@@ -5882,7 +5883,7 @@ class _YTUnit:
         if head is not None and self.head is None:
             # 샤시만 보던 YT에 헤드가 붙음: 한 YT로 합쳐 정차 시간은 이어 세고, 이제부터 헤드로 잽니다.
             self.head = head
-            self.anchor = _yt_center(head.box)
+            self.anchor = self.drive_from = _yt_center(head.box)
             self.chassis_source = "detected"
             self.set_geometry(head.box, self.chassis_box)
         box = (head or chassis).box
@@ -5894,7 +5895,15 @@ class _YTUnit:
             self.log_restart(t, cfg, f"{'헤드' if head is not None else '샤시'} {math.dist(center, self.anchor):.0f}px "
                                      f"움직임(기준 {ratio * self.length:.0f}px)")
             dx, dy = center[0] - self.anchor[0], center[1] - self.anchor[1]
-            self.travel = (dx, dy)
+            if head is not None:
+                # 가상 샤시 방향(travel)은 실제로 달려온 이동으로만 정합니다: 기준점에서 차선 방향으로 헤드 길이 이상.
+                # 상자 흔들림(정지 기준 8~13px)은 정차만 다시 세고, 갠트리 이동 중(화면이 통째로 밀림)은 기준점만 옮깁니다(11/28).
+                drive = (center[0] - self.drive_from[0], center[1] - self.drive_from[1])
+                if gantry:
+                    self.drive_from = center
+                elif abs(drive[self.axis]) >= head.box[self.axis + 2] - head.box[self.axis]:
+                    self.travel = drive
+                    self.drive_from = center
             self.anchor = center
             self.stop_since = t
             self.waited = False
@@ -6095,6 +6104,7 @@ class YTDischargeMonitor:
         self._stats = None      # 10초 동안 topdown에서 본 컨테이너·탱크 수([YT] stats 로그)
         # 가상 샤시 값(virtual_chassis). 헤드+샤시 짝을 볼 때마다 그 짝으로 바꿉니다(_learn_chassis).
         self.hint = dict(self.config["virtual_chassis"])
+        self.gantry_at = None   # PLC gantry_cmd가 마지막으로 true였던 시각
 
     def update(self, fid, t, tracks, roi_poly=None, frame_size=None, plc=None, lane=None):
         """프레임 하나를 반영합니다. tracks는 topdown 트랙 [x1, y1, x2, y2, 추적 번호, 점수, 클래스] 배열(t_topdown),
@@ -6122,6 +6132,10 @@ class YTDischargeMonitor:
 
             matched = set()
             half_classes = cfg["half_chassis_classes"]
+            if plc is not None and plc["gantry_cmd"] is True:
+                self.gantry_at = t
+            # gantry_cmd는 이동 중 1~2초마다 깜빡여서 마지막 true에서 5초까지 이동 중으로 봅니다(PLC 없으면 안 봄).
+            gantry = plc is not None and self.gantry_at is not None and t - self.gantry_at <= 5.0
             pairs = _yt_pair_heads(heads, chassis, half_classes)
             for head, ch in pairs:
                 if ch is not None:
@@ -6134,7 +6148,7 @@ class YTDischargeMonitor:
                     self.next_uid += 1
                     self.units.append(unit)
                 matched.add(unit.uid)
-                unit.observe(head, ch, t, cfg, self.hint)
+                unit.observe(head, ch, t, cfg, self.hint, gantry)
             for ch in chassis:
                 if any(ch is paired for _, paired in pairs):
                     continue
