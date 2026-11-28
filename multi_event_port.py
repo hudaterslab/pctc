@@ -6272,6 +6272,7 @@ class YTDischargeMonitor:
         if drop_cfg and missing:
             logger.warning(f"[YT] {name} plc_drop에 {', '.join(missing)} 값이 없어 PLC 낙하 위치 판정을 안 씀(컨테이너 추적으로 판정)")
         self._lock_prev, self._lock_h, self._lifted = None, None, False
+        self._came_down = False    # 마지막 잠김 뒤 안 잠긴 빈 스프레더가 내려온 적 있음(적하 창 조건)
         self._plc_hist = deque()   # (시각, trolley_pos, hoist_pos), t_still_sec 동안
         self._t_last = self._t_prev = None   # 마지막 T와 그 전에 다른 값이었던 T(다가옴 판단)
         self._drop_held = None     # 열려 있는 창의 종류·F·위험구역·T(닫힐 때 close_grace_sec 동안 이어 씀)
@@ -6374,10 +6375,12 @@ class YTDischargeMonitor:
             approach_h나 plc_lanes가 없으면 서 있을 때만 실제 T로 엽니다(a5b7fe9와 같음).
           loading: 안 잠김·착지 안 함이고 빈 스프레더가 내려옴(hoist_pos가 t_still_sec 동안 descend_min 넘게 늘었거나
             land_h에서 near_landing 안이면서 올라가는 중이 아님). 서 있는 스프레더(226 대기 T 2385, H 1500)는 안 엽니다.
+            마지막 잠김 뒤 안 잠긴 채 내려온 적이 있어야 엽니다(양하에서 풀고 올라가는 스프레더가 착지 높이 근처에서
+            잠깐 서면 적하 창이 3~7초 열려 HDS가 났음, 11/29 02:38·03:19).
         방식을 못 쓰면(plc_drop 없음·PLC 없음) None이고, 그때는 컨테이너 추적 방식으로 판정합니다(4호기)."""
         pd = self.drop_cfg
         if pd is None or plc is None or frame_size is None:
-            self._lock_prev, self._lock_h, self._lifted = None, None, False
+            self._lock_prev, self._lock_h, self._lifted, self._came_down = None, None, False, False
             self._drop_held = self._grace_since = None   # PLC가 끊기면 바로 닫음
             self._plc_hist.clear()
             self._t_last = self._t_prev = None
@@ -6405,9 +6408,13 @@ class YTDischargeMonitor:
         rising = full and hist[0][2] - H >= pd.get("descend_min", 50)
         land_band = "land_h" in pd and abs(H - pd["land_h"]) <= pd.get("near_landing", 400)
         near = land_band and not rising
+        if locked:
+            self._came_down = False
+        elif descending and plc["spreader_landPin"] is not True:
+            self._came_down = True
         if self._lifted:
             kind = "carry"
-        elif not locked and plc["spreader_landPin"] is not True and (descending or near):
+        elif not locked and plc["spreader_landPin"] is not True and self._came_down and (descending or near):
             kind = "loading"
         else:
             kind = None
