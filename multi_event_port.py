@@ -5386,7 +5386,8 @@ def event_model_keys(events):
     if SEASIDE_PERSON_EVENT in events and seaside_person_model() not in keys:
         keys.append(seaside_person_model())
     if NO_HELMET_EVENT in events:
-        keys += [key for key in (person_pass_model(events), HELMET_MODEL) if key not in keys]
+        # 시작할 때 모든 카메라 이벤트를 합쳐 부르므로(load_event_models), 다른 카메라에 YT가 있어도 한진 모델을 올립니다.
+        keys += [key for key in (HANJIN_MODEL, HELMET_MODEL) if key not in keys]
     return keys
 
 
@@ -6508,6 +6509,18 @@ class NoHelmetDetector(BaseEventDetector):
         self.window_sec = float(config.get("window_sec", 30.0))
         self.ignore_top_ratio = float(config.get("ignore_top_ratio", 0.2))
         self.red_helmet_tids = set()
+        self._stats = None
+
+    def _log_stats(self, now, cam, counts):
+        """10초 동안 본 사람·머리 수(프레임마다 더함)를 하나라도 봤으면 한 줄 남깁니다. 현장에서 모델·판정이 도는지 보는 용도(11/28)."""
+        s = self._stats
+        if s is None or now - s["t0"] >= 10.0:
+            if s is not None and any(s[k] for k in counts):
+                logger.info(f"[HELMET] stats cam={cam} frames={s['frames']} " + " ".join(f"{k}={s[k]}" for k in counts))
+            s = self._stats = dict({k: 0 for k in counts}, t0=now, frames=0)
+        s["frames"] += 1
+        for k, v in counts.items():
+            s[k] += v
 
     def _in_roi(self, point):
         return self.roi_poly.size == 0 or cv2.pointPolygonTest(self.roi_poly, (float(point[0]), float(point[1])), False) >= 0
@@ -6545,7 +6558,8 @@ class NoHelmetDetector(BaseEventDetector):
         now = time.time()
         persons = kwargs.get('topdown_tracks')
         persons = [p for p in (persons if persons is not None else []) if int(p[6]) == self.PERSON_ID]
-        heads = [t for t in kwargs.get('helmet_tracks', []) if int(t[6]) == self.NO_HELMET_ID]
+        all_heads = kwargs.get('helmet_tracks', [])
+        heads = [t for t in all_heads if int(t[6]) == self.NO_HELMET_ID]
         ignore_y = frame.shape[0] * self.ignore_top_ratio if frame is not None else 0
 
         found = []
@@ -6575,6 +6589,8 @@ class NoHelmetDetector(BaseEventDetector):
                             'ioa_with_person': round(best_ioa, 3), 'min_ioa': 0.5,
                             'roi_checked': bool(self.roi_poly.size)},
             })
+        self._log_stats(now, kwargs.get('camera_key', '-'), {"persons": len(persons), "helmet": len(all_heads) - len(heads),
+                                                             "no_helmet": len(heads), "matched": len(found)})
 
         for nh in found:
             session = next((s for s in self.sessions if s['last_tid'] == nh['tid']
@@ -10823,6 +10839,7 @@ class Camera:
                     'privacy_tracks': topdown_privacy_tracks(t_topdown),
                     'topdown_tracks': t_topdown,
                     'helmet_tracks': t_helmet if len(t_helmet) else np.empty((0, 7)),
+                    'camera_key': self.camera_key,
                 }
 
             try:
