@@ -6240,7 +6240,7 @@ class YTDischargeMonitor:
         창(open)은 트롤리가 t_still_sec 동안 t_still 안에서 서 있고 F 가운데가 화면 안이며 다음 중 하나일 때 열립니다.
           carry: 잠근 뒤 hoist_pos가 lock_lift 넘게 줄었음(들어 올림, 풀 때까지 유지). 위치값만 씁니다(*_cmd 안 씀).
           loading: 안 잠김·착지 안 함이고 빈 스프레더가 내려옴(hoist_pos가 t_still_sec 동안 descend_min 넘게 늘었거나
-            land_h에서 near_landing 안). 서 있는 스프레더(226 대기 T 2385, H 1500)는 안 엽니다.
+            land_h에서 near_landing 안이면서 올라가는 중이 아님). 서 있는 스프레더(226 대기 T 2385, H 1500)는 안 엽니다.
         방식을 못 쓰면(plc_drop 없음·PLC 없음) None이고, 그때는 컨테이너 추적 방식으로 판정합니다(4호기)."""
         pd = self.drop_cfg
         if pd is None or plc is None or frame_size is None:
@@ -6264,7 +6264,9 @@ class YTDischargeMonitor:
         full = hist[0][0] <= t - span
         still = full and max(s[1] for s in hist) - min(s[1] for s in hist) <= pd["t_still"]
         descending = full and H - hist[0][2] >= pd.get("descend_min", 50)
-        near = "land_h" in pd and abs(H - pd["land_h"]) <= pd.get("near_landing", 400)
+        # 풀고 올라가는 빈 스프레더(H가 줄어듦)는 land_h 근처를 지나가도 적하로 안 봅니다(11/28).
+        rising = full and hist[0][2] - H >= pd.get("descend_min", 50)
+        near = "land_h" in pd and abs(H - pd["land_h"]) <= pd.get("near_landing", 400) and not rising
         if self._lifted:
             kind = "carry"
         elif not locked and plc["spreader_landPin"] is not True and (descending or near):
