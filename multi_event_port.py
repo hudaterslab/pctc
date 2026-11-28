@@ -5808,6 +5808,7 @@ class _YTUnit:
         self.head = head
         self.chassis = chassis   # 마지막으로 본 빈·반 샤시(샤시만 보인 YT에 헤드를 짝지을 때, view의 헤드 대신)
         self.travel = None       # 헤드가 마지막으로 달려온 (dx, dy). 가상 샤시를 그 반대쪽(지나온 쪽)에 둡니다.
+        self.head_max = None     # 이번 정차에서 본 가장 큰 헤드 상자(observe)
         # 헤드를 봤으면 헤드 가운데로, 샤시만 봤으면 샤시 가운데로 정지를 잽니다.
         self.anchor = _yt_center((head or chassis).box)
         self.drive_from = self.anchor   # travel을 재는 기준점(헤드가 헤드 길이 이상 달릴 때마다, 갠트리 이동 중에 옮김)
@@ -5910,6 +5911,7 @@ class _YTUnit:
                     self.drive_from = center
             self.anchor = center
             self.stop_since = t
+            self.head_max = None   # 새 정차: 이전 자리에서 본 헤드로 낙하 판정하지 않음
             self.waited = False
             self.empty_seen = None
             self.disarm()
@@ -5927,6 +5929,8 @@ class _YTUnit:
         if head is not None:
             self.head = head
             self.head_seen = t
+            if self.head_max is None or _yt_box_area(head.box) > _yt_box_area(self.head_max):
+                self.head_max = list(head.box)   # 이번 정차에서 본 가장 큰 헤드 상자(짐에 반쯤 가려지면 작아짐, check_drop)
         self.last_seen = t
         if chassis is not None and chassis.name in cfg["empty_chassis_classes"]:
             self.empty_seen = t
@@ -6034,11 +6038,13 @@ class _YTUnit:
         if drop["open"]:
             F = drop["box"]
             if self.head is not None and self.head_seen >= self.stop_since:
-                box = self.head.box
-                ioa = _yt_intersection(box, F) / max(1.0, _yt_box_area(box))
+                # 지금(가려졌으면 마지막으로) 본 헤드와 이번 정차에서 본 가장 큰 헤드 중 F에 더 많이 든 쪽.
+                # 짐에 반쯤 가려지면 헤드 상자가 작아져 IoA가 기준 밑으로 떨어지고 시간이 처음부터 다시 세지기 때문입니다.
+                ioa, source, box = max(((_yt_intersection(b, F) / max(1.0, _yt_box_area(b)), s, b) for b, s in (
+                    (self.head.box, "current" if self.head_seen == t else "remembered"), (self.head_max, "remembered"))),
+                    key=lambda c: c[0])
                 if ioa >= drop["min_ioa"]:
-                    hit = {"reason": "head_under_load", "box": list(box), "ioa": round(ioa, 3),
-                           "source": "current" if self.head_seen == t else "remembered"}
+                    hit = {"reason": "head_under_load", "box": list(box), "ioa": round(ioa, 3), "source": source}
             elif _yt_intersection(self.chassis_box, F) > 0:
                 # shortcut: 세로 차선(226)만 봅니다(F와 같음). 가로 차선 카메라에 쓰려면 x 끝으로 바꿉니다.
                 over = max(self.chassis_box[1] - F[1], F[3] - self.chassis_box[3])
@@ -6221,6 +6227,7 @@ class YTDischargeMonitor:
                     unit.check_drop(drop, t)
                 elif unit.armed:
                     unit.track_container(containers, spreaders, t, cfg)
+                if unit.armed:
                     unit.keep_alive(heads + chassis + containers + spreaders + vehicles, t, cfg)
             for unit in self.units:
                 gone = t - unit.last_seen
