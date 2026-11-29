@@ -5791,6 +5791,12 @@ YT_DEFAULT_CONFIG = {
     # 사람이 구역 안으로 안 잡힌 프레임(검출이 끊기거나 박스가 경계 밖으로 잠깐 흔들림)이 연속 이 수 이하면
     # 머문 시간을 이어 셉니다. 이보다 길면 구역을 나간 것으로 보고 다시 0초부터입니다. 사람 진입(yt_zone_person) 설정에 적습니다.
     "person_miss_frames": 3,
+    # 이 시간(초) 넘게 10초 중앙값 상자가 static_person_px 안에 머문 "사람"은 물체로 보고 사람 진입에서 뺍니다(_StaticSpots). 0이면 안 뺌.
+    # 226 topdown이 바닥에 쌓인 콘 더미를 PERSON 0.29~0.76으로 봐서 11/29 HDS 48건 중 7건이 오알람이었습니다. 그날 재생에서 서 있던
+    # 작업자는 1.5px 안에 가장 오래 120초(재생 구간 끝까지라 더 길 수 있음), 콘 더미는 몇 시간 그대로였습니다. 그래서 기본은 끄고,
+    # 켤 때는 카메라 설정에 static_person_sec(예 180)를 적습니다. px는 topdown 추론 화면 기준입니다. 사람 진입(yt_zone_person) 설정에 적습니다.
+    "static_person_sec": 0,
+    "static_person_px": 1.5,
     # 위험구역(노랑) 가로 = 빈 샤시 높이(차선 방향 길이) × 이 값, 샤시 가운데 기준입니다. 높이는 빈 샤시 그대로입니다.
     # 예: 1.5면 가로가 샤시 높이의 1.5배. 사람 진입(yt_zone_person) 설정에 적습니다.
     "danger_zone_width_ratio": 1.0,
@@ -6216,7 +6222,11 @@ class _YTUnit:
                     hit = {"reason": "head_under_load", "box": list(box), "ioa": round(ioa, 3), "source": source}
             elif _yt_intersection(self.chassis_box, F) > 0:
                 # shortcut: 세로 차선(226)만 봅니다(F와 같음). 가로 차선 카메라에 쓰려면 x 끝으로 바꿉니다.
-                over = max(self.chassis_box[1] - F[1], F[3] - self.chassis_box[3])
+                # head_end(plc_drop): 헤드가 붙는 샤시 끝만 봄("top" 화면 위, "bottom" 아래, 없으면 양쪽). 226은 헤드가 늘 위쪽이라
+                # "top"(11/29 재생 746/746). 양쪽을 보면 40ft 샤시 뒤에 내린 20ft가 샤시 뒤쪽을 가려 샤시가 짧게 잡힐 때 뒤 끝으로
+                # 오알람(11/29 02:45). 반대 방향 YT가 나오면 다시 봄(사용자 11/29).
+                top, bottom = self.chassis_box[1] - F[1], F[3] - self.chassis_box[3]
+                over = {"top": top, "bottom": bottom}.get(drop.get("head_end"), max(top, bottom))
                 if self.drop_logged != drop["carry"]:
                     self.drop_logged = drop["carry"]
                     logger.info(f"[YT] {self.name} YT{self.uid} 낙하 위치가 샤시에 걸리는데 헤드를 못 봐 헤드압착 판정 못 함: "
@@ -6545,6 +6555,7 @@ class YTDischargeMonitor:
                 "hold_sec": float(pd["hold_sec"]), "min_ioa": float(pd["min_ioa"]),
                 # 헤드를 못 본 YT: F가 샤시 끝 밖으로 이만큼 넘게 나가면 알람(기본 스프레더 길이 F의 10%)
                 "overhang_px": float(pd["overhang_px"]) * sy if "overhang_px" in pd else 0.1 * (length or 0.0) * sy,
+                "head_end": pd.get("head_end"),
                 "T": T, "H": H, "lock_H": self._lock_h, "spreader_length": plc["spreader_length"],
                 "twin": plc["spreader_twinMode"], "approach": approach, "lane_t": centre, "t_drop": t_drop,
                 # 차선 번호(plc_lanes), "unknown" = 보정 안 된 차선, None = 차선 판단 안 씀(approach_h·plc_lanes 없음)
@@ -6697,15 +6708,71 @@ class YTHeadCrushDetector(_YTDetectorBase):
         return triggered
 
 
+class _StaticSpots:
+    """제자리에서 안 움직이는 "사람" 검출 자리(바닥에 쌓인 콘 더미 등)를 찾습니다(사람 진입이 씀, 11/29).
+    BUCKET초마다 자리(가운데가 NEAR px 안)에 잡힌 상자의 중앙값 상자를 내고, 기준 상자에서 움직인 거리(_shift)가
+    still_px 안인 채로 static_sec 넘게 머물면 물체로 봅니다. 움직임이 still_px를 넘거나 GAP초 넘게 안 보이면 그 자리에서 다시
+    셉니다. 물체로 본 자리는 FORGET초 동안 안 보여도(짐·YT에 가려짐) 기억합니다."""
+    BUCKET, NEAR, GAP, FORGET = 10.0, 12.0, 60.0, 600.0
+
+    def __init__(self, static_sec, still_px):
+        self.static_sec, self.still_px = float(static_sec), float(still_px)
+        self.spots = []
+
+    def update(self, t, boxes):
+        b = int(t // self.BUCKET)
+        for box in boxes:
+            c = _yt_center(box)
+            near = [s for s in self.spots if math.dist(c, s["ref"]) <= self.NEAR]
+            spot = min(near, key=lambda s: math.dist(c, s["ref"])) if near else None
+            if spot is None:
+                spot = {"ref": c, "anchor": None, "since": None, "last_b": None, "b": b, "pts": [], "static": False}
+                self.spots.append(spot)
+            if spot["b"] != b:
+                self._close(spot)
+                spot["b"], spot["pts"] = b, []
+            spot["pts"].append(box)
+            spot["seen"] = t
+        self.spots = [s for s in self.spots if t - s["seen"] <= (self.FORGET if s["static"] else self.GAP)]
+
+    def _close(self, spot):
+        """끝난 BUCKET 하나의 중앙값으로 기준점을 이어 가거나 다시 셉니다. 3장 안 되면(깜빡임) 건너뜁니다."""
+        pts, b = spot["pts"], spot["b"]
+        if len(pts) < 3:
+            return
+        m = [float(v) for v in np.median(np.asarray(pts, dtype=float)[:, :4], axis=0)]
+        moved = spot["anchor"] is None or self._shift(m, spot["anchor"]) > self.still_px
+        # 물체로 보기 전에는 중앙값이 GAP초 넘게 끊기면 다시 셈(다른 사람이 같은 자리에 섰다가 또 선 것을 잇지 않게)
+        lapsed = not spot["static"] and spot["last_b"] is not None and (b - spot["last_b"]) * self.BUCKET > self.GAP
+        if moved or lapsed:
+            spot["anchor"], spot["ref"], spot["since"] = m, _yt_center(m), b * self.BUCKET
+        spot["last_b"] = b
+        spot["static"] = (b + 1) * self.BUCKET - spot["since"] >= self.static_sec
+
+    @staticmethod
+    def _shift(a, b):
+        """두 상자가 움직인 거리(px): 가로·세로마다 양쪽 변 중 덜 움직인 변의 값, 그중 큰 쪽.
+        한쪽 변만 늘었다 줄었다 하는 상자(콘 더미 그림자, 11/29 10:04)는 그대로로, 통째로 옮겨 간 상자는 옮긴 만큼으로 봅니다."""
+        d = np.abs(np.subtract(a[:4], b[:4]))
+        return float(max(min(d[0], d[2]), min(d[1], d[3])))
+
+    def match(self, box):
+        """상자가 물체로 본 자리의 기준 상자에서 still_px × 2 안(_shift)이면 그 자리, 아니면 None."""
+        return next((s for s in self.spots if s["static"] and self._shift(box, s["anchor"]) <= 2 * self.still_px), None)
+
+
 class YTZonePersonDetector(_YTDetectorBase):
     """YT 양하 감시 중(YT 헤드나 빈·반 샤시가 5초 정지)에 위험구역(노랑) 안에 작업자가 있으면 알람합니다.
     위험구역은 감시 중인 YT마다 빈 샤시 박스로 만듭니다(yt_danger_zone, 가로 비율 danger_zone_width_ratio).
     사람 박스가 구역에 조금이라도 겹치거나 닿으면 안으로 봅니다. 안으로 안 잡힌 프레임이 연속 person_miss_frames
-    이하면 머문 시간을 이어 셉니다(검출 깜빡임)."""
+    이하면 머문 시간을 이어 셉니다(검출 깜빡임). static_person_sec가 0보다 크면 그 시간 넘게 제자리(static_person_px 안)인
+    "사람"은 물체(콘 더미 등)로 보고 뺍니다(_StaticSpots, 감시 창과 관계없이 늘 셈)."""
     gui_name = "YT ZONE PERSON"
 
     def __init__(self, config, roi_poly=None, roi_lines=None):
         super().__init__(config, roi_poly, roi_lines)
+        sec = float(self.config.get("static_person_sec", 0))
+        self.static = _StaticSpots(sec, self.config.get("static_person_px", 1.5)) if sec > 0 else None
         self.inside_since = {}   # 추적 번호 -> 구역 안으로 처음 잡힌 시각
         self.missed = {}         # 추적 번호 -> 구역 안으로 안 잡힌 연속 프레임 수
         self.last_inside = {}    # 추적 번호 -> 구역 안으로 마지막으로 잡힌 시각(기준 전에 나간 사람 로그용)
@@ -6730,18 +6797,28 @@ class YTZonePersonDetector(_YTDetectorBase):
         snapshot = kwargs.get('yt_snapshot') or {}
         t = snapshot.get("timestamp")
         zones = self.danger_zones(snapshot)
+        persons = [obj for obj in _yt_parse_tracks(kwargs.get('topdown_tracks'))
+                   if obj.name in self.config["person_classes"]]
+        if self.static is not None and t is not None:
+            self.static.update(t, [person.box for person in persons])
         if t is None or not zones:
             self._log_left(kwargs.get('camera_key'), list(self.inside_since), "감시가 끝남")
             self.inside_since, self.missed, self.last_inside = {}, {}, {}
             return []
-        persons = [obj for obj in _yt_parse_tracks(kwargs.get('topdown_tracks'))
-                   if obj.name in self.config["person_classes"]]
         hold = float(self.config["person_hold_sec"])
         triggered, inside = [], set()
         frame_copy = None
         for person in persons:
             hits = [(unit, zone) for unit, zone in zones if _yt_boxes_touch(person.box, zone)]
             if not hits:
+                continue
+            spot = self.static.match(person.box) if self.static is not None else None
+            if spot is not None:
+                if spot.get("logged") != hits[0][0]["cycle"]:
+                    spot["logged"] = hits[0][0]["cycle"]
+                    logger.info(f"[YT ZONE] cam={kwargs.get('camera_key')} 사람 tid={person.tid} 점수 {person.score:.2f} "
+                                f"자리 ({spot['ref'][0]:.0f},{spot['ref'][1]:.0f})가 {t - spot['since']:.0f}초 넘게 안 움직여 "
+                                f"물체(콘 더미 등)로 보고 위험구역 판정에서 뺌")
                 continue
             # 구역이 겹친 YT가 여럿이면 사람과 가장 가까운 YT로 기록합니다.
             unit, zone = min(hits, key=lambda hit: math.dist(_yt_center(person.box), _yt_center(hit[0]["chassis_box"])))
