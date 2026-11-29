@@ -187,8 +187,11 @@ YT_EVENTS = (YT_HEAD_CRUSH_EVENT, YT_ZONE_PERSON_EVENT)
 SEASIDE_PERSON_EVENT = "seaside_person"
 # 안전모 미착용(hai multi_event.py HelmetDetector를 옮김, 11/28): 사람은 한진 모델(해측과 같은 사람 자리), 머리는 안전모 전용 모델.
 NO_HELMET_EVENT = "no_helmet"
+# 안전조끼 미착용(11/29): 사람은 한진 모델(안전모와 같음), 조끼는 조끼 모델(VEST)을 사람 몸 둘레 원본 크롭에서 돌립니다.
+# 관제 번호가 없어 단말에만 저장합니다(api_event_type None).
+NO_VEST_EVENT = "no_vest"
 # 한진 모델 사람만 쓰는 이벤트(topdown 자리에서 한진 모델을 돌림). 해측은 person_model로 topdown도 고를 수 있습니다.
-HANJIN_PERSON_EVENTS = (SEASIDE_PERSON_EVENT, NO_HELMET_EVENT)
+HANJIN_PERSON_EVENTS = (SEASIDE_PERSON_EVENT, NO_HELMET_EVENT, NO_VEST_EVENT)
 # 사람 자리(엔진 결과 last_topdown_res·추적기 trk_topdown)를 쓰는 이벤트입니다.
 PERSON_TOPDOWN_EVENTS = (BACKREACH_EVENT, *YT_EVENTS, *HANJIN_PERSON_EVENTS)
 # topdown.dxnn 모델 키(system_config.json models 등의 키)입니다. 이 모델을 쓰는 이벤트(Backreach·YT)는 모두
@@ -207,6 +210,10 @@ HANJIN_VEHICLE_IDS = tuple(HANJIN_CLASS_NAMES.index(name) for name in ("normalve
 # helmet_260622.dxnn(안전모 전용, PPU, 2클래스) 모델 키. 안전모 미착용 이벤트가 사람 머리의 착용 여부를 봅니다.
 HELMET_MODEL = "HELMET"
 HELMET_CLASS_NAMES = ("helmet", "no_helmet")
+# 안전조끼 모델(vest.dxnn) 키와 클래스. 173 dataset_align/specialized_dataset/01_PPE(정리본, ACTIVE) 순서로 학습
+# (작업 폴더 dataset_platform/dhkim/261129_vest_dhkim). 조끼 미착용은 vest만 씁니다.
+VEST_MODEL = "VEST"
+VEST_CLASS_NAMES = ("helmet", "head", "person", "vest", "lowerbody")
 # Backreach·YT 이벤트 tid = 이 값 + topdown 추적 번호(과속 1,000,000+·콘 900,000+와 겹치지 않게).
 TOPDOWN_TID_BASE = 3_000_000
 # 개인정보 블러용으로 topdown 클래스 번호를 메인 모델 번호로 바꿉니다(사람=얼굴 블러, 차량·YT=번호판 블러).
@@ -232,7 +239,8 @@ SIDE_CLASS_NAMES = ("container", "tank", "spreader", "person", "YT_HEADER")
 CONTAINER_OCR_DET_CLASS_NAMES = ("BIC", "TYPE")
 # 모델의 클래스 이름(model_confidences에 이름으로 적음). 이름이 빈 칸은 아직 없는 클래스입니다(번호로는 적을 수 있음).
 MODEL_CLASS_NAMES = {"MAIN_V2": SPEEDING_CLASS_NAMES, TOPDOWN_MODEL: TOPDOWN_CLASS_NAMES,
-                     HANJIN_MODEL: HANJIN_CLASS_NAMES, HELMET_MODEL: HELMET_CLASS_NAMES, "FACE": ("face",),
+                     HANJIN_MODEL: HANJIN_CLASS_NAMES, HELMET_MODEL: HELMET_CLASS_NAMES, VEST_MODEL: VEST_CLASS_NAMES,
+                     "FACE": ("face",),
                      "PLATE": ("plate",), "SIDE": SIDE_CLASS_NAMES, "CONE": ("cone",),
                      "CONTAINER_OCR_DET": CONTAINER_OCR_DET_CLASS_NAMES}
 
@@ -447,7 +455,13 @@ def load_system_config():
             # 운전석 안 사람으로 보고 그 사람(추적 번호)을 더 보지 않습니다(11/29 220 YT 운전자 오탐).
             NO_HELMET_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": None, "blur_face": True,
                               "blur_plate": True, "min_streak_sec": 2.0, "trigger_total_sec": 4.0, "max_gap_sec": 1.5,
-                              "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55}
+                              "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55},
+            # 안전조끼 미착용(11/29): 안전모와 같은 시간 규칙. 사람 몸(위 10~80%) 안에 조끼 상자가 조끼 면적의 vest_min_ioa 넘게
+            # 들어가면 입은 것. 조끼 모델은 vest_infer_interval_sec마다만 돌림(NPU 아낌). 관제 번호 없음 = 단말에만 저장.
+            NO_VEST_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": None, "blur_face": True,
+                            "blur_plate": True, "min_streak_sec": 2.0, "trigger_total_sec": 4.0, "max_gap_sec": 1.5,
+                            "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55,
+                            "vest_min_ioa": 0.5, "vest_infer_interval_sec": 0.5}
         },
         # NPU 모델 8개. 키는 model_confidences·model_output_formats·model_engine_pool_sizes와 같습니다.
         # - MAIN_V2(speeding 640x384, SPEEDING_CLASS_NAMES): 과속 카메라의 차량·컨테이너·리치스태커·야드트럭.
@@ -468,6 +482,7 @@ def load_system_config():
             "TOPDOWN": "topdown.dxnn",
             "HANJIN_V2": "hanjin_cctv_v2.dxnn",
             "HELMET": "helmet_260622.dxnn",
+            "VEST": "vest.dxnn",
             "SIDE": "side.dxnn",
             "CONE": "cone.dxnn",
             "CONTAINER_OCR_DET": "container_ocr_detector.dxnn"
@@ -493,6 +508,7 @@ def load_system_config():
             "HANJIN_V2": {"person": 0.5, "signalman": 0.5, "normalvehicle": 0.3, "trunklinetruck": 0.3},
             # 머리 크롭에서 점수 중앙값이 0.83이라 hai 값 0.85면 절반이 빠지고, 0.25면 모자 쓴 사람(0.28)이 들어옵니다(11/28 PL64 시험).
             "HELMET": {"helmet": 0.5, "no_helmet": 0.5},
+            "VEST": {"vest": 0.4},
             "SIDE": {"container": 0.25, "tank": 0.25, "spreader": 0.25, "person": 0.5, "YT_HEADER": 0.25},
             "CONE": {"cone": 0.01},
             "CONTAINER_OCR_DET": {"BIC": 0.25, "TYPE": 0.25}
@@ -504,6 +520,7 @@ def load_system_config():
             "TOPDOWN": "yolo",
             "HANJIN_V2": "ppu",
             "HELMET": "ppu",
+            "VEST": "yolo",
             "SIDE": "yolo",
             "CONE": "yolo",
             "CONTAINER_OCR_DET": "yolo"
@@ -519,6 +536,7 @@ def load_system_config():
             "TOPDOWN": 2,
             "HANJIN_V2": 2,
             "HELMET": 1,
+            "VEST": 1,
             "SIDE": 2,
             "CONE": 2,
             "CONTAINER_OCR_DET": 1
@@ -5513,6 +5531,8 @@ def event_model_keys(events):
     if NO_HELMET_EVENT in events:
         # 시작할 때 모든 카메라 이벤트를 합쳐 부르므로(load_event_models), 다른 카메라에 YT가 있어도 한진 모델을 올립니다.
         keys += [key for key in (HANJIN_MODEL, HELMET_MODEL) if key not in keys]
+    if NO_VEST_EVENT in events:
+        keys += [key for key in (HANJIN_MODEL, VEST_MODEL) if key not in keys]
     return keys
 
 
@@ -5527,7 +5547,7 @@ def person_pass_model(events):
     안전모가 있으면 한진 모델, 해측만 있으면 seaside_person_model(), 모두 없으면 None."""
     if any(name in events for name in PERSON_TOPDOWN_EVENTS if name not in HANJIN_PERSON_EVENTS):
         return TOPDOWN_MODEL   # shortcut: 해측·안전모를 Backreach·YT와 한 카메라에 켜면 topdown PERSON을 씀. 그런 카메라가 생기면 모델을 따로 돌림
-    if NO_HELMET_EVENT in events:
+    if NO_HELMET_EVENT in events or NO_VEST_EVENT in events:
         return HANJIN_MODEL
     return seaside_person_model() if SEASIDE_PERSON_EVENT in events else None
 
@@ -5541,7 +5561,7 @@ def hanjin_persons_as_topdown(rows):
     return det
 
 
-def helmet_on_person_crops(model, fr, src, persons, side=640, max_crops=3):
+def helmet_on_person_crops(model, fr, src, persons, side=640, max_crops=3, center_frac=0.15, windows=None):
     """안전모 모델을 사람 머리 둘레의 원본 해상도 side×side 크롭에서 돌리고 fr 좌표 검출 [x1, y1, x2, y2, 점수, 클래스]로 돌려줍니다(11/28).
     전체 프레임(640)에서는 측면 카메라 머리가 약 9px라 못 찾고, 원본 1:1 크롭이면 약 26px로 찾습니다(PL64 시험: 46 사람-프레임 중
     전체 0, 크롭 25). persons: fr 좌표 사람 검출. 사람이 없으면 돌리지 않고, 앞 크롭 가운데 가까이 있는 사람은 그 크롭으로 봅니다.
@@ -5552,12 +5572,14 @@ def helmet_on_person_crops(model, fr, src, persons, side=640, max_crops=3):
     k = src.shape[1] / fr.shape[1]
     out, done = [], []
     for p in sorted(persons, key=lambda p: -p[4])[:max_crops]:
-        cx, cy = (p[0] + p[2]) / 2 * k, (p[1] + 0.15 * (p[3] - p[1])) * k   # 머리 쪽(사람 위 15%)
+        cx, cy = (p[0] + p[2]) / 2 * k, (p[1] + center_frac * (p[3] - p[1])) * k   # 머리 쪽(사람 위 15%), 조끼는 몸(40%)
         if any(abs(cx - x) < side * 0.35 and abs(cy - y) < side * 0.35 for x, y in done):
             continue
         x0 = int(np.clip(cx - side / 2, 0, max(0, src.shape[1] - side)))
         y0 = int(np.clip(cy - side / 2, 0, max(0, src.shape[0] - side)))
         d = detection_array(model.infer(src[y0:y0 + side, x0:x0 + side]))
+        if windows is not None:   # 이 크롭이 덮은 자리(fr 좌표): 크롭 안 사람만 "못 찾음"으로 판정하려고(조끼)
+            windows.append([x0 / k, y0 / k, (x0 + side) / k, (y0 + side) / k])
         if len(d):
             d = d.copy()
             d[:, [0, 2]] = (d[:, [0, 2]] + x0) / k
@@ -7041,7 +7063,7 @@ class NoHelmetDetector(BaseEventDetector):
         s = self._stats
         if s is None or now - s["t0"] >= 10.0:
             if s is not None and any(s[k] for k in counts):
-                logger.info(f"[HELMET] stats cam={cam} frames={s['frames']} " + " ".join(f"{k}={s[k]}" for k in counts))
+                logger.info(f"[{self.STATS_TAG}] stats cam={cam} frames={s['frames']} " + " ".join(f"{k}={s[k]}" for k in counts))
             s = self._stats = dict({k: 0 for k in counts}, t0=now, frames=0)
         s["frames"] += 1
         for k, v in counts.items():
@@ -7078,13 +7100,52 @@ class NoHelmetDetector(BaseEventDetector):
             return False
         return 10 <= np.median(h_means) <= 40 and np.median(s_means) >= 60 and np.median(r_means) >= 100
 
+    STATS_TAG, REASON = "HELMET", "no_helmet_duration_exceeded"
+
+    def _frame_inputs(self, kwargs):
+        """이번 프레임 안전모 모델 머리(추적)."""
+        self._all_heads = kwargs.get('helmet_tracks', [])
+        self._heads = [t for t in self._all_heads if int(t[6]) == self.NO_HELMET_ID]
+
+    def _match(self, p_tid, box):
+        """사람 위 40% 안·좌우 15% 여유 안의 미착용 머리 중 머리 면적 대비 겹침이 0.5 이상인 것. 없으면 None."""
+        px1, py1, px2, py2 = box
+        ph, pw = max(1.0, py2 - py1), max(1.0, px2 - px1)
+        best, best_ioa = None, 0.0
+        for head in self._heads:
+            hx1, hy1, hx2, hy2 = (float(v) for v in head[:4])
+            hcx, hcy = (hx1 + hx2) / 2, (hy1 + hy2) / 2
+            if hcy > py1 + ph * 0.4 or not px1 - pw * 0.15 <= hcx <= px2 + pw * 0.15:
+                continue
+            inter = max(0.0, min(hx2, px2) - max(hx1, px1)) * max(0.0, min(hy2, py2) - max(hy1, py1))
+            ioa = inter / max(1.0, (hx2 - hx1) * (hy2 - hy1))
+            if ioa > best_ioa:
+                best, best_ioa = head, ioa
+        if best is None or best_ioa < 0.5 or not self._in_roi(((best[0] + best[2]) / 2, (best[1] + best[3]) / 2)):
+            return None
+        return {
+            'tid': p_tid, 'bbox': [float(v) for v in best[:4]], 'person_bbox': [px1, py1, px2, py2],
+            'objects': [{'label': 'no_helmet', 'box': [int(v) for v in best[:4]], 'score': float(best[5]),
+                         'tid': int(best[4]), 'class_id': self.NO_HELMET_ID}],
+            'context': {'person_tid': p_tid, 'no_helmet_tid': int(best[4]), 'no_helmet_score': float(best[5]),
+                        'ioa_with_person': round(best_ioa, 3), 'min_ioa': 0.5,
+                        'roi_checked': bool(self.roi_poly.size)},
+        }
+
+    def _counts(self, persons, found):
+        return {"persons": len(persons), "helmet": len(self._all_heads) - len(self._heads),
+                "no_helmet": len(self._heads), "matched": len(found)}
+
+    def _veto(self, session):
+        """주황·노랑 안전모 색이면 내지 않고 그 사람을 더 보지 않음(hai)."""
+        return self._is_red_helmet(session['crops'])
+
     def process(self, tracks, track_map, frame, fid, **kwargs):
         """tracks·track_map(메인 모델)은 쓰지 않습니다. topdown_tracks·helmet_tracks는 [x1, y1, x2, y2, 추적 번호, 점수, 클래스]."""
         now = time.time()
         persons = kwargs.get('topdown_tracks')
         persons = [p for p in (persons if persons is not None else []) if int(p[6]) == self.PERSON_ID]
-        all_heads = kwargs.get('helmet_tracks', [])
-        heads = [t for t in all_heads if int(t[6]) == self.NO_HELMET_ID]
+        self._frame_inputs(kwargs)
         ignore_y = frame.shape[0] * self.ignore_top_ratio if frame is not None else 0
         vehicles = kwargs.get('vehicle_boxes')
         vehicles = [[float(v) for v in b[:4]] for b in (vehicles if vehicles is not None else [])]
@@ -7101,34 +7162,15 @@ class NoHelmetDetector(BaseEventDetector):
             if (p_tid in self.red_helmet_tids or p_tid in self.in_vehicle_tids or py1 <= ignore_y
                     or not self._in_roi(((px1 + px2) / 2, py2))):
                 continue
-            ph, pw = max(1.0, py2 - py1), max(1.0, px2 - px1)
-            best, best_ioa = None, 0.0
-            for head in heads:
-                hx1, hy1, hx2, hy2 = (float(v) for v in head[:4])
-                hcx, hcy = (hx1 + hx2) / 2, (hy1 + hy2) / 2
-                if hcy > py1 + ph * 0.4 or not px1 - pw * 0.15 <= hcx <= px2 + pw * 0.15:
-                    continue
-                inter = max(0.0, min(hx2, px2) - max(hx1, px1)) * max(0.0, min(hy2, py2) - max(hy1, py1))
-                ioa = inter / max(1.0, (hx2 - hx1) * (hy2 - hy1))
-                if ioa > best_ioa:
-                    best, best_ioa = head, ioa
-            if best is None or best_ioa < 0.5 or not self._in_roi(((best[0] + best[2]) / 2, (best[1] + best[3]) / 2)):
-                continue
-            found.append({
-                'tid': p_tid, 'head_bbox': [float(v) for v in best[:4]], 'person_bbox': [px1, py1, px2, py2],
-                'objects': [{'label': 'no_helmet', 'box': [int(v) for v in best[:4]], 'score': float(best[5]),
-                             'tid': int(best[4]), 'class_id': self.NO_HELMET_ID}],
-                'context': {'person_tid': p_tid, 'no_helmet_tid': int(best[4]), 'no_helmet_score': float(best[5]),
-                            'ioa_with_person': round(best_ioa, 3), 'min_ioa': 0.5,
-                            'roi_checked': bool(self.roi_poly.size)},
-            })
-        self._log_stats(now, kwargs.get('camera_key', '-'), {"persons": len(persons), "helmet": len(all_heads) - len(heads),
-                                                             "no_helmet": len(heads), "matched": len(found)})
+            hit = self._match(p_tid, (px1, py1, px2, py2))
+            if hit is not None:
+                found.append(hit)
+        self._log_stats(now, kwargs.get('camera_key', '-'), self._counts(persons, found))
 
         for nh in found:
             session = next((s for s in self.sessions if s['last_tid'] == nh['tid']
                             or calculate_iou(nh['person_bbox'], s['last_person_bbox']) > 0.3), None)
-            crop = self._head_crop(frame, nh['head_bbox'])
+            crop = self._head_crop(frame, nh['bbox'])
             if session is None:
                 session = {'start_time': now, 'last_seen_time': now, 'streaks': [[now, now]], 'triggered': False,
                            'crops': deque(maxlen=5)}
@@ -7138,7 +7180,7 @@ class NoHelmetDetector(BaseEventDetector):
             else:
                 session['streaks'].append([now, now])
             session.update(last_seen_time=now, last_tid=nh['tid'], last_person_bbox=nh['person_bbox'],
-                           bbox=nh['head_bbox'], fid=fid, objects=nh['objects'], context=nh['context'])
+                           bbox=nh['bbox'], fid=fid, objects=nh['objects'], context=nh['context'])
             if crop is not None:
                 session['crops'].append(crop)
 
@@ -7150,7 +7192,7 @@ class NoHelmetDetector(BaseEventDetector):
             valid = [end - start for start, end in session['streaks'] if end - start >= self.min_streak_sec]
             if not session['triggered'] and sum(valid) >= self.trigger_total_sec:
                 session['triggered'] = True
-                if self._is_red_helmet(session['crops']):
+                if self._veto(session):
                     self.red_helmet_tids.add(session['last_tid'])
                 else:
                     triggered.append({
@@ -7160,7 +7202,7 @@ class NoHelmetDetector(BaseEventDetector):
                         'privacy_tracks': kwargs.get('privacy_tracks'), 'privacy_fid': fid,
                         'objects': session['objects'],
                         'decision_trace': {
-                            'detector': 'NoHelmetDetector', 'reason': 'no_helmet_duration_exceeded',
+                            'detector': type(self).__name__, 'reason': self.REASON,
                             'session_age_sec': round(now - session['start_time'], 3),
                             'total_valid_sec': round(sum(valid), 3), 'trigger_total_sec': self.trigger_total_sec,
                             'min_streak_sec': self.min_streak_sec, 'max_gap_sec': self.max_gap_sec,
@@ -7172,6 +7214,54 @@ class NoHelmetDetector(BaseEventDetector):
         return triggered
 
 
+class NoVestDetector(NoHelmetDetector):
+    """안전조끼 미착용(no_vest, 11/29). 사람은 한진 모델 사람(안전모와 같음), 조끼는 조끼 모델의 vest 상자(vest_boxes,
+    사람 몸 가운데 원본 크롭에서 vest_infer_interval_sec마다). 조끼 모델 크롭이 사람을 다 덮은 경우에만 보고(vest_windows,
+    크롭은 한 번에 max_crops명이라 안 덮인 사람을 "조끼 없음"으로 보면 오알람), 사람 몸(위 10~80%, 좌우 안)에 조끼 상자가
+    조끼 면적의 vest_min_ioa 넘게 들어가면 입은 것입니다. 못 찾은 상태가 안전모와 같은 시간 규칙(min_streak_sec·
+    trigger_total_sec·window_sec)을 채우면 한 번 냅니다. 색 거부(주황 안전모)는 없습니다. 관제 번호가 없어 단말에만 저장합니다."""
+    gui_name = "NO-VEST"
+    STATS_TAG, REASON = "VEST", "no_vest_duration_exceeded"
+    VEST_ID = VEST_CLASS_NAMES.index("vest")
+
+    def __init__(self, config, roi_poly=None, roi_lines=None):
+        super().__init__(config, roi_poly, roi_lines)
+        self.vest_min_ioa = float(config.get("vest_min_ioa", 0.5))
+
+    def _frame_inputs(self, kwargs):
+        boxes = kwargs.get('vest_boxes')
+        self._vests = [[float(v) for v in b[:5]] for b in (boxes if boxes is not None else []) if int(b[5]) == self.VEST_ID]
+        self._windows = [[float(v) for v in w] for w in (kwargs.get('vest_windows') or [])]
+
+    def _match(self, p_tid, box):
+        px1, py1, px2, py2 = box
+        ph = max(1.0, py2 - py1)
+        if not any(wx1 <= px1 and wy1 <= py1 and px2 <= wx2 and py2 <= wy2 for wx1, wy1, wx2, wy2 in self._windows):
+            return None   # 조끼 모델 크롭이 이 사람을 다 덮지 않음: 판정 안 함
+        for vx1, vy1, vx2, vy2, _ in self._vests:
+            vcx, vcy = (vx1 + vx2) / 2, (vy1 + vy2) / 2
+            if not (px1 <= vcx <= px2 and py1 + 0.1 * ph <= vcy <= py1 + 0.8 * ph):
+                continue
+            inter = max(0.0, min(vx2, px2) - max(vx1, px1)) * max(0.0, min(vy2, py2) - max(vy1, py1))
+            if inter / max(1.0, (vx2 - vx1) * (vy2 - vy1)) >= self.vest_min_ioa:
+                return None   # 조끼 입음
+        if not self._in_roi(((px1 + px2) / 2, (py1 + py2) / 2)):
+            return None
+        return {
+            'tid': p_tid, 'bbox': [px1, py1, px2, py2], 'person_bbox': [px1, py1, px2, py2],
+            'objects': [{'label': 'no_vest', 'box': [int(px1), int(py1), int(px2), int(py2)], 'score': 1.0,
+                         'tid': p_tid, 'class_id': self.PERSON_ID}],
+            'context': {'person_tid': p_tid, 'vests_in_frame': len(self._vests), 'vest_min_ioa': self.vest_min_ioa,
+                        'roi_checked': bool(self.roi_poly.size)},
+        }
+
+    def _counts(self, persons, found):
+        return {"persons": len(persons), "vests": len(self._vests), "crops": len(self._windows), "no_vest": len(found)}
+
+    def _veto(self, session):
+        return False
+
+
 EVENT_REGISTRY = {
     BACKREACH_EVENT: BackreachDetector,
     SPEEDING_EVENT: SpeedingDetector,
@@ -7180,6 +7270,7 @@ EVENT_REGISTRY = {
     YT_ZONE_PERSON_EVENT: YTZonePersonDetector,
     SEASIDE_PERSON_EVENT: SeaSidePersonDetector,
     NO_HELMET_EVENT: NoHelmetDetector,
+    NO_VEST_EVENT: NoVestDetector,
 }
 
 # ==========================================
@@ -10596,6 +10687,9 @@ class Camera:
         self.trk_helmet = SimpleTracker()
         self.last_helmet_res = None
         self.last_vehicle_res = None   # 안전모 카메라: 한진 모델 차량 [x1, y1, x2, y2, 점수, 클래스](운전석 안 사람 빼기)
+        self.last_vest_res = None      # 조끼 카메라: 조끼 모델 검출(fr 좌표)과 그 크롭 자리, 마지막으로 돌린 시각
+        self.last_vest_windows = []
+        self._vest_infer_t = None
 
         # 영상 수신기는 이벤트들의 수신 이름표(stream_spec)를 모아 카메라마다 하나 만듭니다(_reader_spec).
         # 추론용 프레임은 이 카메라 모델 중 가장 큰 입력 크기 안으로 줄이고, 원본 프레임도 함께 받습니다.
@@ -10801,7 +10895,7 @@ class Camera:
         seaside = self.handlers.get(SEASIDE_PERSON_EVENT)
         seaside_near = seaside is not None and seaside.near(now)
         due = (self._read_backreach_state()[0] == 1 or yt_armed or seaside_near or idle_fps <= 0
-               or NO_HELMET_EVENT in self.handlers
+               or NO_HELMET_EVENT in self.handlers or NO_VEST_EVENT in self.handlers
                or self._last_backreach_infer is None or now - self._last_backreach_infer >= 1.0 / idle_fps)
         if due:
             self._last_backreach_infer = now
@@ -11374,6 +11468,16 @@ class Camera:
                     'privacy_tracks': topdown_privacy_tracks(t_topdown),
                     'topdown_tracks': t_topdown,
                     'helmet_tracks': t_helmet if len(t_helmet) else np.empty((0, 7)),
+                    'vehicle_boxes': self.last_vehicle_res if self.last_vehicle_res is not None else np.empty((0, 6)),
+                    'camera_key': self.camera_key,
+                }
+            elif ename == NO_VEST_EVENT:
+                # 안전조끼: 안전모와 같은 한진 사람 추적, 조끼 모델 검출(추적 안 함)과 그 크롭 자리, 차량 상자를 받습니다.
+                kwargs = {
+                    'privacy_tracks': topdown_privacy_tracks(t_topdown),
+                    'topdown_tracks': t_topdown,
+                    'vest_boxes': self.last_vest_res if self.last_vest_res is not None else np.empty((0, 6)),
+                    'vest_windows': self.last_vest_windows,
                     'vehicle_boxes': self.last_vehicle_res if self.last_vehicle_res is not None else np.empty((0, 6)),
                     'camera_key': self.camera_key,
                 }
@@ -12568,7 +12672,7 @@ def main():
                 check_topdown_class_count(event_models[key].raw_yolo_num_classes())
             apply_class_confidences(event_models[key], key)
             # 단말 system_config.json의 점수 기준은 적힌 클래스만 써서, 11/29 전 파일이면 차량이 안 나옵니다.
-            if key == HANJIN_MODEL and NO_HELMET_EVENT in events and not any(
+            if key == HANJIN_MODEL and (NO_HELMET_EVENT in events or NO_VEST_EVENT in events) and not any(
                     name in (SYS_CFG["model_confidences"].get(key) or {}) for name in ("normalvehicle", "trunklinetruck")):
                 logger.warning("[HELMET] model_confidences.HANJIN_V2에 normalvehicle·trunklinetruck이 없어 "
                                "운전석 안 사람을 안전모 판정에서 빼지 못함(예: \"normalvehicle\": 0.3, \"trunklinetruck\": 0.3)")
@@ -12703,6 +12807,18 @@ def main():
                     helmet = event_models.get(HELMET_MODEL)
                     cam.last_helmet_res = helmet_on_person_crops(helmet, fr, source_fr, cam.last_topdown_res) \
                         if helmet is not None else None
+                if NO_VEST_EVENT in cam.events:
+                    # 조끼는 천천히 바뀌어 vest_infer_interval_sec마다만 돌리고 그 사이는 직전 결과를 씁니다(사람 몸 가운데 크롭).
+                    vest, h = event_models.get(VEST_MODEL), cam.handlers.get(NO_VEST_EVENT)
+                    interval = float(h.config.get("vest_infer_interval_sec", 0.5)) if h is not None else 0.5
+                    now_m = time.monotonic()
+                    if vest is None:
+                        cam.last_vest_res, cam.last_vest_windows = None, []
+                    elif cam._vest_infer_t is None or now_m - cam._vest_infer_t >= interval:
+                        wins = []
+                        cam.last_vest_res = helmet_on_person_crops(vest, fr, source_fr, cam.last_topdown_res,
+                                                                   center_frac=0.4, windows=wins)
+                        cam.last_vest_windows, cam._vest_infer_t = wins, now_m
                 # 새로 추론한 검출의 스프레더로 Backreach 감시 ON·OFF를 정합니다(다시 쓰는 검출은 세지 않음).
                 cam.update_backreach_gate(cam.last_topdown_res)
             d_topdown = cam.last_topdown_res
@@ -12857,7 +12973,8 @@ def main():
                 if fid != last_fid:
                     # 원본은 GUI 화면용이고, 안전모 카메라는 머리 크롭에도 씁니다(helmet_on_person_crops).
                     worker.frame_buffer.put((fr, fid, connected,
-                                             source_fr if is_gui_mode or NO_HELMET_EVENT in worker.cam.events else None))
+                                             source_fr if is_gui_mode or NO_HELMET_EVENT in worker.cam.events
+                                             or NO_VEST_EVENT in worker.cam.events else None))
                     last_processed_fids[worker.cam.ip] = fid
 
             # ---------------------------------------------------------
