@@ -619,6 +619,10 @@ def load_system_config():
         # max_kbps: 비트레이트 상한(0 = 없음). 관제 서버는 21MB 영상을 413(너무 큼)으로 거절합니다(17MB는 통과).
         # 2000이면 60초 영상이 약 15MB를 넘지 않고, 단순한 화면은 상한에 닿지 않아 그대로입니다.
         "video_record": {"codec": "h264", "preset": "ultrafast", "crf": 26, "max_parallel": 1, "max_kbps": 2000},
+        # 화면(GUI) 모드를 설정으로 켭니다(--gui와 같음). display에 ":0"을 넣으면 서비스(ExecStart, 고치려면 sudo)를
+        # 그대로 두고 그 화면에 Monitor 창을 띄웁니다. 그 화면에 못 붙으면 화면 없이 돕니다. 비우면 꺼짐(11/29).
+        # xauthority가 비면 ~/.Xauthority.
+        "gui": {"display": "", "xauthority": ""},
         "OUTPUT_RETENTION_DAYS": 14,
         "OUTPUT_CLEANUP_INTERVAL_SEC": 86400,
         "INTERACTIVE_INPUT_GUARD_SEC": 0.35,
@@ -12472,17 +12476,38 @@ class HealthCheckDaemon:
             self.thread.join(timeout=2.0)
 
 
+def resolve_gui_mode(cli_gui):
+    """--gui이거나 system_config.json gui.display(예 ":0") 화면에 붙을 수 있으면 GUI 모드(11/29).
+    붙을 수 있을 때만 DISPLAY·XAUTHORITY를 넣고, 못 붙으면 경고하고 화면 없이 돕니다(로그아웃 등으로 판정이 멈추지 않게)."""
+    if cli_gui:
+        return True
+    cfg = SYS_CFG.get("gui") or {}
+    disp = str(cfg.get("display") or "").strip()
+    if not disp:
+        return False
+    env = dict(os.environ, DISPLAY=disp, XAUTHORITY=str(cfg.get("xauthority") or os.path.expanduser("~/.Xauthority")))
+    try:
+        ok = subprocess.run(["xset", "-q"], env=env, capture_output=True, timeout=5).returncode == 0
+    except Exception:   # xset이 없으면 X 소켓이 있는지만 봅니다
+        ok = os.path.exists(f"/tmp/.X11-unix/X{disp.lstrip(':').split('.')[0]}")
+    if ok:
+        os.environ.update(DISPLAY=env["DISPLAY"], XAUTHORITY=env["XAUTHORITY"])
+    else:
+        logger.warning(f"[시스템 모드] system_config.json gui.display {disp} 화면에 못 붙어 화면 없이 켭니다")
+    return ok
+
+
 def main():
     parser = argparse.ArgumentParser(description="Edge AI CCTV Event Detection (DeepX NPU)")
     parser.add_argument('--gui', action='store_true', help="GUI 모드를 활성화하여 모니터에 영상을 렌더링합니다.")
     args = parser.parse_args()
 
-    is_gui_mode = args.gui
+    is_gui_mode = resolve_gui_mode(args.gui)
 
     if not is_gui_mode:
         logger.info("[시스템 모드] CLI (Headless) 모드로 동작합니다. (렌더링 생략으로 CPU 부하 최소화)")
     else:
-        logger.info("[시스템 모드] GUI 모드로 동작합니다. (--gui 플래그 활성화됨)")
+        logger.info(f"[시스템 모드] GUI 모드로 동작합니다. ({'--gui 플래그' if args.gui else 'system_config.json gui.display ' + os.environ.get('DISPLAY', '')})")
 
     rtsp_list = load_rtsp_list_from_csv(CAMERA_LIST_FILE)
     if not rtsp_list:
