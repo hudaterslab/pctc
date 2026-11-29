@@ -6003,6 +6003,23 @@ class _YTUnit:
             self.chassis = chassis
         if head is None and self.head is not None:
             # 헤드로 재는 YT인데 이번 프레임은 그 자리(샤시 박스 안)에 샤시만 보임: 샤시를 본 것으로만 둡니다.
+            # 다만 샤시가 유닛 샤시 자리에서 움직였으면 새 정차로 다시 셉니다. 그러면 옛 헤드(head_seen < stop_since)는
+            # 낙하 판정에 안 씁니다(11/29 YT가 굴러 들어오며 한 번 잡힌 헤드가 남아 헤드압착 오알람 5건, 02:25는 초당 6px로
+            # 기어 오며 감시가 켜짐). 기준은 헤드와 같습니다(감시 전 stop_move_ratio, 감시 중 depart_move_ratio. 서 있는 샤시 상자는 2~3px 흔들림).
+            shift = None if chassis is None else [
+                b - a for a, b in zip(_yt_center(self.chassis_box), _yt_center(chassis.box))]
+            limit = (cfg["depart_move_ratio"] if self.armed else cfg["stop_move_ratio"]) * self.length
+            if shift is not None and math.hypot(*shift) > limit:
+                self.log_restart(t, cfg, f"헤드 없이 샤시 {math.hypot(*shift):.0f}px 움직임(기준 {limit:.0f}px)")
+                dx, dy = shift
+                self.anchor = (self.anchor[0] + dx, self.anchor[1] + dy)
+                self.stop_since = t
+                self.head_max = None
+                self.waited = False
+                self.disarm()
+                self.chassis_source = "detected"
+                self.set_geometry([self.head_box[0] + dx, self.head_box[1] + dy, self.head_box[2] + dx, self.head_box[3] + dy],
+                                  chassis.box, chassis.name in cfg["half_chassis_classes"])
             self.empty_seen = self.last_seen = t
             return
         if head is not None and self.head is None:
