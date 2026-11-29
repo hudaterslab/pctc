@@ -1208,7 +1208,13 @@ def create_mosaic_image(images, screen_w=SCREEN_WIDTH, screen_h=SCREEN_HEIGHT):
             cell_img = np.zeros((cell_h, cell_w, 3), dtype=np.uint8)
             cv2.putText(cell_img, "No Signal", (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 1)
         else:
-            cell_img = cv2.resize(img, (cell_w, cell_h))
+            # 비율을 지켜 칸 안에 넣고 남는 곳은 검게 둡니다(226처럼 세로 화면이 가로 칸에서 늘어나지 않게, 11/29).
+            h, w = img.shape[:2]
+            scale = min(cell_w / w, cell_h / h)
+            nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
+            cell_img = np.zeros((cell_h, cell_w, 3), dtype=np.uint8)
+            ox, oy = (cell_w - nw) // 2, (cell_h - nh) // 2
+            cell_img[oy:oy + nh, ox:ox + nw] = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
 
         mosaic[y:y+cell_h, x:x+cell_w] = cell_img
         cv2.rectangle(mosaic, (x, y), (x+cell_w, y+cell_h), (100, 100, 100), 1)
