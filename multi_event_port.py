@@ -203,6 +203,7 @@ TOPDOWN_CLASS_NAMES = ("YT_HEADER", "CONTAINER_40FT", "CONTAINER_20FT", "YT_CHAS
 HANJIN_MODEL = "HANJIN_V2"
 HANJIN_CLASS_NAMES = ("helmet", "head", "person", "normalvehicle", "lowerbody", "signalman", "trunklinetruck", "xband")
 HANJIN_PERSON_IDS = tuple(HANJIN_CLASS_NAMES.index(name) for name in ("person", "signalman"))
+HANJIN_VEHICLE_IDS = tuple(HANJIN_CLASS_NAMES.index(name) for name in ("normalvehicle", "trunklinetruck"))
 # helmet_260622.dxnn(안전모 전용, PPU, 2클래스) 모델 키. 안전모 미착용 이벤트가 사람 머리의 착용 여부를 봅니다.
 HELMET_MODEL = "HELMET"
 HELMET_CLASS_NAMES = ("helmet", "no_helmet")
@@ -442,9 +443,11 @@ def load_system_config():
             # 안전모 미착용(hai에서 옮김). 관제에 이벤트 번호가 없어 api_event_type None = 단말에만 저장(11/28 사용자 결정).
             # 사람 머리 쪽(위 40%)에 미착용 머리가 겹친 상태가 min_streak_sec 넘게 이어진 구간을 window_sec 안에서
             # 합쳐 trigger_total_sec가 되면 냅니다(사이가 max_gap_sec 안이면 같은 구간). 머리 위쪽 끝이 화면 위 ignore_top_ratio 안인 사람은 보지 않습니다.
+            # 차량(한진 normalvehicle·trunklinetruck) 상자 안에 머리가 있고 발이 상자 위에서 in_vehicle_foot_ratio 안이면
+            # 운전석 안 사람으로 보고 그 사람(추적 번호)을 더 보지 않습니다(11/29 220 YT 운전자 오탐).
             NO_HELMET_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": None, "blur_face": True,
                               "blur_plate": True, "min_streak_sec": 2.0, "trigger_total_sec": 4.0, "max_gap_sec": 1.5,
-                              "window_sec": 30.0, "ignore_top_ratio": 0.2}
+                              "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55}
         },
         # NPU 모델 8개. 키는 model_confidences·model_output_formats·model_engine_pool_sizes와 같습니다.
         # - MAIN_V2(speeding 640x384, SPEEDING_CLASS_NAMES): 과속 카메라의 차량·컨테이너·리치스태커·야드트럭.
@@ -486,7 +489,8 @@ def load_system_config():
             "FACE": {"face": 0.35},
             "PLATE": {"plate": 0.1},
             "TOPDOWN": {name: 0.25 for name in TOPDOWN_CLASS_NAMES},
-            "HANJIN_V2": {"person": 0.5, "signalman": 0.5},
+            # 차량은 안전모 판정에서 운전석 안 사람을 빼는 데만 씁니다(11/29 PL64: 220 YT·트럭 점수 0.36~0.61).
+            "HANJIN_V2": {"person": 0.5, "signalman": 0.5, "normalvehicle": 0.3, "trunklinetruck": 0.3},
             # 머리 크롭에서 점수 중앙값이 0.83이라 hai 값 0.85면 절반이 빠지고, 0.25면 모자 쓴 사람(0.28)이 들어옵니다(11/28 PL64 시험).
             "HELMET": {"helmet": 0.5, "no_helmet": 0.5},
             "SIDE": {"container": 0.25, "tank": 0.25, "spreader": 0.25, "person": 0.5, "YT_HEADER": 0.25},
@@ -7006,7 +7010,9 @@ class NoHelmetDetector(BaseEventDetector):
         self.max_gap_sec = float(config.get("max_gap_sec", 1.5))
         self.window_sec = float(config.get("window_sec", 30.0))
         self.ignore_top_ratio = float(config.get("ignore_top_ratio", 0.2))
+        self.in_vehicle_foot_ratio = float(config.get("in_vehicle_foot_ratio", 0.55))
         self.red_helmet_tids = set()
+        self.in_vehicle_tids = set()   # 차량 안에서 본 사람 추적 번호(차량 검출이 깜빡여도 계속 뺌)
         self._stats = None
 
     def _log_stats(self, now, cam, counts):
@@ -7059,12 +7065,20 @@ class NoHelmetDetector(BaseEventDetector):
         all_heads = kwargs.get('helmet_tracks', [])
         heads = [t for t in all_heads if int(t[6]) == self.NO_HELMET_ID]
         ignore_y = frame.shape[0] * self.ignore_top_ratio if frame is not None else 0
+        vehicles = kwargs.get('vehicle_boxes')
+        vehicles = [[float(v) for v in b[:4]] for b in (vehicles if vehicles is not None else [])]
 
         found = []
         for p in persons:
             p_tid = int(p[4])
             px1, py1, px2, py2 = (float(v) for v in p[:4])
-            if p_tid in self.red_helmet_tids or py1 <= ignore_y or not self._in_roi(((px1 + px2) / 2, py2)):
+            # 운전석 안: 가운데가 차량 폭 안, 머리가 차량 위 끝 아래, 발이 차량 위에서 in_vehicle_foot_ratio 안
+            # (땅에 선 사람은 발이 차량 아래쪽·밖. 11/29 220 YT 운전자 발은 차량 위에서 39%). shortcut: 측면 카메라 한 장면으로 정한 비율, 샤시 위 작업자가 빠지면 낮춤
+            if any(vx1 <= (px1 + px2) / 2 <= vx2 and py1 >= vy1 and py2 <= vy1 + self.in_vehicle_foot_ratio * (vy2 - vy1)
+                   for vx1, vy1, vx2, vy2 in vehicles):
+                self.in_vehicle_tids.add(p_tid)
+            if (p_tid in self.red_helmet_tids or p_tid in self.in_vehicle_tids or py1 <= ignore_y
+                    or not self._in_roi(((px1 + px2) / 2, py2))):
                 continue
             ph, pw = max(1.0, py2 - py1), max(1.0, px2 - px1)
             best, best_ioa = None, 0.0
@@ -7109,7 +7123,8 @@ class NoHelmetDetector(BaseEventDetector):
 
         triggered, active = [], []
         for session in self.sessions:
-            if session['last_tid'] in self.red_helmet_tids or now - session['start_time'] > self.window_sec:
+            if (session['last_tid'] in self.red_helmet_tids or session['last_tid'] in self.in_vehicle_tids
+                    or now - session['start_time'] > self.window_sec):
                 continue
             valid = [end - start for start, end in session['streaks'] if end - start >= self.min_streak_sec]
             if not session['triggered'] and sum(valid) >= self.trigger_total_sec:
@@ -10559,6 +10574,7 @@ class Camera:
         # 안전모 전용 모델(helmet·no_helmet) 추적기와 그 모델의 마지막 검출(run_camera_inference가 채움).
         self.trk_helmet = SimpleTracker()
         self.last_helmet_res = None
+        self.last_vehicle_res = None   # 안전모 카메라: 한진 모델 차량 [x1, y1, x2, y2, 점수, 클래스](운전석 안 사람 빼기)
 
         # 영상 수신기는 이벤트들의 수신 이름표(stream_spec)를 모아 카메라마다 하나 만듭니다(_reader_spec).
         # 추론용 프레임은 이 카메라 모델 중 가장 큰 입력 크기 안으로 줄이고, 원본 프레임도 함께 받습니다.
@@ -11337,6 +11353,7 @@ class Camera:
                     'privacy_tracks': topdown_privacy_tracks(t_topdown),
                     'topdown_tracks': t_topdown,
                     'helmet_tracks': t_helmet if len(t_helmet) else np.empty((0, 7)),
+                    'vehicle_boxes': self.last_vehicle_res if self.last_vehicle_res is not None else np.empty((0, 6)),
                     'camera_key': self.camera_key,
                 }
 
@@ -12508,6 +12525,11 @@ def main():
                 # 올린 topdown이 9클래스(이름표)인지 봅니다. 다르면 클래스 번호가 어긋나 경고합니다.
                 check_topdown_class_count(event_models[key].raw_yolo_num_classes())
             apply_class_confidences(event_models[key], key)
+            # 단말 system_config.json의 점수 기준은 적힌 클래스만 써서, 11/29 전 파일이면 차량이 안 나옵니다.
+            if key == HANJIN_MODEL and NO_HELMET_EVENT in events and not any(
+                    name in (SYS_CFG["model_confidences"].get(key) or {}) for name in ("normalvehicle", "trunklinetruck")):
+                logger.warning("[HELMET] model_confidences.HANJIN_V2에 normalvehicle·trunklinetruck이 없어 "
+                               "운전석 안 사람을 안전모 판정에서 빼지 못함(예: \"normalvehicle\": 0.3, \"trunklinetruck\": 0.3)")
 
     configured_events = {evt for conf in camera_configs.values() if isinstance(conf, dict) for evt in conf.get('events', [])}
     try:
@@ -12625,9 +12647,12 @@ def main():
                 key = person_pass_model(cam.events)
                 model = event_models.get(key)
                 if model is None:
-                    cam.last_topdown_res = None
+                    cam.last_topdown_res = cam.last_vehicle_res = None
                 elif key == HANJIN_MODEL:   # 해측·안전모 카메라: 한진 모델의 사람만 topdown PERSON으로
-                    cam.last_topdown_res = hanjin_persons_as_topdown(model.infer(fr))
+                    rows = model.infer(fr)
+                    cam.last_topdown_res = hanjin_persons_as_topdown(rows)
+                    det = detection_array(rows)
+                    cam.last_vehicle_res = det[np.isin(det[:, 5].astype(int), HANJIN_VEHICLE_IDS)]
                 else:
                     cam.last_topdown_res = detection_array(model.infer(fr))
                 # 안전모 머리는 사람과 같은 프레임(같은 프레임의 원본 source_fr)에서 사람 머리 둘레만 잘라 찾습니다.
