@@ -343,8 +343,9 @@ def load_system_config():
         # PCTC 캐빈실 경고음: 이벤트가 나면 지팬스 CPS 단말(TCP 서버 host:port)에 재생할 음성 파일 이름을 보냅니다.
         # host가 비어 있으면(기본) 보내지 않습니다. cps_name·cps_ip는 그 크레인 CPS의 이름·IP(예 "RMQC#102", 비우면 host).
         # sounds: 이벤트 → CPS 단말에 있는 음성 파일 이름(지팬스에 보낸 4가지). 값을 ""로 두면 그 이벤트는 안 보냅니다.
+        # result_wait_sec: 결과 응답(성공)을 기다리는 시간, 지나면 연결을 끊습니다(현장 요구 2초, 11/30).
         "cps_alarm": {"host": "", "port": 4010, "cps_name": "", "cps_ip": "", "connect_timeout_sec": 3.0,
-                      "result_wait_sec": 3.0,
+                      "result_wait_sec": 2.0,
                       "sounds": {"yt_zone_person": "01_hds_person_zone.wav", "yt_head_crush": "02_yt_head_crush.wav",
                                  "cone_ng": "03_cone_departure.wav", "seaside_person": "04_seaside_fall.wav"}},
         "system_performance": {
@@ -1365,6 +1366,14 @@ SITE_SOUND_LOCK = threading.Lock()
 SITE_SOUND_DETECT_EVENTS = (CONE_NG_EVENT, SEASIDE_PERSON_EVENT, YT_HEAD_CRUSH_EVENT)   # 판정 순간에 방송하는 이벤트
 SIP_COMPACT_HEADERS = {"v": "via", "f": "from", "t": "to", "i": "call-id", "m": "contact", "l": "content-length",
                        "c": "content-type"}
+# GUI 표출(11/30): 스피커(육측·해측 SIP)와 캐빈실(CPS) 알람의 마지막 상태. 요청 → 성공 응답(또는 실패)까지 바뀝니다.
+# {("sip", 스피커 주소) 또는 ("cps", 이벤트 이름): (글자, "wait"·"ok"·"fail", time.monotonic())}. 글꼴이 한글을 못 그려 영어로 씁니다.
+SPEAKER_HUD = {}
+SPEAKER_HUD_SEC = 10.0   # 마지막 상태를 화면에 두는 시간(초)
+
+
+def speaker_hud(key, text, state):
+    SPEAKER_HUD[key] = (text, state, time.monotonic())
 
 
 def wizard_site_sound(events, old_conf):
@@ -1400,8 +1409,10 @@ def sip_parse(data):
     return lines[0], headers, body
 
 
-def site_sound_call(speaker, sound, tag, connect_timeout=10.0):
-    """스피커에 SIP 전화를 걸어 음성 파일을 한 번 틀고 끊습니다. 방송을 끝까지 보냈으면 True."""
+def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
+    """스피커에 SIP 전화를 걸어 음성 파일을 한 번 틀고 끊습니다. 방송을 끝까지 보냈으면 True.
+    connect_timeout(성공 응답 200 OK를 기다리는 시간, 현장 요구 2초, 11/30)이 지나면 세션을 끝냅니다(CANCEL, 늦게 온 200 OK는 ACK·BYE)."""
+    hud = ("sip", speaker)
     target = speaker[4:] if speaker.lower().startswith("sip:") else speaker
     host, _, port = target.rsplit("@", 1)[-1].partition(":")
     uri = f"sip:{target}"
@@ -1431,9 +1442,12 @@ def site_sound_call(speaker, sound, tag, connect_timeout=10.0):
                            f"m=audio {rtp_port} RTP/AVP 0", "a=rtpmap:0 PCMU/8000", "a=ptime:20"]) + "\r\n"
         invite_branch = os.urandom(6).hex()
         request("INVITE", 1, uri, f"<{uri}>", invite_branch, sdp)
+        started = time.monotonic()
+        logger.info(f"[SITE SOUND] 요청 보냄(INVITE {uri}, 성공 응답 {connect_timeout:g}초까지 기다림). {tag}")
+        speaker_hud(hud, f"SPK {host} REQ", "wait")
 
         # 1. 스피커가 받을 때까지(200 OK). 응답이 전혀 없으면 INVITE를 다시 보냅니다.
-        deadline, resend_at, resend_gap, answered = time.monotonic() + connect_timeout, time.monotonic() + 0.5, 0.5, False
+        deadline, resend_at, resend_gap, answered = started + connect_timeout, started + 0.5, 0.5, False
         status, headers, body = 0, {}, ""
         while time.monotonic() < deadline:
             sock.settimeout(max(0.05, min(resend_at, deadline) - time.monotonic()))
@@ -1449,17 +1463,44 @@ def site_sound_call(speaker, sound, tag, connect_timeout=10.0):
                 continue
             answered, resend_at = True, deadline
             status = int(first.split()[1])
+            logger.info(f"[SITE SOUND] 응답 {first[8:]} ({time.monotonic() - started:.2f}초). {tag}")
             if status >= 200:
                 break
         if status < 200:
             if answered:
                 request("CANCEL", 1, uri, f"<{uri}>", invite_branch)
-            logger.warning(f"[SITE SOUND] 스피커가 전화를 받지 않습니다({'울리기만 함' if answered else '응답 없음'}). {tag}")
+            logger.warning(f"[SITE SOUND] {connect_timeout:g}초 안에 성공 응답이 없어 세션을 끝냅니다"
+                           f"({'울리기만 함, CANCEL' if answered else '응답 없음'}). {tag}")
+            speaker_hud(hud, f"SPK {host} FAIL NO ANSWER {connect_timeout:g}s", "fail")
+            # 끝낸 뒤 늦게 온 INVITE 응답: 200 OK면 ACK·BYE로 끊고(스피커가 통화를 붙잡지 않게), 487 등은 ACK만 합니다.
+            end = time.monotonic() + 1.0
+            while time.monotonic() < end:
+                sock.settimeout(max(0.05, end - time.monotonic()))
+                try:
+                    first, headers, _ = sip_parse(sock.recv(8192))
+                except socket.timeout:
+                    break
+                if not first.startswith("SIP/2.0 ") or " INVITE" not in headers.get("cseq", "") or int(first.split()[1]) < 200:
+                    continue
+                to_header = headers.get("to", f"<{uri}>")
+                if int(first.split()[1]) < 300:
+                    contact = re.search(r"<([^>]+)>", headers.get("contact", ""))
+                    dialog_uri = contact.group(1) if contact else uri
+                    request("ACK", 1, dialog_uri, to_header, os.urandom(6).hex())
+                    request("BYE", 2, dialog_uri, to_header, os.urandom(6).hex())
+                else:
+                    request("ACK", 1, uri, to_header, invite_branch)
+                logger.info(f"[SITE SOUND] 끝낸 뒤 온 응답 {first[8:]}에 {'ACK·BYE' if int(first.split()[1]) < 300 else 'ACK'}"
+                            f"로 답함. {tag}")
+                break
             return False
         if status >= 300:
             request("ACK", 1, uri, headers.get("to", f"<{uri}>"), invite_branch)
             logger.warning(f"[SITE SOUND] 스피커가 전화를 거절했습니다(SIP {status}). {tag}")
+            speaker_hud(hud, f"SPK {host} FAIL SIP {status}", "fail")
             return False
+        logger.info(f"[SITE SOUND] 성공 응답 받음(200 OK, {time.monotonic() - started:.2f}초) → 음성 보냄. {tag}")
+        speaker_hud(hud, f"SPK {host} OK {time.monotonic() - started:.2f}s PLAY", "ok")
         to_header = headers.get("to", f"<{uri}>")
         contact = re.search(r"<([^>]+)>", headers.get("contact", ""))
         dialog_uri = contact.group(1) if contact else uri
@@ -1502,9 +1543,9 @@ def site_sound_call(speaker, sound, tag, connect_timeout=10.0):
             request("BYE", 2, dialog_uri, to_header, os.urandom(6).hex())
             sock.settimeout(1.0)
             try:
-                sock.recv(8192)
+                logger.info(f"[SITE SOUND] 끊음(BYE → {sip_parse(sock.recv(8192))[0][8:]}). {tag}")
             except socket.timeout:
-                pass
+                logger.info(f"[SITE SOUND] 끊음(BYE, 1초 안에 응답 없음). {tag}")
         if hung_up or code != 0:
             logger.warning(f"[SITE SOUND] 방송이 중간에 끝났습니다({'스피커가 끊음' if hung_up else f'ffmpeg {code}: {error[-300:]}'}). {tag}")
             return False
@@ -1520,9 +1561,13 @@ def site_sound_call(speaker, sound, tag, connect_timeout=10.0):
 
 def _site_sound_worker(speaker, sound, tag):
     started = time.monotonic()
+    hud = ("sip", speaker)
     try:
         if site_sound_call(speaker, sound, tag):
             logger.info(f"[SITE SOUND] 방송 끝({time.monotonic() - started:.1f}초). {tag}")
+            speaker_hud(hud, f"SPK {speaker} DONE {time.monotonic() - started:.1f}s", "ok")
+        elif SPEAKER_HUD.get(hud, (None, None))[1] != "fail":
+            speaker_hud(hud, f"SPK {speaker} FAIL", "fail")   # 이유는 위 [SITE SOUND] 로그
     finally:
         with SITE_SOUND_LOCK:
             SITE_SOUND_BUSY.discard(speaker)
@@ -1589,6 +1634,7 @@ def cps_alarm_send(host, port, frame, connect_timeout, result_wait):
             if not chunk:
                 break
             reply += chunk
+    logger.info(f"[CPS ALARM] 받은 원문 {reply!r}")   # 결과 코드가 프로토콜과 다를 때(11/30 FAIL_EXT) 그대로 보려고
     # 정규식으로 읽습니다: 지팬스 예시는 여는·닫는 태그 이름이 다르기도 합니다(cpsInfoResponse … /cpsInfoRequest).
     text = reply.decode("utf-8", "replace")
     found = [re.search(f"<{tag}>(.*?)</{tag}>", text, re.S) for tag in ("ResultCode", "ResultMsg")]
@@ -1597,18 +1643,23 @@ def cps_alarm_send(host, port, frame, connect_timeout, result_wait):
     return found[0].group(1).strip(), found[1].group(1).strip() if found[1] else ""
 
 
-def _cps_alarm_worker(cfg, key, frame, tag):
+def _cps_alarm_worker(cfg, key, frame, tag, hud):
+    wait, started, name = float(cfg["result_wait_sec"]), time.monotonic(), f"CABIN {key[1][:2]}"
     try:
-        result = cps_alarm_send(key[0], int(cfg["port"]), frame, float(cfg["connect_timeout_sec"]),
-                                float(cfg["result_wait_sec"]))
+        result = cps_alarm_send(key[0], int(cfg["port"]), frame, float(cfg["connect_timeout_sec"]), wait)
+        took = time.monotonic() - started
         if result is None:
-            logger.warning(f"[CPS ALARM] 보냈지만 결과 응답이 없음({float(cfg['result_wait_sec']):g}초). {tag}")
+            logger.warning(f"[CPS ALARM] {wait:g}초 안에 결과 응답이 없어 연결을 끊음. {tag}")
+            speaker_hud(hud, f"{name} FAIL NO REPLY {wait:g}s", "fail")
         elif result[0] == "SUCCESS":
-            logger.info(f"[CPS ALARM] 재생 정상({result[1]}). {tag}")
+            logger.info(f"[CPS ALARM] 재생 정상({result[1]}, 응답 {took:.2f}초). {tag}")
+            speaker_hud(hud, f"{name} OK {took:.2f}s", "ok")
         else:
-            logger.warning(f"[CPS ALARM] 재생 실패 {result[0]}: {result[1]}. {tag}")
+            logger.warning(f"[CPS ALARM] 재생 실패 {result[0]}: {result[1]} (응답 {took:.2f}초). {tag}")
+            speaker_hud(hud, f"{name} FAIL {result[0]} {took:.2f}s", "fail")
     except OSError as e:
         logger.warning(f"[CPS ALARM] 보내지 못함: {e}. {tag}")
+        speaker_hud(hud, f"{name} FAIL CONNECT", "fail")
     finally:
         with SITE_SOUND_LOCK:
             CPS_ALARM_BUSY.discard(key)
@@ -1631,8 +1682,10 @@ def send_cps_alarm(event_name, event_id):
         CPS_ALARM_BUSY.add(key)
     frame = cps_alarm_frame(cfg.get("cps_name") or "", str(cfg.get("cps_ip") or "").strip() or host, alarm,
                             now_kst().isoformat(timespec="seconds"))
-    logger.info(f"[CPS ALARM] 보냄. {tag}")
-    threading.Thread(target=_cps_alarm_worker, args=(cfg, key, frame, tag), daemon=True, name="cps-alarm").start()
+    logger.info(f"[CPS ALARM] 보냄(결과 응답 {float(cfg['result_wait_sec']):g}초까지 기다림) {frame!r}. {tag}")
+    hud = ("cps", event_name)
+    speaker_hud(hud, f"CABIN {alarm[:2]} REQ", "wait")
+    threading.Thread(target=_cps_alarm_worker, args=(cfg, key, frame, tag, hud), daemon=True, name="cps-alarm").start()
     return True
 
 
@@ -12056,6 +12109,16 @@ class Camera:
             for text in radar_status_lines():
                 hud_text(text, (px(10), hud_y), (0, 215, 255), 0.45)
                 hud_y += px(20)
+
+        if not for_record:
+            # 이 카메라의 스피커(SIP)·캐빈실(CPS, 이 카메라 이벤트) 알람 상태: 요청(노랑) → 성공(초록)/실패(빨강), SPEAKER_HUD_SEC 동안
+            site = SITE_SOUND_BY_CAM.get(str(self.cam_id))
+            now = time.monotonic()
+            for key in ([("sip", site[0])] if site else []) + [("cps", evt) for evt in self.events]:
+                text, state, at = SPEAKER_HUD.get(key, (None, None, 0.0))
+                if text and now - at <= SPEAKER_HUD_SEC:
+                    hud_text(text, (px(10), hud_y), {"wait": (0, 255, 255), "ok": (0, 255, 0)}.get(state, (0, 0, 255)), 0.45)
+                    hud_y += px(20)
 
         active_alarms = set(alarms.values())
 
