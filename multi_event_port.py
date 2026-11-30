@@ -459,10 +459,16 @@ def load_system_config():
                               "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55},
             # 안전조끼 미착용(11/29): 안전모와 같은 시간 규칙. 사람 몸(위 10~80%) 안에 조끼 상자가 조끼 면적의 vest_min_ioa 넘게
             # 들어가면 입은 것. 조끼 모델은 vest_infer_interval_sec마다만 돌림(NPU 아낌). 관제 번호 없음 = 단말에만 저장.
+            # 색 판정(11/30): 사람 상자 높이가 화면 높이의 vest_color_min_height_ratio 이상(몸이 보임)이면 몸통(위 20~60%,
+            # 가운데 60%)에서 형광 조끼 색(vest_color_hsv [H 최소, H 최대, S 최소, V 최소], OpenCV HSV)인 화소 비율을 보고,
+            # vest_color_min_ratio 이상이면 입은 것으로 봅니다(조끼 모델 상자와 둘 중 하나만 맞아도 입음). 비율 0이면 색 판정 끔.
+            # 기본값은 11/29~30 2호기 220·222 no_vest 140건(640x360)의 몸통 색 분포로 정한 처음 값입니다.
             NO_VEST_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": None, "blur_face": True,
                             "blur_plate": True, "min_streak_sec": 2.0, "trigger_total_sec": 4.0, "max_gap_sec": 1.5,
                             "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55,
-                            "vest_min_ioa": 0.5, "vest_infer_interval_sec": 0.5}
+                            "vest_min_ioa": 0.5, "vest_infer_interval_sec": 0.5,
+                            "vest_color_min_height_ratio": 0.2, "vest_color_min_ratio": 0.15,
+                            "vest_color_hsv": [[20, 45, 90, 110], [5, 20, 140, 130]]}
         },
         # NPU 모델 8개. 키는 model_confidences·model_output_formats·model_engine_pool_sizes와 같습니다.
         # - MAIN_V2(speeding 640x384, SPEEDING_CLASS_NAMES): 과속 카메라의 차량·컨테이너·리치스태커·야드트럭.
@@ -7444,7 +7450,9 @@ class NoVestDetector(NoHelmetDetector):
     사람 몸 가운데 원본 크롭에서 vest_infer_interval_sec마다). 조끼 모델 크롭이 사람을 다 덮은 경우에만 보고(vest_windows,
     크롭은 한 번에 max_crops명이라 안 덮인 사람을 "조끼 없음"으로 보면 오알람), 사람 몸(위 10~80%, 좌우 안)에 조끼 상자가
     조끼 면적의 vest_min_ioa 넘게 들어가면 입은 것입니다. 못 찾은 상태가 안전모와 같은 시간 규칙(min_streak_sec·
-    trigger_total_sec·window_sec)을 채우면 한 번 냅니다. 색 거부(주황 안전모)는 없습니다. 관제 번호가 없어 단말에만 저장합니다."""
+    trigger_total_sec·window_sec)을 채우면 한 번 냅니다. 색 거부(주황 안전모)는 없습니다. 관제 번호가 없어 단말에만 저장합니다.
+    몸이 보이는 사람(상자 높이가 화면 높이의 vest_color_min_height_ratio 이상)은 몸통 형광색 비율로도 보고(vest_color_ratio,
+    11/30), 크롭이 덮지 않았어도 판정합니다. 형광색이 vest_color_min_ratio 이상이거나 조끼 상자가 맞으면 입은 것입니다."""
     gui_name = "NO-VEST"
     STATS_TAG, REASON = "VEST", "no_vest_duration_exceeded"
     VEST_ID = VEST_CLASS_NAMES.index("vest")
@@ -7452,6 +7460,30 @@ class NoVestDetector(NoHelmetDetector):
     def __init__(self, config, roi_poly=None, roi_lines=None):
         super().__init__(config, roi_poly, roi_lines)
         self.vest_min_ioa = float(config.get("vest_min_ioa", 0.5))
+        self.color_min_h = float(config.get("vest_color_min_height_ratio", 0.0))
+        self.color_min_ratio = float(config.get("vest_color_min_ratio", 0.15))
+        self.color_hsv = [[float(v) for v in r] for r in config.get("vest_color_hsv", [])]
+        self._frame = None
+
+    @staticmethod
+    def vest_color_ratio(frame, box, hsv_ranges):
+        """사람 상자 몸통(위 20~60%, 가운데 60%)에서 형광 조끼 색 화소 비율(0~1). 자를 자리가 없으면 None."""
+        h_img, w_img = frame.shape[:2]
+        x1, y1, x2, y2 = (float(v) for v in box[:4])
+        w, h = x2 - x1, y2 - y1
+        cx1, cx2 = int(max(0, x1 + 0.2 * w)), int(min(w_img, x2 - 0.2 * w))
+        cy1, cy2 = int(max(0, y1 + 0.2 * h)), int(min(h_img, y1 + 0.6 * h))
+        if cx2 <= cx1 or cy2 <= cy1:
+            return None
+        hsv = cv2.cvtColor(frame[cy1:cy2, cx1:cx2], cv2.COLOR_BGR2HSV)
+        hit = np.zeros(hsv.shape[:2], bool)
+        for h_lo, h_hi, s_min, v_min in hsv_ranges:
+            hit |= (hsv[..., 0] >= h_lo) & (hsv[..., 0] <= h_hi) & (hsv[..., 1] >= s_min) & (hsv[..., 2] >= v_min)
+        return float(hit.mean())
+
+    def process(self, tracks, track_map, frame, fid, **kwargs):
+        self._frame = frame   # 색 판정용(_match)
+        return super().process(tracks, track_map, frame, fid, **kwargs)
 
     def _frame_inputs(self, kwargs):
         boxes = kwargs.get('vest_boxes')
@@ -7461,8 +7493,14 @@ class NoVestDetector(NoHelmetDetector):
     def _match(self, p_tid, box):
         px1, py1, px2, py2 = box
         ph = max(1.0, py2 - py1)
-        if not any(wx1 <= px1 and wy1 <= py1 and px2 <= wx2 and py2 <= wy2 for wx1, wy1, wx2, wy2 in self._windows):
-            return None   # 조끼 모델 크롭이 이 사람을 다 덮지 않음: 판정 안 함
+        color = None
+        if self.color_min_h > 0 and self._frame is not None and ph >= self.color_min_h * self._frame.shape[0]:
+            color = self.vest_color_ratio(self._frame, box, self.color_hsv)
+        if color is not None and color >= self.color_min_ratio:
+            return None   # 몸통이 형광 조끼 색: 입음
+        if color is None and not any(wx1 <= px1 and wy1 <= py1 and px2 <= wx2 and py2 <= wy2
+                                     for wx1, wy1, wx2, wy2 in self._windows):
+            return None   # 몸이 작아 색으로 못 보고 조끼 모델 크롭도 이 사람을 다 덮지 않음: 판정 안 함
         for vx1, vy1, vx2, vy2, _ in self._vests:
             vcx, vcy = (vx1 + vx2) / 2, (vy1 + vy2) / 2
             if not (px1 <= vcx <= px2 and py1 + 0.1 * ph <= vcy <= py1 + 0.8 * ph):
@@ -7477,7 +7515,8 @@ class NoVestDetector(NoHelmetDetector):
             'objects': [{'label': 'no_vest', 'box': [int(px1), int(py1), int(px2), int(py2)], 'score': 1.0,
                          'tid': p_tid, 'class_id': self.PERSON_ID}],
             'context': {'person_tid': p_tid, 'vests_in_frame': len(self._vests), 'vest_min_ioa': self.vest_min_ioa,
-                        'roi_checked': bool(self.roi_poly.size)},
+                        'vest_color_ratio': None if color is None else round(color, 3),
+                        'vest_color_min_ratio': self.color_min_ratio, 'roi_checked': bool(self.roi_poly.size)},
         }
 
     def _counts(self, persons, found):
