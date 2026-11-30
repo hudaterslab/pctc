@@ -5857,6 +5857,10 @@ YT_DEFAULT_CONFIG = {
     # 위험구역(노랑) 가로 = 빈 샤시 높이(차선 방향 길이) × 이 값, 샤시 가운데 기준입니다. 높이는 빈 샤시 그대로입니다.
     # 예: 1.5면 가로가 샤시 높이의 1.5배. 사람 진입(yt_zone_person) 설정에 적습니다.
     "danger_zone_width_ratio": 1.0,
+    # 운전자 하차 구역(주황, 11/30 요청): 위 위험구역이 켜진 동안 감시 중인 YT 헤드 상자를 x축 양쪽으로 헤드 폭 × 이 값씩
+    # 키운 구역을 하나 더 두고, 사람이 있으면 같은 사람 진입 이벤트(reason driver_alighting_zone)로 알람합니다
+    # (머무름·제자리 빼기 기준도 같음). 0이면 끔. 현장 보정 전 처음 값이고, 사람 진입(yt_zone_person) 설정에 적습니다.
+    "driver_zone_ratio": 1.0,
     # 작업 차선 ROI(초록, 카메라 roi_poly_norm)가 있으면 그 안에 중심이 있는 YT만 감시합니다. 없으면 화면 전체입니다.
     # Backreach와 같은 카메라면 Backreach 다각형 ROI를 같이 씁니다.
     "use_roi": True,
@@ -5923,6 +5927,27 @@ def yt_danger_zone(chassis_box, axis, width_ratio):
         return [center - half, y1, center + half, y2]
     half, center = (x2 - x1) * width_ratio / 2.0, (y1 + y2) / 2.0
     return [x1, center - half, x2, center + half]
+
+
+def yt_lane_polygon(box, lane_dir):
+    """상자 [x1, y1, x2, y2]를 차선 방향(lane_dir, YTDischargeMonitor가 YT 진행으로 잡은 단위 벡터)으로 기울인 평행사변형
+    네 점(왼쪽 위부터 시계 방향). 가운데·차선 방향 길이·가로지르는 폭은 상자 그대로이고, 긴 변이 차선과 나란합니다.
+    lane_dir이 None이면 상자 네 꼭짓점입니다."""
+    x1, y1, x2, y2 = [float(v) for v in box[:4]]
+    if lane_dir is None:
+        return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+    ux, uy = lane_dir
+    if abs(uy) >= abs(ux):   # 세로 차선: 위아래 변은 가로 그대로, 옆 변이 차선을 따름
+        k, cy = ux / uy, (y1 + y2) / 2.0
+        return [[x1 + k * (y1 - cy), y1], [x2 + k * (y1 - cy), y1], [x2 + k * (y2 - cy), y2], [x1 + k * (y2 - cy), y2]]
+    k, cx = uy / ux, (x1 + x2) / 2.0
+    return [[x1, y1 + k * (x1 - cx)], [x2, y1 + k * (x2 - cx)], [x2, y2 + k * (x2 - cx)], [x1, y2 + k * (x1 - cx)]]
+
+
+def _yt_box_touches_polygon(box, poly):
+    """상자와 볼록 다각형(위험구역 네 점)이 겹치면 True."""
+    rect = np.array([[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]], np.float32)
+    return cv2.intersectConvexConvex(rect, np.array(poly, np.float32))[0] > 0
 
 
 def yt_plc_target(plc, lane, cfg):
@@ -6398,6 +6423,26 @@ class YTDischargeMonitor:
         self._drop_held = None     # 열려 있는 창의 종류·F·위험구역·T(닫힐 때 close_grace_sec 동안 이어 씀)
         self._grace_since = None   # 열린 창이 닫힐 조건이 된 시각
         self.carry = 0             # 낙하 위치 창이 열린 횟수
+        # 화면 속 차선 방향(단위 벡터, 앞뒤 구별 없음): 헤드가 헤드 길이 이상 실제로 달린 이동(_YTUnit.travel)을 모아 정합니다
+        # (11/30). 위험구역(노랑)을 차선과 평행한 사변형으로 그리는 데 씁니다(yt_lane_polygon). 켠 뒤 YT가 한 대 달리기 전에는 None.
+        self.lane_dir = None
+
+    def _learn_lane(self, vec):
+        n = math.hypot(*vec)
+        if n <= 0:
+            return
+        u = (vec[0] / n, vec[1] / n)
+        if self.lane_dir is None:
+            axis = 1 if abs(u[1]) >= abs(u[0]) else 0
+            self.lane_dir = u if u[axis] > 0 else (-u[0], -u[1])
+            logger.info(f"[YT] {self.name} 차선 방향을 YT 진행으로 잡음: ({self.lane_dir[0]:.3f}, {self.lane_dir[1]:.3f})")
+            return
+        if u[0] * self.lane_dir[0] + u[1] * self.lane_dir[1] < 0:
+            u = (-u[0], -u[1])   # 반대로 달린 YT도 같은 차선 방향
+        # shortcut: 최근 이동에 0.2씩 따라감. 차선이 화면 곳곳에서 많이 다르게 기울면 자리별로 나눠 기억합니다.
+        x, y = 0.8 * self.lane_dir[0] + 0.2 * u[0], 0.8 * self.lane_dir[1] + 0.2 * u[1]
+        n = math.hypot(x, y)
+        self.lane_dir = (x / n, y / n)
 
     def update(self, fid, t, tracks, roi_poly=None, frame_size=None, plc=None, lane=None):
         """프레임 하나를 반영합니다. tracks는 topdown 트랙 [x1, y1, x2, y2, 추적 번호, 점수, 클래스] 배열(t_topdown),
@@ -6441,7 +6486,10 @@ class YTDischargeMonitor:
                     self.next_uid += 1
                     self.units.append(unit)
                 matched.add(unit.uid)
+                travel = unit.travel
                 unit.observe(head, ch, t, cfg, self.hint, gantry)
+                if unit.travel is not travel:
+                    self._learn_lane(unit.travel)
             for ch in chassis:
                 if any(ch is paired for _, paired in pairs):
                     continue
@@ -6475,7 +6523,8 @@ class YTDischargeMonitor:
                     unit.log_restart(t, cfg, f"{what} {gone:.1f}초 동안 안 보임(기준 {cfg['release_sec']:g}초)")
             self.units = [unit for unit in self.units if t - unit.last_seen <= cfg["release_sec"]]
             self._log_plc(target)
-            self.snapshot = {"timestamp": t, "units": [unit.view(t, cfg) for unit in self.units], "drop": drop}
+            self.snapshot = {"timestamp": t, "units": [unit.view(t, cfg) for unit in self.units], "drop": drop,
+                             "lane_dir": self.lane_dir}
             return self.snapshot
 
     def _plc_drop(self, t, plc, frame_size):
@@ -6820,8 +6869,10 @@ class _StaticSpots:
 
 class YTZonePersonDetector(_YTDetectorBase):
     """YT 양하 감시 중(YT 헤드나 빈·반 샤시가 5초 정지)에 위험구역(노랑) 안에 작업자가 있으면 알람합니다.
-    위험구역은 감시 중인 YT마다 빈 샤시 박스로 만듭니다(yt_danger_zone, 가로 비율 danger_zone_width_ratio).
-    사람 박스가 구역에 조금이라도 겹치거나 닿으면 안으로 봅니다. 안으로 안 잡힌 프레임이 연속 person_miss_frames
+    위험구역은 감시 중인 YT마다 빈 샤시 박스로 만듭니다(yt_danger_zone, 가로 비율 danger_zone_width_ratio). PLC 낙하 위치
+    방식이면 F로 만듭니다. 차선 방향을 잡았으면 차선과 나란하게 기울입니다(zone_shapes). 운전자 하차 구역(주황)도 같이 봅니다.
+    작업 차선 ROI가 있으면 그 안의 사람만 봅니다.
+    사람 박스가 구역에 조금이라도 겹치면 안으로 봅니다. 안으로 안 잡힌 프레임이 연속 person_miss_frames
     이하면 머문 시간을 이어 셉니다(검출 깜빡임). static_person_sec가 0보다 크면 그 시간 넘게 제자리(static_person_px 안)인
     "사람"은 물체(콘 더미 등)로 보고 뺍니다(_StaticSpots, 감시 창과 관계없이 늘 셈)."""
     gui_name = "YT ZONE PERSON"
@@ -6850,12 +6901,44 @@ class YTZonePersonDetector(_YTDetectorBase):
                 for unit in snapshot.get("units", [])
                 if unit["armed"] and (unit["plc"] is None or unit["plc"]["over"])]
 
+    def driver_zones(self, snapshot, zones):
+        """운전자 하차 구역(driver_zone_ratio): 위험구역(zones = danger_zones)이 켜진 동안, 헤드를 본 감시 중 YT마다
+        헤드 상자를 x축 양쪽으로 헤드 폭 × driver_zone_ratio씩 키운 구역 (YT 상태 + hds_kind "driver", [x1, y1, x2, y2]).
+        PLC 낙하 위치 방식이면 낙하 바닥면 F가 샤시에 걸린 YT만(옆 차선에 세워 둔 YT 빼기), 아니면 위험구역이 켜진 YT만 봅니다.
+        shortcut: 진행 방향을 따지지 않아 조수석 쪽 사람도 하차로 봅니다(11/30 사용자 결정). x축이라 세로 차선 카메라용입니다."""
+        ratio = float(self.config["driver_zone_ratio"])
+        if ratio <= 0 or not zones:
+            return []
+        drop = snapshot.get("drop")
+        units = [u for u in snapshot.get("units", []) if u["armed"] and _yt_intersection(u["chassis_box"], drop["box"]) > 0] \
+            if drop is not None else [u for u, _ in zones]
+        out = []
+        for unit in units:
+            if unit["chassis_source"] == "chassis_only":
+                continue   # 헤드를 못 본 YT(헤드 상자 = 샤시 상자)
+            x1, y1, x2, y2 = unit["head_box"]
+            grow = (x2 - x1) * ratio
+            out.append((dict(unit, hds_kind="driver"), [x1 - grow, y1, x2 + grow, y2]))
+        return out
+
+    def zone_shapes(self, snapshot):
+        """판정·화면에 쓰는 구역 [(YT 상태, 네 점)]: 위험구역은 차선 방향(snapshot lane_dir)으로 기울인 평행사변형
+        (yt_lane_polygon, 방향을 아직 못 잡았으면 직사각형), 운전자 하차 구역은 직사각형입니다."""
+        zones = self.danger_zones(snapshot)
+        lane = snapshot.get("lane_dir")
+        return ([(where, yt_lane_polygon(zone, lane)) for where, zone in zones]
+                + [(where, yt_lane_polygon(zone, None)) for where, zone in self.driver_zones(snapshot, zones)])
+
     def process(self, tracks, track_map, frame, fid, **kwargs):
         snapshot = kwargs.get('yt_snapshot') or {}
         t = snapshot.get("timestamp")
-        zones = self.danger_zones(snapshot)
+        zones = self.zone_shapes(snapshot)
         persons = [obj for obj in _yt_parse_tracks(kwargs.get('topdown_tracks'))
                    if obj.name in self.config["person_classes"]]
+        if self.config["use_roi"] and len(self.roi_poly) >= 3:
+            # 관제(또는 마법사)가 준 작업 차선 ROI가 있으면 그 안에 가운데가 있는 사람만 봅니다(YT와 같은 기준). 없으면 화면 전체.
+            roi = self.roi_poly.tolist()
+            persons = [person for person in persons if point_in_polygon(roi, *_yt_center(person.box))]
         if self.static is not None and t is not None:
             self.static.update(t, [person.box for person in persons])
         if t is None or not zones:
@@ -6866,7 +6949,7 @@ class YTZonePersonDetector(_YTDetectorBase):
         triggered, inside = [], set()
         frame_copy = None
         for person in persons:
-            hits = [(unit, zone) for unit, zone in zones if _yt_boxes_touch(person.box, zone)]
+            hits = [(unit, zone) for unit, zone in zones if _yt_box_touches_polygon(person.box, zone)]
             if not hits:
                 continue
             spot = self.static.match(person.box) if self.static is not None else None
@@ -6877,8 +6960,10 @@ class YTZonePersonDetector(_YTDetectorBase):
                                 f"자리 ({spot['ref'][0]:.0f},{spot['ref'][1]:.0f})가 {t - spot['since']:.0f}초 넘게 안 움직여 "
                                 f"물체(콘 더미 등)로 보고 위험구역 판정에서 뺌")
                 continue
-            # 구역이 겹친 YT가 여럿이면 사람과 가장 가까운 YT로 기록합니다.
-            unit, zone = min(hits, key=lambda hit: math.dist(_yt_center(person.box), _yt_center(hit[0]["chassis_box"])))
+            # 구역이 겹친 YT가 여럿이면 사람과 가장 가까운 YT로 기록합니다. 위험구역과 운전자 하차 구역에 함께 걸리면 하차 구역입니다
+            # (226은 위험구역이 옆 차선까지 넓어 헤드 옆 대부분이 위험구역 안이라, 위험구역을 먼저 보면 하차가 거의 안 남음).
+            unit, zone = min(hits, key=lambda hit: (hit[0].get("hds_kind") != "driver",
+                                                    math.dist(_yt_center(person.box), _yt_center(hit[0]["chassis_box"]))))
             inside.add(person.tid)
             since = self.inside_since.setdefault(person.tid, t)
             self.last_inside[person.tid] = t
@@ -6897,10 +6982,10 @@ class YTZonePersonDetector(_YTDetectorBase):
                 'objects': [obj],
                 'decision_trace': {
                     'detector': 'YTZonePersonDetector',
-                    'reason': 'person_in_discharge_danger_zone',
+                    'reason': 'driver_alighting_zone' if unit.get("hds_kind") == "driver" else 'person_in_discharge_danger_zone',
                     'unit': unit["uid"], 'cycle': unit["cycle"],
-                    'danger_zone': [[float(zone[0]), float(zone[1])], [float(zone[2]), float(zone[1])],
-                                    [float(zone[2]), float(zone[3])], [float(zone[0]), float(zone[3])]],
+                    'danger_zone': [[float(x), float(y)] for x, y in zone],
+                    'lane_dir': snapshot.get("lane_dir"),
                     'danger_zone_width_ratio': float(self.config["danger_zone_width_ratio"]),
                     'inside_sec': round(t - since, 2), 'person_hold_sec': hold,
                     'plc': unit["plc"],
@@ -11926,13 +12011,17 @@ class Camera:
             cv2.polylines(fr, [(np.asarray(self.roi_poly) * scale).astype(np.int32)], True, roi_color, th(2))
         zone_handler = self.handlers.get(YT_ZONE_PERSON_EVENT)
         if zone_handler is not None and self.yt_monitor is not None:
-            # YT 위험구역(5번, 노랑): 양하 감시 중인 YT마다 빈 샤시로 만든 구역을 반투명으로 칠하고 테두리를 그립니다.
-            for _, zone in zone_handler.danger_zones(self.yt_monitor.snapshot):
-                (x1, y1), (x2, y2) = display_point(zone[0], zone[1]), display_point(zone[2], zone[3])
-                area = fr[max(0, y1):max(0, y2), max(0, x1):max(0, x2)]
-                if area.size:
-                    area[:] = cv2.addWeighted(area, 0.7, np.full_like(area, (0, 255, 255)), 0.3, 0)
-                cv2.rectangle(fr, (x1, y1), (x2, y2), (0, 255, 255), th(2))
+            # YT 위험구역(5번, 노랑, 차선과 나란한 사변형)과 운전자 하차 구역(주황): 반투명으로 칠하고 테두리를 그립니다.
+            shapes = [((0, 140, 255) if where.get("hds_kind") == "driver" else (0, 255, 255),
+                       (np.asarray(zone) * scale).astype(np.int32)) for where, zone in
+                      zone_handler.zone_shapes(self.yt_monitor.snapshot)]
+            if shapes:
+                layer = fr.copy()
+                for color, poly in shapes:
+                    cv2.fillPoly(layer, [poly], color)
+                fr[:] = cv2.addWeighted(fr, 0.7, layer, 0.3, 0)
+                for color, poly in shapes:
+                    cv2.polylines(fr, [poly], True, color, th(2))
         for p1, p2 in zip(self.roi_lines[0::2], self.roi_lines[1::2]):
             cv2.line(fr, display_point(*p1), display_point(*p2), (0, 0, 255), th(2))
 
