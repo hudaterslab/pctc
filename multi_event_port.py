@@ -1114,7 +1114,67 @@ def make_event_id(cam_id, ip, event_name, tid, fid, ts=None):
         f"{safe_id_part(event_name)}_tid{safe_id_part(tid)}_fid{safe_id_part(fid)}"
     )
 
+# 검증 로그(11/30): 이벤트 기록(append_event_audit_record)에 들어오는 단계(판정·저장·현장 알람·관제 전송)를 이벤트마다 모아
+# 판정 뒤 REC_POST_SEC + EVENT_RESULT_EXTRA_SEC에 [EVENT RESULT] 한 줄로, 단계·결과 건수와 통신(헬스체크·PLC_CPS) 성공·실패 수를
+# COMM_STATS_SEC마다 [COMM] 한 줄로 남깁니다. 그 뒤에 온 단계는 이벤트 기록 파일(event_날짜.jsonl)에만 남습니다.
+EVENT_RESULT_EXTRA_SEC = 90.0   # 녹화 끝(REC_POST_SEC) 뒤 영상 인코딩·전송(최대 60초)을 기다리는 시간
+COMM_STATS_SEC = 600.0
+_EVENT_RESULTS = {}
+_COMM_STATS = {"t0": time.monotonic(), "counts": Counter()}
+_VERIFY_LOCK = threading.Lock()
+
+
+def _emit_event_result(event_id):
+    with _VERIFY_LOCK:
+        entry = _EVENT_RESULTS.pop(event_id, None)
+    if entry:
+        head = " ".join(f"{k}={entry['head'][k]}" for k in ("cctv_id", "event_name") if k in entry["head"])
+        logger.info(f"[EVENT RESULT] event_id={event_id} {head} | " + " | ".join(f"{k} {v}" for k, v in entry["stages"].items()))
+
+
+def comm_stat(name, status):
+    """통신·전송 결과 한 건을 셉니다. COMM_STATS_SEC가 지났으면 그동안의 건수를 [COMM] 한 줄로 남기고 다시 셉니다."""
+    with _VERIFY_LOCK:
+        stats = _COMM_STATS
+        stats["counts"][(name, status)] += 1
+        span = time.monotonic() - stats["t0"]
+        if span < COMM_STATS_SEC:
+            return
+        counts, stats["counts"], stats["t0"] = stats["counts"], Counter(), time.monotonic()
+    names = sorted({n for n, _ in counts})
+    logger.info(f"[COMM] 최근 {span / 60:.0f}분: " + " | ".join(
+        f"{n} " + " ".join(f"{s} {c}" for (m, s), c in sorted(counts.items()) if m == n) for n in names))
+
+
+def _verify_record(record, stage, status, extra):
+    comm_stat(stage, status)
+    event_id = (record or {}).get("event_id")
+    if not event_id:
+        return
+    info = dict(record or {}, **(extra or {}))
+    detail = status + "".join(f" {info[k]}" for k in ("reason", "result_code") if info.get(k))
+    if info.get("elapsed_ms") is not None:
+        detail += f" {info['elapsed_ms']}ms"
+    if info.get("status_code") is not None:
+        detail += f" HTTP {info['status_code']}"
+    with _VERIFY_LOCK:
+        entry = _EVENT_RESULTS.get(event_id)
+        if entry is None:
+            entry = _EVENT_RESULTS[event_id] = {"head": {}, "stages": {}}
+            timer = threading.Timer(float(SYS_CFG["REC_POST_SEC"]) + EVENT_RESULT_EXTRA_SEC, _emit_event_result, (event_id,))
+            timer.daemon = True
+            timer.start()
+        for key in ("cctv_id", "event_name"):
+            if info.get(key) is not None:
+                entry["head"][key] = info[key]
+        entry["stages"][stage] = detail
+
+
 def append_event_audit_record(record, stage="event", status="ok", extra=None):
+    try:
+        _verify_record(record, stage, status, extra)
+    except Exception as e:   # 검증 로그 때문에 저장·전송이 멈추지 않게
+        logger.warning(f"[EVENT RESULT] 기록 실패 event_id={(record or {}).get('event_id', '-')}: {e}")
     if not SYS_CFG["logging"]["event_audit_enabled"]:
         return
     try:
@@ -1571,15 +1631,21 @@ def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
         sock.close()
 
 
-def _site_sound_worker(speaker, sound, tag):
+def _site_sound_worker(speaker, sound, tag, record):
     started = time.monotonic()
     hud = ("sip", speaker)
     try:
-        if site_sound_call(speaker, sound, tag):
+        ok = site_sound_call(speaker, sound, tag)
+        elapsed = {"elapsed_ms": round((time.monotonic() - started) * 1000)}
+        if ok:
             logger.info(f"[SITE SOUND] 방송 끝({time.monotonic() - started:.1f}초). {tag}")
             speaker_hud(hud, f"SPK {speaker} DONE {time.monotonic() - started:.1f}s", "ok")
         elif SPEAKER_HUD.get(hud, (None, None))[1] != "fail":
             speaker_hud(hud, f"SPK {speaker} FAIL", "fail")   # 이유는 위 [SITE SOUND] 로그
+        # 실패 이유는 화면 상태 줄과 같은 짧은 글(NO ANSWER 2s, SIP 486 …)
+        reason = None if ok else SPEAKER_HUD.get(hud, ("",))[0].partition(" FAIL")[2].strip() or "failed"
+        append_event_audit_record(record, stage="site_sound", status="ok" if ok else "failed",
+                                  extra=dict(elapsed, reason=reason))
     finally:
         with SITE_SOUND_LOCK:
             SITE_SOUND_BUSY.discard(speaker)
@@ -1590,9 +1656,12 @@ def play_site_sound(cctv_id, event_id):
     콘 NG·해측·헤드압착은 판정 순간(Camera 이벤트 처리), 과속은 사진이 관제로 전송됐을 때(_send_event_image_task) 부릅니다.
     방송을 시작했으면 True. 설정이 없으면 아무것도 하지 않고, 방송하지 않는 이유가 있으면 로그만 남깁니다."""
     conf = SITE_SOUND_BY_CAM.get(str(cctv_id))
+    record = {"event_id": event_id, "cctv_id": cctv_id}
     if not conf:
+        append_event_audit_record(record, stage="site_sound", status="skipped", extra={"reason": "not_configured"})
         return False
     speaker, sound = conf
+    record.update(speaker=speaker, sound=os.path.basename(sound))
     tag = f"event_id={event_id} cam={cctv_id} speaker={speaker} sound={os.path.basename(sound)}"
     reason = None
     if not os.path.isfile(sound):
@@ -1605,9 +1674,11 @@ def play_site_sound(cctv_id, event_id):
                 SITE_SOUND_BUSY.add(speaker)
     if reason:
         logger.info(f"[SITE SOUND] 방송하지 않습니다({reason}). {tag}")
+        append_event_audit_record(record, stage="site_sound", status="skipped",
+                                  extra={"reason": "busy" if "안 끝남" in reason else "sound_file_missing"})
         return False
     logger.info(f"[SITE SOUND] 방송 시작. {tag}")
-    threading.Thread(target=_site_sound_worker, args=(speaker, sound, tag), daemon=True, name="site-sound").start()
+    threading.Thread(target=_site_sound_worker, args=(speaker, sound, tag, record), daemon=True, name="site-sound").start()
     return True
 
 
@@ -1655,24 +1726,32 @@ def cps_alarm_send(host, port, frame, connect_timeout, result_wait):
     return found[0].group(1).strip(), found[1].group(1).strip() if found[1] else ""
 
 
-def _cps_alarm_worker(cfg, key, frame, tag, hud):
+def _cps_alarm_worker(cfg, key, frame, tag, hud, record):
     wait, started, name = float(cfg["result_wait_sec"]), time.monotonic(), f"CABIN {key[1][:2]}"
+    status, extra = "failed", {}
     try:
         result = cps_alarm_send(key[0], int(cfg["port"]), frame, float(cfg["connect_timeout_sec"]), wait)
         took = time.monotonic() - started
+        extra = {"elapsed_ms": round(took * 1000)}
         if result is None:
             logger.warning(f"[CPS ALARM] {wait:g}초 안에 결과 응답이 없어 연결을 끊음. {tag}")
             speaker_hud(hud, f"{name} FAIL NO REPLY {wait:g}s", "fail")
+            extra["reason"] = "no_reply"
         elif result[0] == "SUCCESS":
             logger.info(f"[CPS ALARM] 재생 정상({result[1]}, 응답 {took:.2f}초). {tag}")
             speaker_hud(hud, f"{name} OK {took:.2f}s", "ok")
+            status = "ok"
         else:
             logger.warning(f"[CPS ALARM] 재생 실패 {result[0]}: {result[1]} (응답 {took:.2f}초). {tag}")
             speaker_hud(hud, f"{name} FAIL {result[0]} {took:.2f}s", "fail")
+        if result is not None:
+            extra.update(result_code=result[0], result_msg=result[1])
     except OSError as e:
         logger.warning(f"[CPS ALARM] 보내지 못함: {e}. {tag}")
         speaker_hud(hud, f"{name} FAIL CONNECT", "fail")
+        extra = {"reason": f"connect: {e}"}
     finally:
+        append_event_audit_record(record, stage="cps_alarm", status=status, extra=extra)
         with SITE_SOUND_LOCK:
             CPS_ALARM_BUSY.discard(key)
 
@@ -1683,21 +1762,27 @@ def send_cps_alarm(event_name, event_id):
     cfg = SYS_CFG["cps_alarm"]
     host = str(cfg.get("host") or "").strip()
     alarm = str((cfg.get("sounds") or {}).get(event_name) or "").strip()
+    record = {"event_id": event_id, "event_name": event_name, "cps": f"{host}:{cfg['port']}", "alarm": alarm}
     if not host or not alarm or receiver_site() != "pctc":
+        reason = "not_pctc" if receiver_site() != "pctc" else "no_host" if not host else "no_sound_for_event"
+        append_event_audit_record(record, stage="cps_alarm", status="skipped", extra={"reason": reason})
         return False
     key = (host, alarm)
     tag = f"event_id={event_id} event={event_name} cps={host}:{cfg['port']} alarm={alarm}"
     with SITE_SOUND_LOCK:
-        if key in CPS_ALARM_BUSY:
-            logger.info(f"[CPS ALARM] 같은 알람을 아직 보내는 중이라 건너뜀. {tag}")
-            return False
+        busy = key in CPS_ALARM_BUSY
         CPS_ALARM_BUSY.add(key)
+    if busy:
+        logger.info(f"[CPS ALARM] 같은 알람을 아직 보내는 중이라 건너뜀. {tag}")
+        append_event_audit_record(record, stage="cps_alarm", status="skipped", extra={"reason": "busy"})
+        return False
     frame = cps_alarm_frame(cfg.get("cps_name") or "", str(cfg.get("cps_ip") or "").strip() or host, alarm,
                             now_kst().isoformat(timespec="seconds"))
     logger.info(f"[CPS ALARM] 보냄(결과 응답 {float(cfg['result_wait_sec']):g}초까지 기다림) {frame!r}. {tag}")
     hud = ("cps", event_name)
     speaker_hud(hud, f"CABIN {alarm[:2]} REQ", "wait")
-    threading.Thread(target=_cps_alarm_worker, args=(cfg, key, frame, tag, hud), daemon=True, name="cps-alarm").start()
+    threading.Thread(target=_cps_alarm_worker, args=(cfg, key, frame, tag, hud, record), daemon=True,
+                     name="cps-alarm").start()
     return True
 
 
@@ -1722,7 +1807,7 @@ def _send_receiver_file(file_path, file_field, config_key, event_meta, extra_fie
                                   datetime.datetime.fromisoformat(str(event_meta["collected_at"]))):
         reason = "event_off_hours"  # cameras.json receiver_event_off_hours 시간대에 난 이벤트: 전송만 막음(판정·저장은 했음)
     if reason:
-        logger.debug("[API SKIP] event_id=%s kind=%s reason=%s", event_id, file_field, reason)
+        logger.info("[API SKIP] event_id=%s kind=%s reason=%s", event_id, file_field, reason)
         append_event_audit_record(audit, stage=stage, status="skipped", extra={"reason": reason})
         return False
     try:
@@ -2047,9 +2132,14 @@ def _send_event_image_task(api_img_path, api_params):
             api_event_type=api_params.get("api_event_type"),
             event_ts=api_params["event_ts"],
         )
-        if sent and api_params['event_name'] == SPEEDING_EVENT and not receiver_alarm_off(api_params.get("api_event_type")):
+        if api_params['event_name'] == SPEEDING_EVENT:
             # 현장 스피커 방송(cameras.json ip_speaker·sound): 과속 사진이 관제로 전송됐을 때 냅니다(관제 activeSettings false면 안 냄).
-            play_site_sound(api_params['cctv_id'], event_id)
+            off = "image_not_sent" if not sent else "control_alarm_off" if receiver_alarm_off(api_params.get("api_event_type")) else None
+            if off:
+                append_event_audit_record({"event_id": event_id, "cctv_id": api_params['cctv_id']}, stage="site_sound",
+                                          status="skipped", extra={"reason": off})
+            else:
+                play_site_sound(api_params['cctv_id'], event_id)
     except Exception as e:
         logger.error(f"[Task 내부 API 호출 에러] {e}")
 
@@ -11818,6 +11908,8 @@ class Camera:
                     if receiver_alarm_off(api_event_type):
                         logger.info(f"[ALARM OFF] 관제 activeSettings false라 현장 알람(스피커·캐빈)은 안 냄(관제 전송은 함). "
                                     f"event_id={event_id} event={ename}")
+                        append_event_audit_record({"event_id": event_id, "cctv_id": self.cam_id, "event_name": ename},
+                                                  stage="alarm", status="skipped", extra={"reason": "control_alarm_off"})
                     else:
                         send_cps_alarm(ename, event_id)   # PCTC 캐빈실 경고음(cps_alarm). 사진 저장·관제 전송을 기다리지 않음
                         if ename in SITE_SOUND_DETECT_EVENTS:
@@ -12438,10 +12530,12 @@ class PlcCpsPoller:
             try:
                 data = self._fetch()
             except Exception as e:
+                comm_stat("plc_cps", "failed")
                 self._failures += 1
                 if self._failures == 1:
                     logger.warning(f"[PLC_CPS] 수신 실패(다시 될 때까지 남기지 않음): {e}")
             else:
+                comm_stat("plc_cps", "ok")
                 if self._failures:
                     logger.info(f"[PLC_CPS] 수신 다시 됨 (연속 실패 {self._failures}회 뒤)")
                     self._failures = 0
@@ -12817,6 +12911,8 @@ class HealthCheckDaemon:
                 api_status = "DISABLED"
 
                 # 2. 결과 종합 및 로깅
+                if response is not None:
+                    comm_stat("health", "ok" if receiver_response_ok(response) else "failed")
                 if response is not None and receiver_response_ok(response):
                     api_status = "OK"
                     if self._consecutive_failures > 0:
@@ -12848,6 +12944,7 @@ class HealthCheckDaemon:
                 )
 
             except Exception as e:
+                comm_stat("health", "failed")
                 self._consecutive_failures += 1
                 logger.error(f"🚨 [Health Check] 네트워크/데이터 수집 실패 (누적:{self._consecutive_failures}): {e}")
 
