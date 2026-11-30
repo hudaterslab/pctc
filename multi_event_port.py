@@ -293,7 +293,7 @@ def apply_class_confidences(model, model_key):
 
 # 관제 receiver(새 API) 이벤트 번호 → 이름. 인천(10~13)과 평택(10, 11, 14, 15)을 합쳤습니다(번호 충돌 없음).
 RECEIVER_EVENT_NAMES = {10: "QC_APRON_HDS", 11: "YT_HEAD_CRUSH", 12: "BACKREACH_OBSTACLE", 13: "SPEED_VIOLATION",
-                        14: "SEASIDE_DETECT", 15: "CONTAINER_CONE_DETECT"}
+                        14: "SEASIDE_DETECT", 15: "CONTAINER_CONE_DETECT", 16: "PPE_DETECT"}
 
 # 관제 사이트(마법사 첫 단계에서 고름, receiver.site): {사이트: (표시 이름, 처음 고를 때 주소)}.
 # 두 관제의 API는 루트(/hjit/receiver, /pctc/receiver)만 다르고 같습니다(문서: <루트>/docs). 주소 뒤에 /img·/video·/roi/img·/health를 붙입니다.
@@ -449,16 +449,17 @@ def load_system_config():
             # person_model: 사람 검출 모델 "HANJIN_V2"(hanjin_cctv_v2, 옆·비스듬한 시점) 또는 "TOPDOWN"(topdown PERSON).
             SEASIDE_PERSON_EVENT: {"enabled": True, "cooldown_sec": 60, "api_event_type": 14,
                                    "blur_face": True, "blur_plate": False, "groups": {}, "person_model": "HANJIN_V2"},
-            # 안전모 미착용(hai에서 옮김). 관제에 이벤트 번호가 없어 api_event_type None = 단말에만 저장(11/28 사용자 결정).
+            # 안전모 미착용(hai에서 옮김). 관제 이벤트 번호 16 PPE_DETECT(11/30 관제 준비됨, 안전모만 보냄. 그 전에는 None = 단말에만 저장).
             # 사람 머리 쪽(위 40%)에 미착용 머리가 겹친 상태가 min_streak_sec 넘게 이어진 구간을 window_sec 안에서
             # 합쳐 trigger_total_sec가 되면 냅니다(사이가 max_gap_sec 안이면 같은 구간). 머리 위쪽 끝이 화면 위 ignore_top_ratio 안인 사람은 보지 않습니다.
             # 차량(한진 normalvehicle·trunklinetruck) 상자 안에 머리가 있고 발이 상자 위에서 in_vehicle_foot_ratio 안이면
             # 운전석 안 사람으로 보고 그 사람(추적 번호)을 더 보지 않습니다(11/29 220 YT 운전자 오탐).
-            NO_HELMET_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": None, "blur_face": True,
+            NO_HELMET_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": 16, "blur_face": True,
                               "blur_plate": True, "min_streak_sec": 2.0, "trigger_total_sec": 4.0, "max_gap_sec": 1.5,
                               "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55},
             # 안전조끼 미착용(11/29): 안전모와 같은 시간 규칙. 사람 몸(위 10~80%) 안에 조끼 상자가 조끼 면적의 vest_min_ioa 넘게
-            # 들어가면 입은 것. 조끼 모델은 vest_infer_interval_sec마다만 돌림(NPU 아낌). 관제 번호 없음 = 단말에만 저장.
+            # 들어가면 입은 것. 조끼 모델은 vest_infer_interval_sec마다만 돌림(NPU 아낌). 관제 번호 없음 = 단말에만 저장
+            # (관제 PPE_DETECT 16은 안전모와 같이 쓰도록 준비됐지만 조끼는 보내지 않음, 11/30 사용자 결정).
             # 색 판정(11/30): 사람 상자 높이가 화면 높이의 vest_color_min_height_ratio 이상(몸이 보임)이면 몸통(위 20~60%,
             # 가운데 60%)에서 형광 조끼 색(vest_color_hsv [H 최소, H 최대, S 최소, V 최소], OpenCV HSV)인 화소 비율을 보고,
             # vest_color_min_ratio 이상이면 입은 것으로 봅니다(조끼 모델 상자와 둘 중 하나만 맞아도 입음). 비율 0이면 색 판정 끔.
