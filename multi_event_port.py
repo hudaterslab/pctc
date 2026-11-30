@@ -305,7 +305,7 @@ RECEIVER_SITES = {"hjit": ("HJIT(인천)", "http://100.105.106.40/hjit/receiver/
 RECEIVER_SEND_VIDEO = {"hjit": True, "pctc": False}
 # 헬스체크 응답의 관제 설정(HealthCheckDaemon._apply_active_settings가 채움). 켠 뒤 처음 받기 전과 헬스체크가 실패하는 동안은
 # 마지막 값을 씁니다(처음에는 activeSettings 없음 = 모두 보냄, activeStreaming 없음 = RECEIVER_SEND_VIDEO).
-RECEIVER_ACTIVE_SETTINGS = {}      # {관제 이벤트 이름(RECEIVER_EVENT_NAMES 값): bool} false면 그 이벤트는 관제 전송만 막음
+RECEIVER_ACTIVE_SETTINGS = {}      # {관제 이벤트 이름(RECEIVER_EVENT_NAMES 값): bool} false면 그 이벤트는 현장 알람만 끔(receiver_alarm_off)
 RECEIVER_ACTIVE_STREAMING = None   # bool: 이벤트 영상을 관제로 보내는지
 
 
@@ -1279,10 +1279,16 @@ def receiver_response_ok(response):
 
 
 # cameras.json 카메라별 receiver_event_status {이벤트 이름: false}로 사람이 끈 이벤트: 판정·녹화·번호판 읽기는 그대로 하고
-# 관제 전송(사진·영상)만 막습니다. 관제가 헬스체크 activeSettings로 끈 이벤트도 같은 방식으로 관제 전송만 막습니다
-# (RECEIVER_ACTIVE_SETTINGS, _send_receiver_file. 현장 스피커·CPS 알람은 그대로, 11/26 사용자 결정).
+# 관제 전송(사진·영상)만 막습니다. 관제가 헬스체크 activeSettings(eventStatus)로 끈 이벤트는 반대로 현장 알람(스피커·CPS
+# 캐빈)만 끄고 판정·저장·관제 전송은 합니다(receiver_alarm_off, 11/30 사용자 결정. 11/26에는 관제 전송만 막았음).
 # {str(cctv_id): {이벤트 이름: bool}} — Camera가 설정을 읽을 때마다 채웁니다.
 RECEIVER_EVENT_STATUS_BY_CAM = {}
+
+
+def receiver_alarm_off(api_event_type):
+    """관제 activeSettings에서 eventStatus false인 이벤트(관제 이벤트 번호)면 True: 현장 알람을 내지 않습니다."""
+    return api_event_type is not None and \
+        RECEIVER_ACTIVE_SETTINGS.get(RECEIVER_EVENT_NAMES.get(int(api_event_type))) is False
 
 
 def receiver_event_send_allowed(cctv_id, event_name):
@@ -1706,8 +1712,6 @@ def _send_receiver_file(file_path, file_field, config_key, event_meta, extra_fie
         reason = "missing_event_identity"
     elif event_meta.get("api_event_type") is None:
         reason = "unknown_event_type"
-    elif RECEIVER_ACTIVE_SETTINGS.get(RECEIVER_EVENT_NAMES.get(int(event_meta["api_event_type"]))) is False:
-        reason = "event_off_in_control"  # 관제 activeSettings에서 끈 이벤트: 전송만 막음(판정·저장·스피커·CPS 알람은 했음)
     elif receiver_event_off_hours(event_meta.get("cctv_id"), event_meta.get("event_name"),
                                   datetime.datetime.fromisoformat(str(event_meta["collected_at"]))):
         reason = "event_off_hours"  # cameras.json receiver_event_off_hours 시간대에 난 이벤트: 전송만 막음(판정·저장은 했음)
@@ -2037,8 +2041,8 @@ def _send_event_image_task(api_img_path, api_params):
             api_event_type=api_params.get("api_event_type"),
             event_ts=api_params["event_ts"],
         )
-        if sent and api_params['event_name'] == SPEEDING_EVENT:
-            # 현장 스피커 방송(cameras.json ip_speaker·sound): 과속 사진이 관제로 전송됐을 때 냅니다.
+        if sent and api_params['event_name'] == SPEEDING_EVENT and not receiver_alarm_off(api_params.get("api_event_type")):
+            # 현장 스피커 방송(cameras.json ip_speaker·sound): 과속 사진이 관제로 전송됐을 때 냅니다(관제 activeSettings false면 안 냄).
             play_site_sound(api_params['cctv_id'], event_id)
     except Exception as e:
         logger.error(f"[Task 내부 API 호출 에러] {e}")
@@ -11686,9 +11690,14 @@ class Camera:
                     if ename == BACKREACH_EVENT and self._read_backreach_state() != br_state:
                         # 블러 처리 중 감시 구간이 바뀌어도 이전 구간 결과는 저장하지 않습니다.
                         break
-                    send_cps_alarm(ename, event_id)   # PCTC 캐빈실 경고음(cps_alarm). 사진 저장·관제 전송을 기다리지 않음
-                    if ename in SITE_SOUND_DETECT_EVENTS:
-                        play_site_sound(self.cam_id, event_id)   # 현장 스피커(카메라별 speaker_enable·ip_speaker·sound), 판정 순간
+                    api_event_type = receiver_event_type(ename, handler.config.get("api_event_type"))
+                    if receiver_alarm_off(api_event_type):
+                        logger.info(f"[ALARM OFF] 관제 activeSettings false라 현장 알람(스피커·캐빈)은 안 냄(관제 전송은 함). "
+                                    f"event_id={event_id} event={ename}")
+                    else:
+                        send_cps_alarm(ename, event_id)   # PCTC 캐빈실 경고음(cps_alarm). 사진 저장·관제 전송을 기다리지 않음
+                        if ename in SITE_SOUND_DETECT_EVENTS:
+                            play_site_sound(self.cam_id, event_id)   # 현장 스피커(카메라별 speaker_enable·ip_speaker·sound), 판정 순간
 
                     # 블러 처리 메타데이터 로깅 (추적용)
                     privacy_blur_meta["scope"] = "event_snapshot"
@@ -11713,7 +11722,6 @@ class Camera:
                         elif obj_tid in self.trk_main.tracks:
                             event_trajectories[obj_tid] = list(self.trk_main.tracks[obj_tid]['history'])
 
-                    api_event_type = receiver_event_type(ename, handler.config.get("api_event_type"))
                     event_meta = {
                         'event_id': event_id,
                         'ts': event_ts,
@@ -12129,12 +12137,13 @@ class Camera:
             prefix = "[!] " if evt in active_alarms else " -  "
             api_type = receiver_event_type(evt, ((self.conf.get("event_config") or {}).get(evt) or {}).get("api_event_type"))
             if (self.receiver_event_status.get(evt, True) is False or not receiver_send_enabled(self.cam_id)
-                    or RECEIVER_ACTIVE_SETTINGS.get(RECEIVER_EVENT_NAMES.get(api_type)) is False
                     or receiver_event_off_hours(self.cam_id, evt, datetime.datetime.now(pytz.timezone("Asia/Seoul")))):
                 # 설정에서 관제 전송을 끈 이벤트(cameras.json receiver_event_status false·지금이 receiver_event_off_hours
-                # 시간대, system_config.json receiver.enabled false·cctv_ids에 없는 카메라, 또는 관제 activeSettings false):
-                # 관제 전송만 꺼짐(판정은 계속).
+                # 시간대, system_config.json receiver.enabled false·cctv_ids에 없는 카메라): 관제 전송만 꺼짐(판정은 계속).
                 color, prefix = (160, 160, 160), "[API OFF] "
+            elif receiver_alarm_off(api_type):
+                # 관제 activeSettings false: 현장 알람(스피커·캐빈)만 꺼짐(판정·관제 전송은 계속).
+                color, prefix = (0, 165, 255), "[ALARM OFF] "
             hud_text(f"{prefix}{display_name}", (w_frame - px(10), y_pos), color, 0.5, align_right=True)
             y_pos += px(24)
 
@@ -12619,7 +12628,7 @@ class HealthCheckDaemon:
                   and isinstance(item.get("eventStatus"), bool)}
         if any(RECEIVER_ACTIVE_SETTINGS.get(name) is not value for name, value in active.items()):
             RECEIVER_ACTIVE_SETTINGS.update(active)
-            logger.info(f"[Health Check] 관제 이벤트 전송 설정(activeSettings, false면 관제 전송만 막음): {active}")
+            logger.info(f"[Health Check] 관제 이벤트 설정(activeSettings, false면 현장 알람만 끄고 관제 전송은 함): {active}")
         streaming = data.get("activeStreaming")
         if isinstance(streaming, bool) and streaming is not RECEIVER_ACTIVE_STREAMING:
             RECEIVER_ACTIVE_STREAMING = streaming
