@@ -190,6 +190,9 @@ NO_HELMET_EVENT = "no_helmet"
 # 안전조끼 미착용(11/29): 사람은 한진 모델(안전모와 같음), 조끼는 조끼 모델(VEST)을 사람 몸 둘레 원본 크롭에서 돌립니다.
 # 관제 번호가 없어 단말에만 저장합니다(api_event_type None).
 NO_VEST_EVENT = "no_vest"
+# 작업중 트럭출발 감지(12/01, 관제 17 EARLY_DEPART): 스프레더가 컨테이너를 잡은 채(트위스트락 잠김) 샤시 높이 근처에 있는데
+# YT가 출발하면 냅니다(양하·적하 모두). PLC로 그 상태인지 보고, 콘(side)·실빔 카메라로 트럭이 움직이는지 봅니다.
+EARLY_DEPART_EVENT = "early_depart"
 # 한진 모델 사람만 쓰는 이벤트(topdown 자리에서 한진 모델을 돌림). 해측은 person_model로 topdown도 고를 수 있습니다.
 HANJIN_PERSON_EVENTS = (SEASIDE_PERSON_EVENT, NO_HELMET_EVENT, NO_VEST_EVENT)
 # 사람 자리(엔진 결과 last_topdown_res·추적기 trk_topdown)를 쓰는 이벤트입니다.
@@ -293,7 +296,7 @@ def apply_class_confidences(model, model_key):
 
 # 관제 receiver(새 API) 이벤트 번호 → 이름. 인천(10~13)과 평택(10, 11, 14, 15)을 합쳤습니다(번호 충돌 없음).
 RECEIVER_EVENT_NAMES = {10: "QC_APRON_HDS", 11: "YT_HEAD_CRUSH", 12: "BACKREACH_OBSTACLE", 13: "SPEED_VIOLATION",
-                        14: "SEASIDE_DETECT", 15: "CONTAINER_CONE_DETECT", 16: "PPE_DETECT"}
+                        14: "SEASIDE_DETECT", 15: "CONTAINER_CONE_DETECT", 16: "PPE_DETECT", 17: "EARLY_DEPART"}
 
 # 관제 사이트(마법사 첫 단계에서 고름, receiver.site): {사이트: (표시 이름, 처음 고를 때 주소)}.
 # 두 관제의 API는 루트(/hjit/receiver, /pctc/receiver)만 다르고 같습니다(문서: <루트>/docs). 주소 뒤에 /img·/video·/roi/img·/health를 붙입니다.
@@ -347,7 +350,8 @@ def load_system_config():
         "cps_alarm": {"host": "", "port": 4010, "cps_name": "", "cps_ip": "", "connect_timeout_sec": 3.0,
                       "result_wait_sec": 2.0,
                       "sounds": {"yt_zone_person": "01_hds_person_zone.wav", "yt_head_crush": "02_yt_head_crush.wav",
-                                 "cone_ng": "03_cone_departure.wav", "seaside_person": "04_seaside_fall.wav"}},
+                                 "cone_ng": "03_cone_departure.wav", "seaside_person": "04_seaside_fall.wav",
+                                 "early_depart": ""}},
         "system_performance": {
             "target_fps": 10.0,
             "dynamic_cpu_adjust_enabled": False,
@@ -454,9 +458,19 @@ def load_system_config():
             # 합쳐 trigger_total_sec가 되면 냅니다(사이가 max_gap_sec 안이면 같은 구간). 머리 위쪽 끝이 화면 위 ignore_top_ratio 안인 사람은 보지 않습니다.
             # 차량(한진 normalvehicle·trunklinetruck) 상자 안에 머리가 있고 발이 상자 위에서 in_vehicle_foot_ratio 안이면
             # 운전석 안 사람으로 보고 그 사람(추적 번호)을 더 보지 않습니다(11/29 220 YT 운전자 오탐).
+            # 색 판정(12/01, 기본 끔): helmet_color_min_height_ratio가 0보다 크면, 상자 높이가 화면 높이의 그 비율 이상인 사람은
+            # 안전모 모델이 머리를 못 찾았을 때(안전모도 맨머리도 없음) 사람 상자 맨 위(위 12%, 가운데 40%)의 안전모 색
+            # (helmet_color_hsv [H 최소, H 최대, S 최소, S 최대, V 최소]: 흰·노랑·주황·파랑) 화소 비율을 봅니다.
+            # helmet_color_min_ratio 이상이면 쓴 것, 아니면 미착용으로 셉니다(맨머리를 본 것이 아니라 안전모를 못 본 것).
+            # color_on_source: 색을 추론 프레임(640) 대신 수신 원본(1920)에서 봅니다(사람이 작은 화면용, 조끼도 같은 키).
+            # shortcut: 색 범위·비율은 맨머리 표본 없이 정한 처음 값, 첫 운영 로그의 helmet_color_ratio 분포로 다시 정함
             NO_HELMET_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": 16, "blur_face": True,
                               "blur_plate": True, "min_streak_sec": 2.0, "trigger_total_sec": 4.0, "max_gap_sec": 1.5,
-                              "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55},
+                              "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55,
+                              "helmet_color_min_height_ratio": 0.0, "helmet_color_min_ratio": 0.25,
+                              "helmet_color_hsv": [[0, 180, 0, 60, 170], [20, 35, 90, 255, 120],
+                                                   [0, 20, 140, 255, 120], [95, 130, 90, 255, 70]],
+                              "color_on_source": False},
             # 안전조끼 미착용(11/29): 안전모와 같은 시간 규칙. 사람 몸(위 10~80%) 안에 조끼 상자가 조끼 면적의 vest_min_ioa 넘게
             # 들어가면 입은 것. 조끼 모델은 vest_infer_interval_sec마다만 돌림(NPU 아낌). 관제 번호 없음 = 단말에만 저장
             # (관제 PPE_DETECT 16은 안전모와 같이 쓰도록 준비됐지만 조끼는 보내지 않음, 11/30 사용자 결정).
@@ -469,7 +483,15 @@ def load_system_config():
                             "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55,
                             "vest_min_ioa": 0.5, "vest_infer_interval_sec": 0.5,
                             "vest_color_min_height_ratio": 0.2, "vest_color_min_ratio": 0.15,
-                            "vest_color_hsv": [[20, 45, 90, 110], [5, 20, 140, 130]]}
+                            "vest_color_hsv": [[20, 45, 90, 110], [5, 20, 140, 130]], "color_on_source": False},
+            # 작업중 트럭출발 감지(관제 17 EARLY_DEPART). PLC가 꼭 있어야 하고(plc_cps.use_for_events, 값이 끊기면 판정 안 함),
+            # 판정 기준값은 EARLY_DEPART_DEFAULTS이고 바꿀 것만 logic에 적습니다(감시 높이 hoist_min_pos, 트롤리 범위 등).
+            # groups: 같은 크레인 차선을 보는 카메라 묶음 {"묶음 이름": [카메라 키, ...]}(마법사가 정함, 콘 NG 묶음과 따로).
+            # 묶음 안 한 대라도 출발을 보면 그 잠김 동안 이벤트 한 건. 세션당 한 번이라 cooldown 0.
+            # side 모델은 콘 NG와 같은 엔진(ConeObserver)을 쓰고, 한 카메라에 콘 NG도 켜져 있으면 콘 NG 검출을 같이 씁니다.
+            EARLY_DEPART_EVENT: {"enabled": True, "cooldown_sec": 0, "api_event_type": 17, "blur_face": True,
+                                 "blur_plate": False, "groups": {}, "logic": {},
+                                 "source_max_width": 1280, "source_max_fps": 10.0}
         },
         # NPU 모델 8개. 키는 model_confidences·model_output_formats·model_engine_pool_sizes와 같습니다.
         # - MAIN_V2(speeding 640x384, SPEEDING_CLASS_NAMES): 과속 카메라의 차량·컨테이너·리치스태커·야드트럭.
@@ -1423,7 +1445,7 @@ def receiver_event_off_hours(cctv_id, event_name, when):
 # 방송은 같은 카메라의 speaker_enable이 true일 때만 합니다(기본값 false, 마법사가 false로 적음).
 # 주소와 음성을 적어 둔 채로 speaker_enable만 바꿔 방송을 켜고 끕니다(cameras.json만 고치면 앱을 다시 켜지 않아도 됨).
 # 언제 내나:
-#   - 콘 NG·해측·YT 헤드압착(SITE_SOUND_DETECT_EVENTS): 판정 순간. 관제 전송·회선과 상관없이 현장에 바로 알립니다.
+#   - 콘 NG·해측·YT 헤드압착·안전모·조끼 미착용(SITE_SOUND_DETECT_EVENTS): 판정 순간. 관제 전송·회선과 상관없이 현장에 바로 알립니다.
 #     PCTC는 이벤트마다 스피커가 달라(콘 = 육측, 해측 = 해측, 헤드압착 = 헤드압착 스피커) 그 이벤트 카메라에 그 스피커를 적습니다.
 #   - 과속: 사진이 관제로 전송됐을 때. 관제로 안 가는 과속(차량 상자 없음, 차량번호 없음, 같은 번호 중복,
 #     꺼짐 시간대 receiver_event_off_hours, 전송 실패)은 방송하지 않습니다.
@@ -1432,11 +1454,17 @@ def receiver_event_off_hours(cctv_id, event_name, when):
 # 스피커 SIP 계정을 가려야 하면 ip_speaker를 "97@172.16.45.97"처럼 적습니다.
 SITE_SOUND_NONE = "none"
 SITE_SOUND_DIR = os.path.join(PROJECT_ROOT, "sounds")   # 경고 음성 파일 폴더(깃에 같이 올라감)
-SITE_SOUND_MAX_SEC = 60.0     # 음성 한 번의 최대 길이(초). 더 긴 파일은 여기서 끊습니다.
+SITE_SOUND_MAX_SEC = 60.0     # 방송 한 번(반복 포함)의 최대 길이(초). 더 길면 여기서 끊습니다.
+SITE_SOUND_REPEAT = 3         # 방송 한 번에 음성을 이만큼 이어서 틉니다(12/01 사용자: 모든 알람 3번씩). 전화는 한 통
 SITE_SOUND_BY_CAM = {}        # {str(cctv_id): (스피커 주소, 음성 파일)} — Camera가 설정을 읽을 때마다 채웁니다(방송 안 하면 None).
 SITE_SOUND_BUSY = set()       # 지금 방송 중인 스피커 주소. 방송이 끝나기 전에 난 이벤트는 방송하지 않습니다.
 SITE_SOUND_LOCK = threading.Lock()
-SITE_SOUND_DETECT_EVENTS = (CONE_NG_EVENT, SEASIDE_PERSON_EVENT, YT_HEAD_CRUSH_EVENT)   # 판정 순간에 방송하는 이벤트
+# 판정 순간에 방송하는 이벤트. 안전모·조끼 미착용은 육측 스피커로 안내합니다(12/01).
+SITE_SOUND_DETECT_EVENTS = (CONE_NG_EVENT, SEASIDE_PERSON_EVENT, YT_HEAD_CRUSH_EVENT, NO_HELMET_EVENT, NO_VEST_EVENT,
+                            EARLY_DEPART_EVENT)
+# 이벤트별 음성(12/01): 한 카메라에 콘 NG와 작업중 트럭출발을 같이 켜면 음성을 나눠야 해서, 카메라 설정 sound_by_event
+# {"이벤트": "음성 파일"}에 적은 이벤트는 그 음성을 냅니다(적지 않은 이벤트는 sound). {str(cctv_id): {이벤트: 절대 경로}}
+SITE_SOUND_EVENT_BY_CAM = {}
 SIP_COMPACT_HEADERS = {"v": "via", "f": "from", "t": "to", "i": "call-id", "m": "contact", "l": "content-length",
                        "c": "content-type"}
 # GUI 표출(11/30): 스피커(육측·해측 SIP)와 캐빈실(CPS) 알람의 마지막 상태. 요청 → 성공 응답(또는 실패)까지 바뀝니다.
@@ -1455,19 +1483,43 @@ def wizard_site_sound(events, old_conf):
     if not any(name in events for name in (SPEEDING_EVENT, *SITE_SOUND_DETECT_EVENTS)):
         return {}
     old_conf = old_conf or {}
-    return {"speaker_enable": old_conf.get("speaker_enable") is True,
-            **{key: old_conf.get(key) or SITE_SOUND_NONE for key in ("ip_speaker", "sound")}}
+    out = {"speaker_enable": old_conf.get("speaker_enable") is True,
+           **{key: old_conf.get(key) or SITE_SOUND_NONE for key in ("ip_speaker", "sound")}}
+    by_event = old_conf.get("sound_by_event")
+    if isinstance(by_event, dict):
+        kept = {name: v for name, v in by_event.items() if name in events}
+        if kept:
+            out["sound_by_event"] = kept   # 이벤트별 음성(사람이 적은 값)은 고른 이벤트 것만 그대로 둡니다
+    return out
 
 
 def site_sound_conf(conf):
-    """카메라 설정의 ip_speaker·sound → (스피커 주소, 음성 파일 절대 경로). speaker_enable이 true가 아니거나, 주소·음성이
-    하나라도 없거나 "none"이면 None(방송 안 함)."""
+    """카메라 설정의 ip_speaker·sound → (스피커 주소, 음성 파일 절대 경로). speaker_enable이 true가 아니거나, 주소가 없거나
+    "none"이면 None(방송 안 함). 공통 sound가 없거나 "none"이어도 sound_by_event에 음성이 있으면 (주소, "")로 두고
+    그 이벤트만 방송합니다(play_site_sound)."""
     if (conf or {}).get("speaker_enable") is not True:
         return None
     speaker, sound = (str(conf.get(key) or "").strip() for key in ("ip_speaker", "sound"))
-    if not speaker or not sound or SITE_SOUND_NONE in (speaker.lower(), sound.lower()):
+    if not speaker or speaker.lower() == SITE_SOUND_NONE:
         return None
+    if not sound or sound.lower() == SITE_SOUND_NONE:
+        return (speaker, "") if site_sound_event_conf(conf) else None
     return speaker, sound if os.path.isabs(sound) else os.path.join(SITE_SOUND_DIR, sound)
+
+
+def site_sound_event_conf(conf):
+    """카메라 설정 sound_by_event {이벤트: 음성 파일} → {이벤트: 절대 경로}("none"·빈 값은 뺌)."""
+    out = {}
+    table = (conf or {}).get("sound_by_event")
+    if not isinstance(table, dict):
+        if table:
+            logger.warning(f"[SITE SOUND] sound_by_event는 이벤트: 음성 파일 모양(dict)이어야 해서 무시합니다: {table!r}")
+        return out
+    for event, sound in table.items():
+        sound = str(sound or "").strip()
+        if sound and sound.lower() != SITE_SOUND_NONE:
+            out[str(event)] = sound if os.path.isabs(sound) else os.path.join(SITE_SOUND_DIR, sound)
+    return out
 
 
 def sip_parse(data):
@@ -1483,7 +1535,7 @@ def sip_parse(data):
 
 
 def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
-    """스피커에 SIP 전화를 걸어 음성 파일을 한 번 틀고 끊습니다. 방송을 끝까지 보냈으면 True.
+    """스피커에 SIP 전화를 걸어 음성 파일을 SITE_SOUND_REPEAT번 이어서 틀고 끊습니다. 방송을 끝까지 보냈으면 True.
     connect_timeout(성공 응답 200 OK를 기다리는 시간, 현장 요구 2초, 11/30)이 지나면 세션을 끝냅니다(CANCEL, 늦게 온 200 OK는 ACK·BYE)."""
     hud = ("sip", speaker)
     target = speaker[4:] if speaker.lower().startswith("sip:") else speaker
@@ -1588,7 +1640,8 @@ def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
 
         # 2. 음성 파일을 G.711(PCMU) 20ms RTP로 실시간 속도에 맞춰 보냅니다.
         player = subprocess.Popen(
-            ["ffmpeg", "-nostdin", "-loglevel", "error", "-re", "-i", sound, "-vn", "-t", str(SITE_SOUND_MAX_SEC),
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-re", "-stream_loop", str(max(0, SITE_SOUND_REPEAT - 1)),
+             "-i", sound, "-vn", "-t", str(SITE_SOUND_MAX_SEC),
              "-af", "aresample=8000,asetnsamples=n=160:p=0", "-ac", "1", "-c:a", "pcm_mulaw", "-f", "rtp",
              f"rtp://{address.group(1) if address else host}:{audio.group(1)}?localrtpport={rtp_port}&pkt_size=172"],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -1652,9 +1705,10 @@ def _site_sound_worker(speaker, sound, tag, record):
             SITE_SOUND_BUSY.discard(speaker)
 
 
-def play_site_sound(cctv_id, event_id):
+def play_site_sound(cctv_id, event_id, event_name=None):
     """이 카메라에 현장 스피커 방송이 설정돼 있으면(ip_speaker·sound) 별도 스레드로 음성을 냅니다(부른 쪽을 붙잡지 않음).
     콘 NG·해측·헤드압착은 판정 순간(Camera 이벤트 처리), 과속은 사진이 관제로 전송됐을 때(_send_event_image_task) 부릅니다.
+    event_name이 카메라 설정 sound_by_event에 있으면 그 음성을 냅니다(SITE_SOUND_EVENT_BY_CAM).
     방송을 시작했으면 True. 설정이 없으면 아무것도 하지 않고, 방송하지 않는 이유가 있으면 로그만 남깁니다."""
     conf = SITE_SOUND_BY_CAM.get(str(cctv_id))
     record = {"event_id": event_id, "cctv_id": cctv_id}
@@ -1662,6 +1716,10 @@ def play_site_sound(cctv_id, event_id):
         append_event_audit_record(record, stage="site_sound", status="skipped", extra={"reason": "not_configured"})
         return False
     speaker, sound = conf
+    sound = (SITE_SOUND_EVENT_BY_CAM.get(str(cctv_id)) or {}).get(event_name, sound)
+    if not sound:
+        append_event_audit_record(record, stage="site_sound", status="skipped", extra={"reason": "no_sound_for_event"})
+        return False
     record.update(speaker=speaker, sound=os.path.basename(sound))
     tag = f"event_id={event_id} cam={cctv_id} speaker={speaker} sound={os.path.basename(sound)}"
     reason = None
@@ -2140,7 +2198,7 @@ def _send_event_image_task(api_img_path, api_params):
                 append_event_audit_record({"event_id": event_id, "cctv_id": api_params['cctv_id']}, stage="site_sound",
                                           status="skipped", extra={"reason": off})
             else:
-                play_site_sound(api_params['cctv_id'], event_id)
+                play_site_sound(api_params['cctv_id'], event_id, SPEEDING_EVENT)
     except Exception as e:
         logger.error(f"[Task 내부 API 호출 에러] {e}")
 
@@ -5263,6 +5321,7 @@ class ConeNgDetector(BaseEventDetector):
         self._stats = None
         self._last_idle_t = None
         self.overlay = None  # GUI용 마지막 관측(원본 좌표): 컨테이너·모서리 크롭·콘·판정 단계
+        self.last_obs = None  # 이번 프레임 side 검출 {'fid', 'wh', 'containers', 'others'}: 같은 카메라 작업중 트럭출발이 같이 씀
 
     def _log_stats(self, camera_key, t, observe_ms, cones, state):
         """10초마다 판정 횟수(Hz)·관측 시간·모서리 콘 점수를 남깁니다(ARMED 조건: 2초 안 3회, 그중 2회 0.3 이상).
@@ -5344,6 +5403,7 @@ class ConeNgDetector(BaseEventDetector):
         t_obs = time.perf_counter()
         containers, cones, others = observer.observe(image, keep_container=keep, with_cones=with_cones)
         observe_ms = (time.perf_counter() - t_obs) * 1000
+        self.last_obs = {"fid": fid, "wh": (iw, ih), "containers": containers, "others": others, "image": image}
         events, _ = self.group.update(camera_key, ConeCameraObs(camera_key, t, (iw, ih), containers, cones), image)
         self._log_stats(camera_key, t, observe_ms, cones, self.group.fusion)
         self.overlay = self._make_overlay(observer, camera_key, (iw, ih), containers, cones, others, with_cones,
@@ -5432,6 +5492,504 @@ def report_flat_cone(cams):
     logger.info(f"[CONE_NG] 납작콘 신고: CAM {cam.cam_id}({cam.ip}) 묶음 {group.name}의 다음 판정 프레임에서 콘 NG를 냄 "
                 f"(session {session})")
     return True
+
+
+# ============================================================================
+# [작업중 트럭출발 감지 모듈 시작] early_depart (관제 17 EARLY_DEPART, 12/01)
+# 스프레더가 컨테이너를 잡은 채(트위스트락 잠김) 샤시 높이 근처에 있는 동안 YT가 출발하면 이벤트입니다.
+# 양하(샤시에 내려놓았지만 아직 안 풀었음, 또는 샤시 바로 위에 떠 있음)와 적하(샤시 위 컨테이너를 잡았지만 아직 안 들어 올림)
+# 모두 같은 규칙입니다.
+#  - 감시(PLC, EarlyDepartGate): twistLock이 gate_on_sec 넘게 잠겨 있고, hoist_pos가 hoist_min_pos 이상(값이 클수록 낮음,
+#    샤시 높이 근처)이고, trolley_pos가 trolley_range 안(샤시 차선 위)이면 감시합니다. 잠금이 풀리거나 들어 올리거나
+#    트롤리가 차선을 벗어나면 바로 끝냅니다(잠금을 풀고 출발하면 알람 없음, 12/01 사용자). PLC 값이 안 들어오는 것만
+#    gate_off_sec(2초) 이어져야 끝냅니다.
+#    갠트리 이동은 보지 않습니다(12/01 사용자).
+#    PLC 값을 못 쓰면(plc_cps_now()["plc"] None: 꺼짐·끊김·값 이상) 감시하지 않습니다.
+#  - 출발(영상, side 모델, EarlyDepartCamState): 감시가 켜진 뒤 처음 본 위치를 기준으로 (1) 잡은 컨테이너 옆 우리 차선
+#    YT_HEADER 상자 (2) 잡은 컨테이너 아래 샤시 띠의 가로 이동(프레임마다 광류의 가운데 값을 더함, 띠의 많은 화소가
+#    같은 쪽으로 움직일 때만: 사람이 지나가는 작은 움직임·비·빛 변화는 안 셈)을 잽니다. 둘 중 가장 큰 이동이
+#    화면 폭의 move_frac 넘게 depart_sec 이어지거나 line_up_max_frac 넘게 가면 출발입니다. 조금 움직였다 멈추면
+#    자리 맞춤으로 보고 기준을 다시 잡습니다(콘 NG 출발 규칙과 같음).
+#  - 묶음(EarlyDepartGroup): event_config.early_depart.groups(콘 NG 묶음과 따로). 묶음 안 한 대라도 출발을 보면 그 잠김
+#    (감시 세션)에 이벤트 한 건, 그 카메라 화면으로 냅니다. 나머지 카메라는 그 순간 사진을 함께 남깁니다.
+#  - 2호기 PLC 로그(11/25~12/01, 샤시 차선 위 잠김 1,614번): 잠김·풀림 때 hoist 2,780~2,870(중앙 약 2,820),
+#    트롤리 3,000~4,000(배 쪽은 5,500 이상). 그래서 hoist 2,650 이상·트롤리 2,800~4,300을 처음 값으로 둡니다.
+# shortcut: 실제 "잠긴 채 출발" 영상이 없어, 출발 감지는 정상 출발(잠금 해제 뒤) 영상으로만 확인한 처음 값입니다.
+# ============================================================================
+EARLY_DEPART_DEFAULTS = dict(
+    hoist_min_pos=2650,          # 이 값 이상(샤시 높이 근처까지 내려옴)일 때만 감시. 샤시 위 잠김 높이 약 2,820
+    trolley_range=[2800, 4300],  # 트롤리가 이 안(샤시 차선 위)일 때만 감시. [] 또는 null이면 보지 않음
+    gate_on_sec=1.0,             # 잠금이 이만큼 이어져야 감시 시작(잠금 신호 깜빡임 거르기, PLC는 1초 간격)
+    gate_off_sec=2.0,            # PLC 값이 안 들어오는(끊김) 상태가 이만큼 이어져야 감시를 끝냄(한두 번 빠짐에 기준을 잃지 않게).
+                                 # 잠금 풀림·들어 올림·차선 밖은 정상 상태라 바로 끝냄(풀고 나서 출발하면 알람 없음, 12/01 사용자)
+    observe_hz=10.0,             # 감시 중 side 모델 관측 횟수 상한(콘 NG 검출을 같이 쓰는 프레임은 세지 않음)
+    container_conf=0.5,          # 기준으로 삼을 컨테이너·탱크 점수
+    header_conf=0.4,             # 기준으로 삼을 YT_HEADER 점수
+    min_w_frac=0.1,              # 컨테이너 상자 가로가 화면 폭의 이만큼은 돼야 기준으로 씀
+    height_tol_frac=0.06,        # 컨테이너 바닥이 기준에서 이만큼(화면 높이 비율) 넘게 오르내리면 컨테이너 이동은 안 잼(로그용)
+    band_height_frac=0.6,        # 샤시 띠: 컨테이너 바닥부터 컨테이너 높이의 이 비율만큼 아래
+    band_max_width=320,          # 샤시 띠를 이 가로로 줄여 위상 상관(가벼움)
+    flow_min_px=0.5,             # 샤시 띠 광류(줄인 그림 기준 px/프레임)가 이보다 큰 화소를 '움직이는 화소'로 셈
+    flow_min_frac=0.25,          # 띠에서 움직이는 화소가 이 비율 이상이고 같은 쪽으로 움직일 때만 그 프레임 이동을 더함
+    band_cover_max=0.2,          # 기준에 없던 상자(옆 차선 YT·컨테이너)가 띠를 이 비율 넘게 덮으면 그 프레임 띠 이동은 안 셈
+    header_gap_frac=0.6,         # 우리 차선 헤더: 컨테이너와 가로 간격이 컨테이너 폭의 이 비율 안이고(2호기 222: 20ft 뒤 헤더까지
+                                 # 간격이 컨테이너 폭의 약 0.4), 세로 가운데가
+                                 # 컨테이너 위쪽 ~ 샤시 띠 아래 사이(옆 차선 YT 헤더는 빼서, 옆 YT가 움직여도 출발로 안 봄)
+    move_frac=0.02,              # 화면 폭의 이 비율 넘게 옮겨 가면 움직이는 중(1280폭 약 26px)
+    depart_sec=2.0,              # 움직임이 이만큼 이어지면 출발, 또는 ...
+    line_up_max_frac=0.08,       # ... 이만큼 가면 출발(자리 맞춤 이동 30~90px/1920보다 큼)
+    stop_sec=0.5,                # 출발로 정하기 전에 stop_sec 동안 이동이 화면 폭 stop_frac 안으로 멈추면 자리 맞춤
+    stop_frac=0.003,
+    max_gap_sec=1.0,             # 유효 관측(헤더·샤시 띠)이 이보다 오래 끊기면 '움직이는 중'을 처음부터 다시 셈(10fps 약 10장)
+    header_max_jump_frac=0.06,   # 헤더 추적: 직전 위치에서 프레임마다 화면 폭의 이 비율 안에서만 같은 헤더로 이음
+                                 # (가려진 사이 옆 차선 헤더로 건너뛰지 않게)
+    header_lost_sec=1.0,         # 헤더를 이만큼 못 이으면 그 헤더는 판정에서 뺌
+    stats_sec=10.0,              # 감시 중 카메라마다 이 간격으로 [EARLY_DEPART] stats 한 줄
+)
+EARLY_DEPART_RECORDERS = {}      # 카메라 키 -> (VideoRecorder, cam_id): 묶음 사진(save_group_companions)이 씁니다
+SIDE_YT_HEADER_CLASS = 4         # side.dxnn YT_HEADER
+
+
+class EarlyDepartGate:
+    """PLC로 '잡은 채 샤시 근처' 감시 구간을 정합니다. 켜질 때마다 세션 번호가 늘어납니다(세션당 이벤트 한 번)."""
+
+    def __init__(self, logic, name):
+        self.logic, self.name = logic, name
+        self.on = False
+        self.session = 0
+        self.why = "PLC 없음"
+        self.code = "NO_PLC"           # 화면 글자용(영문)
+        self.locked_since = None
+        self.off_since = None          # 감시 중 조건이 처음 아니게 된 시각(gate_off_sec 여유)
+        self.plc_at_on = None
+        self.on_t = None
+
+    def update(self, plc, now):
+        cfg = self.logic
+        if plc is None:
+            self.locked_since = None
+            return self._set(False, "PLC 값 없음(끊김·꺼짐·값 이상)", None, now, "NO_PLC")
+        locked = plc["spreader_twistLock"] is True
+        self.locked_since = (self.locked_since if self.locked_since is not None else now) if locked else None
+        lane = cfg.get("trolley_range") or []
+        if not locked:
+            why, code = "잠금 안 됨", "UNLOCKED"
+        elif now - self.locked_since < float(cfg["gate_on_sec"]):
+            why, code = "잠금 확인 중", "LOCK_WAIT"
+        elif plc["hoist_pos"] < int(cfg["hoist_min_pos"]):
+            why, code = f"들어 올림(hoist {plc['hoist_pos']} < {cfg['hoist_min_pos']})", f"HIGH H{plc['hoist_pos']}"
+        elif len(lane) == 2 and not lane[0] <= plc["trolley_pos"] <= lane[1]:
+            why, code = f"샤시 차선 밖(trolley {plc['trolley_pos']})", f"OUT_LANE T{plc['trolley_pos']}"
+        else:
+            why, code = None, "ON"
+        return self._set(why is None, why, plc, now, code)
+
+    def _set(self, on, why, plc, now, code):
+        if on:
+            self.off_since = None
+        elif self.on and code == "NO_PLC":
+            # 감시 중 PLC 값이 안 들어옴: gate_off_sec 동안은 감시를 이어 갑니다(기준·이동 기록 유지).
+            self.off_since = now if self.off_since is None else self.off_since
+            if now - self.off_since < float(self.logic["gate_off_sec"]):
+                self.why, self.code = f"감시 유지(조건 깨짐 {now - self.off_since:.1f}초: {why})", "HOLD"
+                return True
+        if on and not self.on:
+            self.session += 1
+            self.plc_at_on, self.on_t = dict(plc), now
+            logger.info(f"[EARLY_DEPART] group={self.name} 감시 시작 session={self.session} hoist={plc['hoist_pos']} "
+                        f"trolley={plc['trolley_pos']} landPin={plc['spreader_landPin']} "
+                        f"length={plc['spreader_length']} twin={plc['spreader_twinMode']}")
+        elif self.on and not on:
+            logger.info(f"[EARLY_DEPART] group={self.name} 감시 끝 session={self.session} "
+                        f"({now - self.on_t:.1f}초) 이유={why}")
+            self.off_since = None
+        self.on = on
+        self.why = why or "감시 중"
+        self.code = code
+        return on
+
+
+class EarlyDepartCamState:
+    """카메라 한 대: 감시가 켜진 뒤 처음 본 YT_HEADER·컨테이너·샤시 띠를 기준으로 가로 이동을 재서 출발을 정합니다."""
+
+    def __init__(self, logic):
+        self.logic = logic
+        self.reset()
+
+    def reset(self):
+        self.anchor = None            # {'t', 'cont', 'heads', 'band': (띠 그림, [x1, y1, x2, y2], 줄인 비율)}
+        self.prev_band = None         # 직전 프레임 띠 그림(광류)
+        self.band_disp = 0.0          # 기준 뒤 띠의 누적 가로 이동(원본 px)
+        self.head_last = []           # 기준 헤더마다 [마지막으로 이은 상자, 그 시각] (헤더 추적)
+        self.last_valid_t = None      # 마지막 유효 관측(헤더·샤시 띠) 시각
+        self.moving_since = None
+        self.departed_t = None
+        self.shift_hist = deque()     # (t, 이동 px) 자리 맞춤(멈춤) 판단용
+        self.repositions = 0
+        self.last = None              # 마지막 측정 {'shift', 'by', 'parts', 'box'}
+
+    def _band(self, gray, box, w, h):
+        x1, y1, x2, y2 = box
+        bh = (y2 - y1) * float(self.logic["band_height_frac"])
+        rect = [int(max(0, x1)), int(max(0, y2)), int(min(w, x2)), int(min(h, y2 + bh))]
+        if rect[2] - rect[0] < 32 or rect[3] - rect[1] < 16:
+            return None
+        return self._band_at(gray, rect)
+
+    def _band_at(self, gray, rect):
+        x1, y1, x2, y2 = rect
+        scale = min(1.0, float(self.logic["band_max_width"]) / (x2 - x1))
+        crop = gray[y1:y2, x1:x2]
+        if scale < 1.0:
+            crop = cv2.resize(crop, (max(8, int((x2 - x1) * scale)), max(8, int((y2 - y1) * scale))),
+                              interpolation=cv2.INTER_AREA)
+        return np.ascontiguousarray(crop), rect, scale
+
+    @staticmethod
+    def _pick_container(containers, logic, w):
+        """잡은 컨테이너 = 가장 큰 컨테이너·탱크(콘 카메라는 작업 차선이 가장 가깝게 크게 보임). 스프레더는 화면에
+        거의 안 보여(12/01 사용자) 쓰지 않습니다. 카메라 쪽 앞 차선에 다른 컨테이너가 서는 카메라는 작업 차선 ROI를 그립니다."""
+        good = [c["xyxy"] for c in containers if c["conf"] >= logic["container_conf"]
+                and c["xyxy"][2] - c["xyxy"][0] >= logic["min_w_frac"] * w]
+        return max(good, key=lambda b: (b[2] - b[0]) * (b[3] - b[1])) if good else None
+
+    def _own_heads(self, heads, cont):
+        """잡은 컨테이너(cont)와 같은 차선의 YT_HEADER만: 컨테이너와 가로로 붙어 있고(간격 header_gap_frac x 폭 안)
+        세로 가운데가 컨테이너 위쪽 ~ 샤시 띠 아래 사이. 컨테이너를 못 보면 어느 차선 헤더인지 몰라 쓰지 않습니다."""
+        if cont is None:
+            return []
+        cw, ch = cont[2] - cont[0], cont[3] - cont[1]
+        gap = float(self.logic["header_gap_frac"]) * cw
+        lo, hi = cont[1], cont[3] + ch * float(self.logic["band_height_frac"])
+        return [b for b in heads if b[0] - gap <= cont[2] and b[2] + gap >= cont[0] and lo <= (b[1] + b[3]) / 2 <= hi]
+
+    @staticmethod
+    def _cover(rect, boxes):
+        """rect를 boxes가 덮는 가장 큰 비율."""
+        area = max(1.0, (rect[2] - rect[0]) * (rect[3] - rect[1]))
+        best = 0.0
+        for b in boxes:
+            iw, ih = min(rect[2], b[2]) - max(rect[0], b[0]), min(rect[3], b[3]) - max(rect[1], b[1])
+            if iw > 0 and ih > 0:
+                best = max(best, iw * ih / area)
+        return best
+
+    def update(self, t, wh, containers, others, gray):
+        """한 관측(containers·others는 카메라 ROI로 거른 것). 반환: 이번에 출발로 정했으면 True."""
+        cfg, (w, h) = self.logic, wh
+        if self.departed_t is not None:
+            return False
+        if self.anchor is not None and self.anchor["wh"] != tuple(wh):
+            # 원본 크기가 바뀜(수신 방식이 바뀜): 옛 좌표와 비교하지 않고 기준을 다시 잡습니다.
+            self.reset()
+        if self.anchor is None:
+            cont = self._pick_container(containers, cfg, w)
+        else:
+            # 기준을 잡은 뒤에는 기준 컨테이너와 가장 많이 겹치는 것(옆 차선 컨테이너로 바뀌지 않게, 띠를 가리는지 볼 때 씀)
+            a_cont = self.anchor["cont"]
+            near = [c["xyxy"] for c in containers if c["conf"] >= cfg["container_conf"]
+                    and calculate_iou(c["xyxy"], a_cont) > 0.3]
+            cont = max(near, key=lambda b: calculate_iou(b, a_cont)) if near else None
+        heads = [o["xyxy"] for o in others if o["cls"] == SIDE_YT_HEADER_CLASS and o["conf"] >= cfg["header_conf"]]
+        if self.anchor is None:
+            if cont is None:
+                return False
+            self.anchor = {"t": t, "wh": tuple(wh), "cont": cont, "heads": self._own_heads(heads, cont),
+                           "band": self._band(gray, cont, w, h)}
+            self.prev_band = self.anchor["band"][0] if self.anchor["band"] else None
+            self.band_disp = 0.0
+            self.head_last = [[b, t] for b in self.anchor["heads"]]
+            self.last_valid_t = t
+            self.shift_hist.clear()
+            self.moving_since = None
+            return False
+        a, parts, boxes, info = self.anchor, {}, {}, {}
+        if a["cont"] is not None and cont is not None and abs(cont[3] - a["cont"][3]) < cfg["height_tol_frac"] * h:
+            # 잡은 컨테이너의 가로 이동은 로그에만 남깁니다(판정에 안 씀): 스프레더가 들어 올리기 시작할 때 컨테이너가
+            # 옆으로 흔들려(2호기 12/01 재생 20px/1280) 트럭 출발과 섞입니다. 출발은 YT 헤더·샤시 띠로만 봅니다.
+            info["container"] = round(ConeCameraState._shift((cont[0] + cont[2] - a["cont"][0] - a["cont"][2]) / 2,
+                                                             cont[0], cont[2], a["cont"][0], a["cont"][2], w, 10), 1)
+        jump = float(cfg["header_max_jump_frac"]) * w
+        for ah, track in zip(a["heads"], self.head_last):
+            # 같은 헤더: 직전에 이은 상자와 높이가 비슷하고 세로가 가깝고, 가로로 jump 안에 있는 것 가운데 가장 가까운 것.
+            # 끊긴 시간만큼 더 멀리 갈 수 있게 허용 거리를 늘립니다(header_lost_sec 넘게 끊기면 그 헤더는 버림).
+            lb, lt = track
+            if lb is None:
+                continue
+            if t - lt > float(cfg["header_lost_sec"]):
+                track[0] = None
+                continue
+            lhh, lcy, lcx = lb[3] - lb[1], (lb[1] + lb[3]) / 2, (lb[0] + lb[2]) / 2
+            allow = jump * max(1.0, (t - lt) * 10.0)
+            near = [b for b in heads if 0.6 * lhh <= b[3] - b[1] <= 1.6 * lhh and abs((b[1] + b[3]) / 2 - lcy) < 0.5 * lhh
+                    and abs((b[0] + b[2]) / 2 - lcx) <= allow]
+            if near:
+                b = min(near, key=lambda b: abs((b[0] + b[2]) / 2 - lcx))
+                track[0], track[1] = b, t
+                s = (b[0] + b[2] - ah[0] - ah[2]) / 2
+                if abs(s) > abs(parts.get("header", 0.0)):
+                    parts["header"], boxes["header"] = s, b
+        if a["band"] is not None:
+            ref, rect, scale = a["band"]
+            # 띠를 가리는 다른 물체(우리 것이 아닌 헤더·컨테이너): 앞 차선 YT가 지나가며 가리면 띠가 움직여 보입니다.
+            ours = [boxes.get("header")] + [cont]
+            strangers = [b for b in heads if b is not boxes.get("header")] +                         [c["xyxy"] for c in containers if c["xyxy"] is not cont]
+            cur = self._band_at(gray, rect)[0]
+            covered = self._cover(rect, [b for b in strangers if b not in ours]) > cfg["band_cover_max"]
+            if self.prev_band is not None and cur.shape == self.prev_band.shape and not covered:
+                flow = cv2.calcOpticalFlowFarneback(self.prev_band, cur, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+                fx = flow[..., 0]
+                moving = np.abs(fx) > float(cfg["flow_min_px"])
+                frac = float(moving.mean())
+                step = float(np.median(fx[moving])) if frac >= float(cfg["flow_min_frac"]) else 0.0
+                # 같은 쪽으로 움직이는 화소가 많아야(움직이는 화소 중 같은 부호 70% 이상) 이동으로 셈
+                if step and float((np.sign(fx[moving]) == np.sign(step)).mean()) < 0.7:
+                    step = 0.0
+                self.band_disp += step / scale
+                info["band_moving_frac"] = round(frac, 2)
+            self.prev_band = cur
+            if not covered:
+                parts["chassis_band"] = self.band_disp
+                boxes["chassis_band"] = rect
+        if not parts:
+            return False
+        if self.last_valid_t is not None and t - self.last_valid_t > float(cfg["max_gap_sec"]):
+            # 관측이 끊겼던 사이는 움직였는지 모름: 끊기기 전부터 이어진 '움직이는 중'으로 치지 않습니다.
+            self.moving_since = None
+            self.shift_hist.clear()
+        self.last_valid_t = t
+        by = max(parts, key=lambda k: abs(parts[k]))
+        shift = parts[by]
+        self.last = {"shift": shift, "by": by, "parts": {**{k: round(v, 1) for k, v in parts.items()}, **info},
+                     "box": boxes[by]}
+        self.shift_hist.append((t, shift))
+        while self.shift_hist and self.shift_hist[0][0] < t - 2 * cfg["stop_sec"]:
+            self.shift_hist.popleft()
+        if abs(shift) < cfg["move_frac"] * w:
+            self.moving_since = None
+            return False
+        if self.moving_since is None:
+            self.moving_since = t
+        if abs(shift) >= cfg["line_up_max_frac"] * w or t - self.moving_since >= cfg["depart_sec"]:
+            self.departed_t = t
+            return True
+        past = [p for p in self.shift_hist if p[0] <= t - cfg["stop_sec"]]
+        if t - self.moving_since >= cfg["stop_sec"] and past and abs(shift - past[-1][1]) < cfg["stop_frac"] * w:
+            # 조금 움직였다 멈춤: 크레인 아래 자리 맞춤으로 보고 지금 자리를 새 기준으로 잡습니다.
+            self.anchor = None
+            self.repositions += 1
+            logger.info(f"[EARLY_DEPART] 자리 맞춤으로 보고 기준을 다시 잡음 by={by} shift={shift:.0f}px "
+                        f"(다시 잡은 횟수 {self.repositions})")
+        return False
+
+    @property
+    def stage(self):
+        if self.departed_t is not None:
+            return "DEPART"
+        if self.moving_since is not None:
+            return "MOVING"
+        return "WATCH" if self.anchor is not None else "WAIT"
+
+
+class EarlyDepartGroup:
+    """같은 차선을 보는 카메라 묶음의 감시 구간(PLC)과 카메라별 출발 판정. 카메라 워커마다 부르므로 잠금 안에서 처리합니다."""
+    KIND = "early_depart_group"        # 묶음 결과 폴더 events/early_depart_group/<그룹>/ (save_group_companions)
+    RECORDERS = EARLY_DEPART_RECORDERS
+    _groups = {}
+    _registry_lock = threading.Lock()
+
+    @property
+    def members(self):
+        return (self.cfg.get("groups") or {}).get(self.name) or []
+
+    @classmethod
+    def for_camera(cls, camera_key, cfg):
+        name = next((g for g, members in (cfg.get("groups") or {}).items() if camera_key in members), camera_key)
+        with cls._registry_lock:
+            if name not in cls._groups:
+                cls._groups[name] = cls(name, cfg)
+                logger.info(f"[EARLY_DEPART] 판정 그룹 '{name}' 시작 "
+                            f"(카메라 {(cfg.get('groups') or {}).get(name, [camera_key])})")
+            return cls._groups[name]
+
+    def __init__(self, name, cfg):
+        self.name, self.cfg = name, cfg
+        self.logic = {**EARLY_DEPART_DEFAULTS, **(cfg.get("logic") or {})}
+        self.gate = EarlyDepartGate(self.logic, name)
+        self.cams = {}
+        self.lock = threading.Lock()
+        self.sent_session = None
+        self.video = None              # save_group_companions가 봄(묶음 4분할 영상은 만들지 않음)
+
+    def gate_update(self, plc, now):
+        with self.lock:
+            on = self.gate.update(plc, now)
+            if not on and self.cams:
+                self.cams.clear()
+            return on, self.gate.session
+
+    def update(self, camera_key, session, t, wh, containers, others, gray):
+        """감시 중 한 카메라 관측(session = 관측 전에 gate_update로 받은 세션). 반환 (이벤트 dict 또는 None, 그 카메라 상태).
+        관측(추론)하는 사이 다른 카메라가 감시를 끝냈거나 새 세션이 열렸으면 이 관측은 버립니다."""
+        with self.lock:
+            if not self.gate.on or self.gate.session != session:
+                return None, self.cams.get(camera_key) or EarlyDepartCamState(self.logic)
+            st = self.cams.get(camera_key)
+            if st is None or st.session != session:
+                st = self.cams[camera_key] = EarlyDepartCamState(self.logic)
+                st.session = session
+            if not st.update(t, wh, containers, others, gray) or self.sent_session == session:
+                return None, st
+            self.sent_session = session
+            plc = self.gate.plc_at_on or {}
+            moving = sorted(k for k, s in self.cams.items() if s.moving_since is not None or s.departed_t is not None)
+            event = {"session": session, "t": round(t, 3), "move_start": round(st.moving_since, 3),
+                     "by": st.last["by"], "shift_px": round(st.last["shift"], 1),
+                     "shift_frac": round(st.last["shift"] / float(wh[0]), 4), "parts": st.last["parts"],
+                     "box": st.last["box"], "repositions": st.repositions, "move_cams": moving,
+                     "watch_for_sec": round(t - self.gate.on_t, 1) if self.gate.on_t is not None else None,
+                     "plc_at_watch_start": {k: plc.get(k) for k in ("hoist_pos", "trolley_pos", "spreader_landPin",
+                                                                    "spreader_length", "spreader_twinMode")}}
+            logger.warning(f"[EARLY_DEPART] group={self.name} 잡은 채 트럭 출발 session={session} cam={camera_key} "
+                           f"by={event['by']} shift={event['shift_px']}px parts={event['parts']} move_cams={moving}")
+            return event, st
+
+
+class EarlyDepartDetector(BaseEventDetector):
+    """작업중 트럭출발 감지. run_logic이 넘기는 값: camera_key, source_frame, camera_time(콘 NG와 같음),
+    cone_obs(같은 카메라 콘 NG가 이번 프레임에 찾은 side 검출, 있으면 다시 추론하지 않음)."""
+    gui_name = "EARLY DEPART"
+    TID_BASE = 950000  # 이벤트 tid = TID_BASE + 감시 세션 번호(콘 900,000+와 겹치지 않게)
+
+    @classmethod
+    def stream_spec(cls):
+        """원본 가로 early_depart.source_max_width(기본 1280)로, 초당 source_max_fps(기본 10)장 받습니다."""
+        cfg = SYS_CFG["event_config"][EARLY_DEPART_EVENT]
+        return cls.stream_reader, fps_cap(cfg.get("source_max_fps"), 10.0), int(cfg.get("source_max_width") or 1280)
+
+    def __init__(self, config, roi_poly=None, roi_lines=None):
+        super().__init__(config, roi_poly, roi_lines)
+        self.group = None
+        self.overlay = None
+        self._last_obs_t = None
+        self._stats = None
+
+    def _log_stats(self, camera_key, t, st, own_infer):
+        s = self._stats
+        if s is None or t < s["t0"]:
+            s = self._stats = {"t0": t, "n": 0, "infer": 0, "max": 0.0, "by": Counter(), "stages": Counter()}
+        s["n"] += 1
+        s["infer"] += own_infer
+        if st.last is not None:
+            s["max"] = max(s["max"], abs(st.last["shift"]))
+            s["by"][st.last["by"]] += 1
+        s["stages"][st.stage] += 1
+        if t - s["t0"] >= float(self.group.logic["stats_sec"]):
+            span = t - s["t0"]
+            logger.info(f"[EARLY_DEPART] stats cam={camera_key} session={self.group.gate.session} rate={s['n'] / span:.1f}Hz "
+                        f"own_infer={s['infer']} max_shift={s['max']:.0f}px by={dict(s['by'])} stages={dict(s['stages'])} "
+                        f"repositions={st.repositions}")
+            self._stats = None
+
+    def process(self, tracks, track_map, frame, fid, **kwargs):
+        if frame is None:
+            return []
+        camera_key = kwargs.get("camera_key")
+        if self.group is None:
+            self.group = EarlyDepartGroup.for_camera(camera_key, self.config)
+        t = kwargs.get("camera_time")
+        t = float(t) if t is not None else time.monotonic()
+        # 감시 구간 시간(잠금 확인·갠트리)도 카메라 시각으로 잽니다(콘 카메라 수신 시각 = PC monotonic, 묶음 카메라끼리 같은 기준).
+        on, session = self.group.gate_update(plc_cps_now()["plc"], t)
+        if not on:
+            self.overlay = {"state": "OFF", "why": self.group.gate.code, "session": session}
+            self._stats = None
+            return []
+        image = kwargs.get("source_frame")
+        image = frame if image is None else image
+        ih, iw = image.shape[:2]
+        fh, fw = frame.shape[:2]
+        sx, sy = fw / float(iw), fh / float(ih)
+        cone_obs = kwargs.get("cone_obs")
+        own_infer = 0
+        if cone_obs is not None and cone_obs.get("fid") == fid and cone_obs.get("image") is not None:
+            # 콘 NG가 이번 프레임에 본 원본과 검출을 그대로 씁니다(수신기가 그 사이 다음 원본을 내도 같은 그림으로 판정).
+            image = cone_obs["image"]
+            ih, iw = image.shape[:2]
+            sx, sy = fw / float(iw), fh / float(ih)
+            containers, others = cone_obs["containers"], cone_obs["others"]
+            roi = self.roi_poly
+            if roi.size:
+                others = [o for o in others
+                          if cv2.pointPolygonTest(roi, ((o["xyxy"][0] + o["xyxy"][2]) / 2 * sx, o["xyxy"][3] * sy), False) >= 0]
+        else:
+            hz = float(self.group.logic["observe_hz"])
+            if hz > 0 and self._last_obs_t is not None and 0 <= t - self._last_obs_t < 1.0 / hz:
+                return []
+            observer = get_cone_observer()
+            if observer is None:
+                return []
+            roi = self.roi_poly
+            keep = ((lambda b: cv2.pointPolygonTest(roi, ((b[0] + b[2]) / 2 * sx, b[3] * sy), False) >= 0)
+                    if roi.size else None)
+            containers, _, others = observer.observe(image, keep_container=keep, with_cones=False)
+            if keep is not None:
+                others = [o for o in others if keep(o["xyxy"])]   # 차선 ROI 밖 헤더·스프레더도 뺌
+            own_infer = 1
+        self._last_obs_t = t
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        event, st = self.group.update(camera_key, session, t, (iw, ih), containers, others, gray)
+        self._log_stats(camera_key, t, st, own_infer)
+        a = st.anchor or {}
+        self.overlay = {"state": st.stage, "why": self.group.gate.code, "session": session, "wh": (iw, ih),
+                        "anchor_heads": a.get("heads") or [], "anchor_cont": a.get("cont"),
+                        "band": a["band"][1] if a.get("band") else None,
+                        "last": st.last, "move_frac": self.group.logic["move_frac"]}
+        if event is None:
+            return []
+        box = event["box"]
+        bbox = [box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy]
+        tid = self.TID_BASE + int(session)
+        observer = get_cone_observer()
+        privacy = (ConeNgDetector._event_people(observer, image, sx, sy) if observer is not None else []) \
+            or kwargs.get("privacy_tracks", [])
+        return [{
+            "tid": tid, "bbox": bbox, "frame": frame.copy(), "fid": fid,
+            "privacy_tracks": privacy, "privacy_fid": fid,
+            "objects": [{"label": "early_depart", "box": [int(v) for v in bbox], "score": 1.0, "tid": tid}],
+            "decision_trace": {"detector": "EarlyDepartDetector", "group": self.group.name,
+                               "reason": "truck_departed_while_locked", **{k: v for k, v in event.items() if k != "box"},
+                               "box_source": [round(float(v), 1) for v in box]},
+        }]
+
+
+def early_depart_draw(fr, overlay, w_frame, h_frame, px, th, fs, hud_text, for_record):
+    """화면 표시: 감시 중이면 기준 YT_HEADER(하늘색)·컨테이너(초록)·샤시 띠(노랑)와 지금 이동, 아래쪽 글자로 상태."""
+    if overlay is None:
+        return
+    if overlay["state"] != "OFF" and overlay.get("wh"):
+        ow, oh = overlay["wh"]
+        sx, sy = w_frame / float(ow), h_frame / float(oh)
+
+        def rect(b, color):
+            cv2.rectangle(fr, (int(b[0] * sx), int(b[1] * sy)), (int(b[2] * sx), int(b[3] * sy)), color, th(1))
+        for b in overlay["anchor_heads"]:
+            rect(b, (255, 255, 0))
+        if overlay["anchor_cont"] is not None:
+            rect(overlay["anchor_cont"], (0, 200, 0))
+        if overlay["band"] is not None:
+            rect(overlay["band"], (0, 255, 255))
+    last = overlay.get("last")
+    move = f" {last['by']} {last['shift'] / float(overlay['wh'][0]) * 100:+.1f}%" if last and overlay.get("wh") else ""
+    color = {"DEPART": (0, 0, 255), "MOVING": (255, 0, 255), "WATCH": (0, 165, 255), "WAIT": (0, 165, 255)}.get(
+        overlay["state"], (160, 160, 160))
+    text = f"EARLY_DEPART #{overlay['session']} {overlay['state']}{move}"
+    if overlay["state"] == "OFF" and not for_record:
+        text += f" ({overlay['why']})"
+    hud_text(text, (px(10), h_frame - px(36)), color, 0.55)
+# ============================================================================
+# [작업중 트럭출발 감지 모듈 끝]
+# ============================================================================
 
 
 # ---------- 컨테이너 번호 OCR: 컨테이너 크롭 → 번호 상자 검출 → PP-OCR 48x320 CTC → 형식 검사 → 투표 ----------
@@ -7418,6 +7976,33 @@ class NoHelmetDetector(BaseEventDetector):
         self.red_helmet_tids = set()
         self.in_vehicle_tids = set()   # 차량 안에서 본 사람 추적 번호(차량 검출이 깜빡여도 계속 뺌)
         self._stats = None
+        self.hcolor_min_h = float(config.get("helmet_color_min_height_ratio", 0.0))
+        self.hcolor_min_ratio = float(config.get("helmet_color_min_ratio", 0.25))
+        self.hcolor_hsv = [[float(v) for v in r] for r in config.get("helmet_color_hsv", [])]
+        self.color_on_source = bool(config.get("color_on_source", False))
+        self._frame = self._src = None
+        self._color_worn = self._color_none = 0
+
+    def _color_view(self, box):
+        """색을 볼 그림과 그 그림 좌표의 상자: color_on_source이고 원본이 있으면 원본(상자를 폭 비율로 키움), 아니면 추론 프레임."""
+        if self._src is None:
+            return self._frame, box
+        k = self._src.shape[1] / self._frame.shape[1]
+        return self._src, [v * k for v in box[:4]]
+
+    @staticmethod
+    def helmet_color_ratio(img, box, hsv_ranges):
+        """상자 안에서 안전모 색([H 최소, H 최대, S 최소, S 최대, V 최소]) 화소 비율(0~1). 자를 자리가 없으면 None."""
+        h_img, w_img = img.shape[:2]
+        x1, y1, x2, y2 = max(0, int(box[0])), max(0, int(box[1])), min(w_img, int(box[2] + 0.5)), min(h_img, int(box[3] + 0.5))
+        if x2 <= x1 or y2 <= y1:
+            return None
+        hsv = cv2.cvtColor(img[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
+        hit = np.zeros(hsv.shape[:2], bool)
+        for h_lo, h_hi, s_lo, s_hi, v_min in hsv_ranges:
+            hit |= ((hsv[..., 0] >= h_lo) & (hsv[..., 0] <= h_hi) & (hsv[..., 1] >= s_lo) & (hsv[..., 1] <= s_hi)
+                    & (hsv[..., 2] >= v_min))
+        return float(hit.mean())
 
     def _log_stats(self, now, cam, counts):
         """10초 동안 본 사람·머리 수(프레임마다 더함)를 하나라도 봤으면 한 줄 남깁니다. 현장에서 모델·판정이 도는지 보는 용도(11/28)."""
@@ -7467,13 +8052,16 @@ class NoHelmetDetector(BaseEventDetector):
         """이번 프레임 안전모 모델 머리(추적)."""
         self._all_heads = kwargs.get('helmet_tracks', [])
         self._heads = [t for t in self._all_heads if int(t[6]) == self.NO_HELMET_ID]
+        self._helmets = [t for t in self._all_heads if int(t[6]) != self.NO_HELMET_ID]
+        self._color_worn = self._color_none = 0
 
-    def _match(self, p_tid, box):
-        """사람 위 40% 안·좌우 15% 여유 안의 미착용 머리 중 머리 면적 대비 겹침이 0.5 이상인 것. 없으면 None."""
+    @staticmethod
+    def _head_on_person(heads, box):
+        """사람 위 40% 안·좌우 15% 여유 안의 머리 중 머리 면적 대비 겹침이 가장 큰 것과 그 겹침."""
         px1, py1, px2, py2 = box
         ph, pw = max(1.0, py2 - py1), max(1.0, px2 - px1)
         best, best_ioa = None, 0.0
-        for head in self._heads:
+        for head in heads:
             hx1, hy1, hx2, hy2 = (float(v) for v in head[:4])
             hcx, hcy = (hx1 + hx2) / 2, (hy1 + hy2) / 2
             if hcy > py1 + ph * 0.4 or not px1 - pw * 0.15 <= hcx <= px2 + pw * 0.15:
@@ -7482,7 +8070,44 @@ class NoHelmetDetector(BaseEventDetector):
             ioa = inter / max(1.0, (hx2 - hx1) * (hy2 - hy1))
             if ioa > best_ioa:
                 best, best_ioa = head, ioa
-        if best is None or best_ioa < 0.5 or not self._in_roi(((best[0] + best[2]) / 2, (best[1] + best[3]) / 2)):
+        return best, best_ioa
+
+    def _match_color(self, p_tid, box):
+        """모델이 이 사람 머리를 못 찾았을 때(맨머리 없음): 안전모 상자도 없고 맨 위 안전모 색도 모자라면 미착용. 판정 못 하면 None."""
+        px1, py1, px2, py2 = box
+        ph, pw = py2 - py1, px2 - px1
+        if self.hcolor_min_h <= 0 or self._frame is None or ph < self.hcolor_min_h * self._frame.shape[0]:
+            return None
+        if self.color_on_source and self._src is None:
+            return None   # 원본이 아직 없으면 판정하지 않음(작은 추론 프레임에서 머리 색은 못 믿음)
+        if self._head_on_person(self._helmets, box)[1] >= 0.5:
+            return None   # 안전모 모델이 안전모를 찾음: 씀
+        head = [px1 + 0.3 * pw, py1, px2 - 0.3 * pw, py1 + 0.12 * ph]
+        if not self._in_roi(((head[0] + head[2]) / 2, (head[1] + head[3]) / 2)):
+            return None
+        ratio = self.helmet_color_ratio(*self._color_view(head), self.hcolor_hsv)
+        if ratio is None:
+            return None
+        if ratio >= self.hcolor_min_ratio:
+            self._color_worn += 1
+            return None   # 맨 위가 안전모 색: 씀
+        self._color_none += 1
+        return {
+            'tid': p_tid, 'bbox': head, 'person_bbox': [px1, py1, px2, py2],
+            'objects': [{'label': 'no_helmet', 'box': [int(v) for v in head], 'score': 1.0,
+                         'tid': p_tid, 'class_id': self.NO_HELMET_ID}],
+            'context': {'person_tid': p_tid, 'source': 'color', 'helmet_color_ratio': round(ratio, 3),
+                        'helmet_color_min_ratio': self.hcolor_min_ratio, 'helmets_in_frame': len(self._helmets),
+                        'roi_checked': bool(self.roi_poly.size)},
+        }
+
+    def _match(self, p_tid, box):
+        """이 사람에 겹침 0.5 이상인 미착용 머리가 있으면 그것, 없으면 색 판정(_match_color, 기본 끔). 없으면 None."""
+        px1, py1, px2, py2 = box
+        best, best_ioa = self._head_on_person(self._heads, box)
+        if best is None or best_ioa < 0.5:
+            return self._match_color(p_tid, box)
+        if not self._in_roi(((best[0] + best[2]) / 2, (best[1] + best[3]) / 2)):
             return None
         return {
             'tid': p_tid, 'bbox': [float(v) for v in best[:4]], 'person_bbox': [px1, py1, px2, py2],
@@ -7495,7 +8120,8 @@ class NoHelmetDetector(BaseEventDetector):
 
     def _counts(self, persons, found):
         return {"persons": len(persons), "helmet": len(self._all_heads) - len(self._heads),
-                "no_helmet": len(self._heads), "matched": len(found)}
+                "no_helmet": len(self._heads), "matched": len(found),
+                "color_worn": self._color_worn, "color_none": self._color_none}
 
     def _veto(self, session):
         """주황·노랑 안전모 색이면 내지 않고 그 사람을 더 보지 않음(hai)."""
@@ -7506,6 +8132,8 @@ class NoHelmetDetector(BaseEventDetector):
         now = time.time()
         persons = kwargs.get('topdown_tracks')
         persons = [p for p in (persons if persons is not None else []) if int(p[6]) == self.PERSON_ID]
+        self._frame = frame   # 색 판정용(_match)
+        self._src = kwargs.get('source_frame') if self.color_on_source and frame is not None else None
         self._frame_inputs(kwargs)
         ignore_y = frame.shape[0] * self.ignore_top_ratio if frame is not None else 0
         vehicles = kwargs.get('vehicle_boxes')
@@ -7593,7 +8221,6 @@ class NoVestDetector(NoHelmetDetector):
         self.color_min_h = float(config.get("vest_color_min_height_ratio", 0.0))
         self.color_min_ratio = float(config.get("vest_color_min_ratio", 0.15))
         self.color_hsv = [[float(v) for v in r] for r in config.get("vest_color_hsv", [])]
-        self._frame = None
 
     @staticmethod
     def vest_color_ratio(frame, box, hsv_ranges):
@@ -7611,10 +8238,6 @@ class NoVestDetector(NoHelmetDetector):
             hit |= (hsv[..., 0] >= h_lo) & (hsv[..., 0] <= h_hi) & (hsv[..., 1] >= s_min) & (hsv[..., 2] >= v_min)
         return float(hit.mean())
 
-    def process(self, tracks, track_map, frame, fid, **kwargs):
-        self._frame = frame   # 색 판정용(_match)
-        return super().process(tracks, track_map, frame, fid, **kwargs)
-
     def _frame_inputs(self, kwargs):
         boxes = kwargs.get('vest_boxes')
         self._vests = [[float(v) for v in b[:5]] for b in (boxes if boxes is not None else []) if int(b[5]) == self.VEST_ID]
@@ -7625,7 +8248,7 @@ class NoVestDetector(NoHelmetDetector):
         ph = max(1.0, py2 - py1)
         color = None
         if self.color_min_h > 0 and self._frame is not None and ph >= self.color_min_h * self._frame.shape[0]:
-            color = self.vest_color_ratio(self._frame, box, self.color_hsv)
+            color = self.vest_color_ratio(*self._color_view(box), self.color_hsv)
         if color is not None and color >= self.color_min_ratio:
             return None   # 몸통이 형광 조끼 색: 입음
         if color is None and not any(wx1 <= px1 and wy1 <= py1 and px2 <= wx2 and py2 <= wy2
@@ -7665,6 +8288,7 @@ EVENT_REGISTRY = {
     SEASIDE_PERSON_EVENT: SeaSidePersonDetector,
     NO_HELMET_EVENT: NoHelmetDetector,
     NO_VEST_EVENT: NoVestDetector,
+    EARLY_DEPART_EVENT: EarlyDepartDetector,
 }
 
 # ==========================================
@@ -7884,7 +8508,8 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
                     url = batch[local_idx]
                     ip = extract_ip(url)
 
-                    print(f"[{ip}] 1.Backreach 2.과속 3.콘 미제거 출차 4.YT 헤드압착 5.YT 위험구역 사람 진입 6.해측 추락 방지")
+                    print(f"[{ip}] 1.Backreach 2.과속 3.콘 미제거 출차 4.YT 헤드압착 5.YT 위험구역 사람 진입 6.해측 추락 방지 "
+                          f"7.작업중 트럭출발 감지")
                     evts = guarded_input(f"[{ip}] 이벤트 선택 (예: 1,3): ")
                     events = []
 
@@ -7896,6 +8521,7 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
                     if '4' in selected_events: events.append(YT_HEAD_CRUSH_EVENT)
                     if '5' in selected_events: events.append(YT_ZONE_PERSON_EVENT)
                     if '6' in selected_events: events.append(SEASIDE_PERSON_EVENT)
+                    if '7' in selected_events: events.append(EARLY_DEPART_EVENT)
 
                     roi_p = []
 
@@ -7941,6 +8567,10 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
                         event_cfg[SEASIDE_PERSON_EVENT] = seaside_cfg
                     if speeding_cfg:
                         event_cfg[SPEEDING_EVENT] = speeding_cfg
+                    old_early = (old_conf.get("event_config") or {}).get(EARLY_DEPART_EVENT)
+                    if EARLY_DEPART_EVENT in events and old_early:
+                        # 작업중 트럭출발 카메라별 설정(사람이 적은 값)은 다시 정해도 그대로 둡니다.
+                        event_cfg[EARLY_DEPART_EVENT] = old_early
                     if event_cfg:
                         configs[ip]["event_config"] = event_cfg
                     if SPEEDING_EVENT in events and old_conf.get("radar_client_id") is not None:
@@ -7970,7 +8600,8 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
 
 # 카메라 여러 대를 한 묶음(크레인 하나)으로 판정하는 이벤트: {이벤트: (마법사 표시 이름, 묶음 영상 칸 수)}.
 # 묶음은 event_config.<이벤트>.groups {"묶음 이름": [카메라 키(IP), ...]}에 저장합니다. 다른 이벤트는 카메라마다 판정합니다.
-GROUP_EVENTS = {CONE_NG_EVENT: ("콘 미제거 출차", 4), SEASIDE_PERSON_EVENT: ("해측 추락 방지", 4)}
+GROUP_EVENTS = {CONE_NG_EVENT: ("콘 미제거 출차", 4), SEASIDE_PERSON_EVENT: ("해측 추락 방지", 4),
+                EARLY_DEPART_EVENT: ("작업중 트럭출발 감지", 4)}
 
 
 def save_event_groups(event_name, groups):
@@ -11054,6 +11685,7 @@ class Camera:
         RECEIVER_EVENT_STATUS_BY_CAM[str(self.cam_id)] = self.receiver_event_status
         RECEIVER_OFF_HOURS_BY_CAM[str(self.cam_id)] = parse_receiver_off_hours(conf, f"CAM:{cam_id}({ip})")
         SITE_SOUND_BY_CAM[str(self.cam_id)] = site_sound_conf(conf)
+        SITE_SOUND_EVENT_BY_CAM[str(self.cam_id)] = site_sound_event_conf(conf)
         # 과속 이벤트는 실제 레이더(MSE)를 수신합니다. 수신 워커는 모든 카메라가 함께 쓰고(MseRadarHub),
         # 카메라마다 cameras.json의 radar_client_id 레이더를 씁니다(없으면 routing_table의 첫 레이더).
         self.radar_provider = radar_provider
@@ -11091,7 +11723,7 @@ class Camera:
         input_sizes = [(int(d.input_width), int(d.input_height))
                        for d in (det_main_v2, det_topdown, det_helmet)
                        if d is not None and getattr(d, 'input_width', None) and getattr(d, 'input_height', None)]
-        if CONE_NG_EVENT in self.events:
+        if CONE_NG_EVENT in self.events or EARLY_DEPART_EVENT in self.events:
             # 콘 판정은 원본 프레임(side·cone 모델)으로 하고, 추론용 프레임(화면·녹화·NG 사진)은 640 안으로
             # 줄입니다(원본 1920 그대로면 화면·녹화 CPU가 늘어납니다).
             input_sizes.append((640, 640))
@@ -11102,6 +11734,8 @@ class Camera:
         self.recorder = VideoRecorder(ip)
         if CONE_NG_EVENT in self.events:
             CONE_GROUP_RECORDERS[self.camera_key] = (self.recorder, cam_id)
+        if EARLY_DEPART_EVENT in self.events:
+            EARLY_DEPART_RECORDERS[self.camera_key] = (self.recorder, cam_id)
         if SEASIDE_PERSON_EVENT in self.events:
             SEASIDE_GROUP_RECORDERS[self.camera_key] = (self.recorder, cam_id)
         self.current_frame_meta = None
@@ -11144,7 +11778,8 @@ class Camera:
     def _rebuild_handlers(self):
         self.handlers = {}
 
-        for ename in self.events:
+        # 작업중 트럭출발은 같은 카메라 콘 NG가 이번 프레임에 찾은 side 검출을 쓰므로 콘 NG 다음에 돌립니다(그 밖 순서 그대로).
+        for ename in sorted(self.events, key=lambda e: e == EARLY_DEPART_EVENT):
             if ename in EVENT_REGISTRY:
                 # 카메라별 event_config가 있으면 공통 설정 위에 덮어씁니다(예: Backreach 카메라별 cooldown).
                 config = deep_merge_dict(
@@ -11160,13 +11795,14 @@ class Camera:
 
     def update_config(self, new_conf):
         with self.lock:
-            send_keys = ("receiver_event_status", "receiver_event_off_hours", "speaker_enable", "ip_speaker", "sound")
+            send_keys = ("receiver_event_status", "receiver_event_off_hours", "speaker_enable", "ip_speaker", "sound", "sound_by_event")
             old_base = {k: v for k, v in (self.conf or {}).items() if k not in send_keys}
             new_base = {k: v for k, v in (new_conf or {}).items() if k not in send_keys}
             self.receiver_event_status = dict(new_conf.get("receiver_event_status") or {})
             RECEIVER_EVENT_STATUS_BY_CAM[str(self.cam_id)] = self.receiver_event_status
             RECEIVER_OFF_HOURS_BY_CAM[str(self.cam_id)] = parse_receiver_off_hours(new_conf, f"CAM:{self.cam_id}({self.ip})")
             SITE_SOUND_BY_CAM[str(self.cam_id)] = site_sound_conf(new_conf)
+            SITE_SOUND_EVENT_BY_CAM[str(self.cam_id)] = site_sound_event_conf(new_conf)
             if old_base == new_base:
                 # 관제 전송 켜짐·꺼짐과 꺼짐 시간대(receiver_event_status, receiver_event_off_hours), 현장 스피커 방송
                 # (speaker_enable, ip_speaker, sound)만 바뀌었으면 추적 ID, 처리한 객체, 쿨다운을 그대로 둡니다.
@@ -11308,7 +11944,7 @@ class Camera:
         reader_cls, max_fps, max_width = self._reader_spec()
         reader = reader_cls(url, self.ip, max_fps=max_fps, source_max_width=max_width,
                             inference_size=self._reader_inference_size)
-        if CONE_NG_EVENT in self.events and SPEEDING_EVENT not in self.events:
+        if (CONE_NG_EVENT in self.events or EARLY_DEPART_EVENT in self.events) and SPEEDING_EVENT not in self.events:
             # 1080p→640 INTER_AREA는 CPU를 많이 씁니다(4대 38ms). 콘 판정은 원본을 쓰므로 빠른 보간으로 충분합니다.
             reader.inference_interp = cv2.INTER_LINEAR
         return reader
@@ -11830,6 +12466,18 @@ class Camera:
                     'camera_time': (camera_time_of(meta.get("pts")) if callable(camera_time_of) and meta.get("pts") is not None
                                     else meta.get("recv_monotonic")),
                 }
+            elif ename == EARLY_DEPART_EVENT:
+                # 작업중 트럭출발: 콘 NG와 같은 원본·시각. 같은 카메라 콘 NG가 이번 프레임에 찾은 side 검출(last_obs)을 같이 씁니다.
+                meta = self.current_frame_meta or {}
+                camera_time_of = getattr(self.reader, 'camera_time_of', None)
+                kwargs = {
+                    'privacy_tracks': t_main,
+                    'camera_key': self.camera_key,
+                    'source_frame': self.reader.source_frame,
+                    'camera_time': (camera_time_of(meta.get("pts")) if callable(camera_time_of) and meta.get("pts") is not None
+                                    else meta.get("recv_monotonic")),
+                    'cone_obs': getattr(self.handlers.get(CONE_NG_EVENT), "last_obs", None),
+                }
             elif ename == BACKREACH_EVENT:
                 # topdown의 모든 클래스를 감시 ON·OFF와 함께 넘깁니다. 블러는 topdown 트랙을 메인 모델 번호로 바꿔 씁니다.
                 kwargs = {
@@ -11863,7 +12511,7 @@ class Camera:
                     'topdown_tracks': t_topdown,
                     'helmet_tracks': t_helmet if len(t_helmet) else np.empty((0, 7)),
                     'vehicle_boxes': self.last_vehicle_res if self.last_vehicle_res is not None else np.empty((0, 6)),
-                    'camera_key': self.camera_key,
+                    'camera_key': self.camera_key, 'source_frame': self.reader.source_frame,
                 }
             elif ename == NO_VEST_EVENT:
                 # 안전조끼: 안전모와 같은 한진 사람 추적, 조끼 모델 검출(추적 안 함)과 그 크롭 자리, 차량 상자를 받습니다.
@@ -11873,7 +12521,7 @@ class Camera:
                     'vest_boxes': self.last_vest_res if self.last_vest_res is not None else np.empty((0, 6)),
                     'vest_windows': self.last_vest_windows,
                     'vehicle_boxes': self.last_vehicle_res if self.last_vehicle_res is not None else np.empty((0, 6)),
-                    'camera_key': self.camera_key,
+                    'camera_key': self.camera_key, 'source_frame': self.reader.source_frame,
                 }
 
             try:
@@ -11953,7 +12601,7 @@ class Camera:
                     else:
                         send_cps_alarm(ename, event_id)   # PCTC 캐빈실 경고음(cps_alarm). 사진 저장·관제 전송을 기다리지 않음
                         if ename in SITE_SOUND_DETECT_EVENTS:
-                            play_site_sound(self.cam_id, event_id)   # 현장 스피커(카메라별 speaker_enable·ip_speaker·sound), 판정 순간
+                            play_site_sound(self.cam_id, event_id, ename)   # 현장 스피커(카메라별 speaker_enable·ip_speaker·sound), 판정 순간
 
                     # 블러 처리 메타데이터 로깅 (추적용)
                     privacy_blur_meta["scope"] = "event_snapshot"
@@ -12025,6 +12673,10 @@ class Camera:
                     if ename == CONE_NG_EVENT and group_name and group_name != self.camera_key:
                         # 묶음 카메라: 나머지 카메라도 같은 이벤트로 그 순간 화면을 함께 남깁니다.
                         event_meta['group_companions'] = save_group_companions(ConeNgGroup._groups.get(group_name),
+                                                                               self.camera_key, event_id)
+                    elif ename == EARLY_DEPART_EVENT and group_name and group_name != self.camera_key:
+                        # 작업중 트럭출발 묶음: 나머지 카메라도 그 순간 화면을 같은 이벤트로 남깁니다.
+                        event_meta['group_companions'] = save_group_companions(EarlyDepartGroup._groups.get(group_name),
                                                                                self.camera_key, event_id)
                     elif ename == SEASIDE_PERSON_EVENT:
                         # 해측 묶음: 나머지 카메라 그 순간 사진과 4분할 영상을 같은 이벤트로 남깁니다(묶음이 2대 이상일 때).
@@ -12345,6 +12997,11 @@ class Camera:
                 cone_overlay["state"], (0, 255, 0))
             hud_text(f"CONE_NG #{cone_overlay['session']} {cone_overlay['state']} ({cone_overlay['stage']})",
                      (px(10), h_frame - px(12)), banner_color, 0.6)
+
+        early_handler = self.handlers.get(EARLY_DEPART_EVENT)
+        if early_handler is not None:
+            # 작업중 트럭출발: 감시(PLC) 상태와 기준 YT_HEADER·컨테이너·샤시 띠, 지금 이동
+            early_depart_draw(fr, early_handler.overlay, w_frame, h_frame, px, th, fs, hud_text, for_record)
 
         hud_y = px(20)
         hud_text(f"CAM {self.cam_id}", (px(10), hud_y), (0, 255, 255), 0.55)
