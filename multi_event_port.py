@@ -6557,6 +6557,11 @@ YT_DEFAULT_CONFIG = {
     # YT가 이 시간 동안 보이지 않으면 감시를 끝냅니다. 감시 전에는 헤드나 샤시, 감시 중에는 그 자리의 헤드·빈 샤시·컨테이너·스프레더·
     # 차량 중 하나라도 보이면 YT가 있는 것으로 봅니다(하역 중 헤드·샤시가 짐에 가려지는 건 괜찮음, _YTUnit.keep_alive).
     "release_sec": 3.0,
+    # 스프레더가 잠겨 있는 동안(PLC를 쓸 때만)에는 감시 중인 YT가 안 보여도 감시를 끝내지 않고 마지막으로 본 헤드·샤시 자리로
+    # 판정합니다(12/01). 226은 잠근 짐이 YT 옆에 매달리면 헤드·샤시 점수가 0.05 밑으로 떨어져 80초 동안 안 잡혔고, 그동안 헤드가
+    # 낙하 자리에 55% 들어가 있었는데 감시가 3초 만에 끝나 알람이 없었습니다(12/01 15:17). 풀리면 release_sec 규칙으로 돌아갑니다.
+    # shortcut: 가려진 사이 YT가 떠나면 풀릴 때까지 빈 자리를 헤드로 봄, 그런 오알람이 나오면 측면 카메라·재학습으로 YT 있음을 확인
+    "keep_while_locked": True,
     # 하역 중 컨테이너를 찾는 범위 = YT 박스를 샤시 폭 × 이 비율만큼 사방으로 넓힌 영역입니다.
     # 사람 진입(5번)의 위험구역(노랑)과는 관계없습니다(그 가로는 danger_zone_width_ratio).
     "danger_margin_ratio": 0.5,
@@ -6759,6 +6764,7 @@ def _yt_pair_heads(heads, chassis, half_classes=()):
 class _YTUnit:
     """한 자리에 멈춘 YT 한 대의 양하 감시 상태. 헤드+샤시, 헤드만(헤드 뒤에 가상 샤시), 샤시만 보인 YT가 있습니다(11/28).
     head나 chassis 중 하나는 None일 수 있습니다(chassis가 None이면 hint로 가상 샤시를 만듦)."""
+    kept_cycle = kept_until = None   # 잠김 동안 감시 유지(keep_while_locked): 로그를 남긴 감시 회차, 유지한 마지막 프레임 시각
 
     def __init__(self, uid, head, chassis, t, half=False, name="", hint=None):
         self.uid = uid
@@ -7157,6 +7163,7 @@ class YTDischargeMonitor:
         self._t_last = self._t_prev = None   # 마지막 T와 그 전에 다른 값이었던 T(다가옴 판단)
         self._drop_held = None     # 열려 있는 창의 종류·F·위험구역·T(닫힐 때 close_grace_sec 동안 이어 씀)
         self._grace_since = None   # 열린 창이 닫힐 조건이 된 시각
+        self._hds_open = False     # 사람 진입 위험구역이 켜져 있는지(바뀔 때 로그)
         self.carry = 0             # 낙하 위치 창이 열린 횟수
         # 화면 속 차선 방향(단위 벡터, 앞뒤 구별 없음): 헤드가 헤드 길이 이상 실제로 달린 이동(_YTUnit.travel)을 모아 정합니다
         # (11/30). 위험구역(노랑)을 차선과 평행한 사변형으로 그리는 데 씁니다(yt_lane_polygon). 켠 뒤 YT가 한 대 달리기 전에는 None.
@@ -7241,6 +7248,7 @@ class YTDischargeMonitor:
             target = yt_plc_target(plc, lane, cfg) if frame_size else None
             drop = self._plc_drop(t, plc, frame_size)
             proxy = cfg.get("spreader_proxy") if drop is None and target is None and frame_size else None
+            locked = cfg["keep_while_locked"] and plc is not None and plc["spreader_twistLock"] is True
             for unit in self.units:
                 unit.update_arming(t, cfg)
                 unit.plc = None if target is None else {
@@ -7255,12 +7263,20 @@ class YTDischargeMonitor:
                     unit.track_container(containers, spreaders, t, cfg)
                 if unit.armed:
                     unit.keep_alive(heads + chassis + containers + spreaders + vehicles, t, cfg)
+                    if locked and t - unit.last_seen > cfg["release_sec"]:
+                        if unit.kept_cycle != unit.cycle:
+                            unit.kept_cycle = unit.cycle
+                            logger.info(f"[YT] {self.name} YT{unit.uid} {t - unit.last_seen:.1f}초 동안 안 보이지만 스프레더가 "
+                                        f"잠겨 있어 감시 유지(마지막으로 본 자리로 판정)")
+                        unit.kept_until = t
             for unit in self.units:
+                if unit.kept_until == t:
+                    continue   # 잠김 동안 유지(keep_while_locked)
                 gone = t - unit.last_seen
                 if gone > cfg["release_sec"]:
                     what = "그 자리에 헤드·빈 샤시·컨테이너·스프레더·차량이" if unit.armed else "헤드·빈 샤시가"
                     unit.log_restart(t, cfg, f"{what} {gone:.1f}초 동안 안 보임(기준 {cfg['release_sec']:g}초)")
-            self.units = [unit for unit in self.units if t - unit.last_seen <= cfg["release_sec"]]
+            self.units = [unit for unit in self.units if unit.kept_until == t or t - unit.last_seen <= cfg["release_sec"]]
             self._log_plc(target)
             self.snapshot = {"timestamp": t, "units": [unit.view(t, cfg) for unit in self.units], "drop": drop,
                              "lane_dir": self.lane_dir}
@@ -7396,6 +7412,16 @@ class YTDischargeMonitor:
                 dy = pd["ground_y"] * sy - cy
                 zone = [zone[0] + dx, zone[1] + dy, zone[2] + dx, zone[3] + dy]
         open_ = kind is not None and (gate if kind == "carry" else still) and box is not None and 0 <= cx < frame_size[0]
+        # 사람 진입 위험구역만 따로 켜는 기준(hds_lock_h, 12/01 현장 요청): 스프레더가 잠겨 있고 hoist_pos가 이 값 이상(절반쯤
+        # 내려옴)이면 트롤리 정지·다가옴·들어 올림과 관계없이 켜고, 풀리면 끕니다. 구역은 차선 가운데로 붙이지 않고 실제 T를
+        # 따라 움직입니다. 적하(빈 스프레더가 내려옴)는 안 잠긴 상태라 지금까지처럼 적하 창이 열린 동안 켭니다.
+        # 값이 없으면 낙하 위치 창(open)만 따릅니다. 헤드압착 판정은 이 값과 관계없이 창을 따릅니다.
+        hds_lock = None
+        if "hds_lock_h" in pd and zone is not None:
+            shift = (pd["ground_q"] if "ground_q" in pd else pd["land_q"]) * (T - t_drop) * sx
+            lock_zone = [zone[0] + shift, zone[1], zone[2] + shift, zone[3]]
+            lock_cx = cx + pd["land_q"] * (T - t_drop) * sx
+            hds_lock = locked and H >= pd["hds_lock_h"] and 0 <= lock_cx < frame_size[0]
 
         def note(opened):
             self.carry += 1 if opened else 0
@@ -7425,7 +7451,14 @@ class YTDischargeMonitor:
             else:
                 note(False)
                 self._drop_held = self._grace_since = None
-        return {"open": open_, "kind": kind, "box": box, "hds_zone": zone, "carry": self.carry,
+        # 잠김 기준이 켜졌으면 실제 T 자리, 아니면 창(운반·적하)이 열린 동안 그 창의 구역
+        hds_open, hds_zone = (True, lock_zone) if hds_lock else (open_ and (hds_lock is None or kind == "loading"), zone)
+        if hds_open != self._hds_open:
+            self._hds_open = hds_open
+            if "hds_lock_h" in pd:
+                logger.info(f"[YT] plc {self.name} 위험구역 {'켬' if hds_open else '끔'}(잠김 {locked}, H={H}, "
+                            f"기준 H {pd['hds_lock_h']} 이상): T={T} HDS={[round(v) for v in hds_zone] if hds_zone else None}")
+        return {"open": open_, "kind": kind, "box": box, "hds_zone": hds_zone, "hds_open": hds_open, "carry": self.carry,
                 "size": "40ft twin" if key == "400" else f"{key}ft",
                 "hold_sec": float(pd["hold_sec"]), "min_ioa": float(pd["min_ioa"]),
                 # 헤드를 못 본 YT: F가 샤시 끝 밖으로 이만큼 넘게 나가면 알람(기본 스프레더 길이 F의 10%)
@@ -7686,7 +7719,7 @@ class YTZonePersonDetector(_YTDetectorBase):
             where = {"uid": None, "cycle": drop["carry"], "chassis_box": drop["box"],
                      "plc": {k: drop[k] for k in ("kind", "T", "H", "lock_H", "spreader_length", "twin", "box",
                                                   "approach", "lane_t", "t_drop", "lane")}}
-            return [(where, drop["hds_zone"])] if drop["open"] else []
+            return [(where, drop["hds_zone"])] if drop["hds_open"] else []
         ratio = float(self.config["danger_zone_width_ratio"])
         return [(unit, yt_danger_zone(unit["chassis_box"], unit["axis"], ratio))
                 for unit in snapshot.get("units", [])
