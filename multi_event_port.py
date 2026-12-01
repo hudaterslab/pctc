@@ -5370,7 +5370,9 @@ class ConeNgDetector(BaseEventDetector):
                 "privacy_fid": fid,
                 "objects": [{"label": "cone_ng", "box": [int(v) for v in bbox], "score": 1.0, "tid": tid}] + cone_objs,
                 "decision_trace": {
-                    "detector": "ConeNgDetector", "reason": "cone_on_departing_container", "group": self.group.name,
+                    "detector": "ConeNgDetector", "group": self.group.name,
+                    "reason": "flat_cone_reported" if e.get("reported") else "cone_on_departing_container",
+                    "source": "operator" if e.get("reported") else "detector",
                     "session": e["session"], "t": e["t"], "move_start": e["move_start"],
                     "cone_cams": e["cone_cams"], "move_cams": e["move_cams"],
                     "cone_evidence": e.get("cone_evidence"),
@@ -5393,6 +5395,43 @@ class ConeNgDetector(BaseEventDetector):
             logger.warning(f"[CONE_NG] 블러용 사람 검출 실패: {e}")
             return []
         return [[p[0] * sx, p[1] * sy, p[2] * sx, p[3] * sy, *p[4:]] for p in people]
+
+
+# 납작콘 신고(11/30): 납작콘은 측면 카메라 화질로 보이지 않아(판정 못 함) 작업자가 보고 알립니다. 앱 폴더에 flatcone 파일을
+# 만들면(내용 = 카메라 IP 일부, 비우면 콘 카메라 첫 대) 메인 루프가 약 1초 안에 파일을 지우고 그 카메라에 콘 NG 하나를 넣습니다.
+# 그 카메라의 다음 판정 프레임에서 실제 콘 NG와 같은 길(사진·묶음 저장, 녹화, 캐빈·육측 스피커 알람, 관제 15 전송,
+# [EVENT RESULT] 로그)로 나갑니다. 단말 기록에는 reason flat_cone_reported, source operator로 남습니다(관제로는 안 감).
+FLAT_CONE_REPORT_FILE = os.path.join(PROJECT_ROOT, "flatcone")
+_FLAT_CONE_COUNT = [0]
+
+
+def report_flat_cone(cams):
+    try:
+        with open(FLAT_CONE_REPORT_FILE, encoding="utf-8") as f:
+            want = f.read().strip()
+        os.remove(FLAT_CONE_REPORT_FILE)
+    except OSError as e:
+        logger.warning(f"[CONE_NG] 납작콘 신고 파일을 못 읽음: {e}")
+        return False
+    cam = next((c for c in cams if CONE_NG_EVENT in c.handlers and (not want or want in c.ip)), None)
+    if cam is None:
+        logger.warning(f"[CONE_NG] 납작콘 신고: 콘 NG 카메라가 없음(파일 내용 '{want}')")
+        return False
+    handler = cam.handlers[CONE_NG_EVENT]
+    if handler.group is None:
+        handler.group = ConeNgGroup.for_camera(cam.camera_key, handler.config)
+    group = handler.group
+    with group.lock:
+        _FLAT_CONE_COUNT[0] += 1
+        # 세션 번호는 실제 세션과 겹치지 않게(이벤트 tid = TID_BASE + 세션, 같은 tid는 한 번만 알람). 콘 NG 쿨다운은 0.
+        session = 100000 + _FLAT_CONE_COUNT[0]
+        group.pending[cam.camera_key].append({
+            "type": "NG", "session": session, "t": round(time.time(), 3), "move_start": None,
+            "cone_cams": [cam.camera_key], "move_cams": [], "boxes": {}, "cone_evidence": "flat_cone_reported",
+            "reported": True, "ocr_frames": [dict(f, cam=k) for k, fs in group.ocr_frames.items() for f in fs]})
+    logger.info(f"[CONE_NG] 납작콘 신고: CAM {cam.cam_id}({cam.ip}) 묶음 {group.name}의 다음 판정 프레임에서 콘 NG를 냄 "
+                f"(session {session})")
+    return True
 
 
 # ---------- 컨테이너 번호 OCR: 컨테이너 크롭 → 번호 상자 검출 → PP-OCR 48x320 CTC → 형식 검사 → 투표 ----------
@@ -13292,6 +13331,7 @@ def main():
 
     target_fps = sys_target_fps
     last_processed_fids = {}
+    trigger_checked = 0.0   # 납작콘 신고 파일(flatcone)을 마지막으로 확인한 시각
     if is_gui_mode and any(SPEEDING_EVENT in c.events for c in cams):
         # 과속 카메라가 있을 때만 고해상도 표시용 창 크기 지정(그 외는 리모트와 같이 imshow 기본 창)
         cv2.namedWindow("Monitor", cv2.WINDOW_NORMAL)
@@ -13326,6 +13366,10 @@ def main():
                         logger.error(f"cameras.json 다시 읽기 실패: {e}")
 
             loop_count += 1
+            if start_time - trigger_checked >= 1.0:
+                trigger_checked = start_time
+                if os.path.exists(FLAT_CONE_REPORT_FILE):
+                    report_flat_cone(cams)   # 작업자 납작콘 신고(flatcone 파일)
 
             if loop_count % fps_calc_interval == 0:
                 cpu_usage = psutil.cpu_percent(interval=None)
