@@ -6840,6 +6840,67 @@ def _yt_event_object(label, box, score, raw_tid, class_id):
             "tid": TOPDOWN_TID_BASE + int(raw_tid), "class_id": int(class_id), "raw_tid": int(raw_tid)}
 
 
+# YT 신고(12/02): flatcone처럼 앱 폴더에 파일을 만들면(ythead = 헤드압착, ythds = 사람 진입, 내용 = 카메라 IP 일부, 비우면 그
+# 이벤트 카메라 첫 대) 메인 루프가 약 1초 안에 파일을 지우고, 그 카메라의 다음 판정 프레임에서 실제 이벤트와 같은 길(사진·녹화,
+# 캐빈·스피커 알람, 관제 전송)로 한 건을 냅니다. 상자는 화면 전체, 단말 기록에는 reason operator_reported·source operator.
+YT_REPORT_FILES = {"ythead": (YT_HEAD_CRUSH_EVENT, 0), "ythds": (YT_ZONE_PERSON_EVENT, 7)}   # 파일 이름: (이벤트, topdown 클래스)
+YT_REPORT_BOX_ORDER = {2: 1}   # 신고 상자: 20ft 컨테이너(2)는 40ft(1)와 같은 칸에 기억(헤드 0 → 컨테이너 1 → 스프레더 6)
+YT_REPORT_BOX_SEC = 10.0        # 이 시간 안에 본 상자만 씁니다(오래된 자리는 안 씀)
+_YT_REPORT_COUNT = [0]
+
+
+def report_yt_event(cams):
+    fired = False
+    for name, (ename, _) in YT_REPORT_FILES.items():
+        path = os.path.join(PROJECT_ROOT, name)
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                want = f.read().strip()
+            os.remove(path)
+        except OSError as e:
+            logger.warning(f"[YT] 신고 파일 {name}을 못 읽음: {e}")
+            continue
+        cam = next((c for c in cams if ename in c.handlers and (not want or want in c.ip)), None)
+        if cam is None:
+            logger.warning(f"[YT] 신고 {name}: {ename} 카메라가 없음(파일 내용 '{want}')")
+            continue
+        _YT_REPORT_COUNT[0] += 1
+        number = 100000 + _YT_REPORT_COUNT[0]   # 실제 추적 번호와 겹치지 않게
+        if ename in cam.last_evt_t:
+            cam.last_evt_t[ename] = 0           # 신고는 카메라 쿨다운에 막히지 않게(카메라 스레드가 도는 dict라 지우지 않고 0)
+        cam.handlers[ename].reported = [*cam.handlers[ename].reported, number]
+        logger.info(f"[YT] 신고 {name}: CAM {cam.cam_id}({cam.ip})의 다음 판정 프레임에서 {ename}를 냄 (tid {number})")
+        fired = True
+    return fired
+
+
+def _yt_reported_events(handler, ename, frame, fid, kwargs):
+    """report_yt_event가 쌓아 둔 신고를 이벤트로 바꿉니다(프레임이 없으면 다음 프레임으로 미룸). 상자는 마지막으로 본 YT 헤드,
+    최근 YT_REPORT_BOX_SEC초 안에 헤드가 없으면 컨테이너, 그것도 없으면 스프레더, 다 없으면 화면 전체입니다(상자는 하나,
+    12/02 사용자 결정)."""
+    now = time.time()
+    for obj in sorted(_yt_parse_tracks(kwargs.get('topdown_tracks')), key=lambda o: o.score):
+        handler.report_seen[YT_REPORT_BOX_ORDER.get(obj.cls, obj.cls)] = (now, obj)   # 종류별 마지막 상자(같은 프레임이면 점수 높은 것)
+    if not handler.reported or frame is None:
+        return []
+    numbers, handler.reported = handler.reported, ()
+    h, w = frame.shape[:2]
+    seen = next((handler.report_seen[k][1] for k in (0, 1, 6)
+                 if k in handler.report_seen and now - handler.report_seen[k][0] <= YT_REPORT_BOX_SEC), None)
+    class_id = seen.cls if seen else next(cid for event, cid in YT_REPORT_FILES.values() if event == ename)
+    box = [float(v) for v in seen.box] if seen else [0.0, 0.0, float(w), float(h)]
+    out = []
+    for number in numbers:
+        obj = _yt_event_object(TOPDOWN_CLASS_NAMES[class_id], box, seen.score if seen else 1.0, number, class_id)
+        out.append({'tid': obj['tid'], 'bbox': list(box), 'frame': frame.copy(), 'fid': fid,
+                    'privacy_tracks': kwargs.get('privacy_tracks', []), 'privacy_fid': fid, 'objects': [obj],
+                    'decision_trace': {'detector': type(handler).__name__, 'reason': 'operator_reported',
+                                       'source': 'operator', 'box_from': TOPDOWN_CLASS_NAMES[class_id] if seen else 'frame'}})
+    return out
+
+
 def _yt_parse_tracks(tracks):
     """topdown 트랙 배열 → _YTObj 목록(클래스 이름은 TOPDOWN_CLASS_NAMES). 트랙이 없으면(None) 빈 목록."""
     if tracks is None:
@@ -7669,9 +7730,11 @@ class _YTDetectorBase(BaseEventDetector):
     gui_name = "YT"
     # topdown(1280 입력)을 Backreach와 같이 쓰므로 Backreach처럼 가로 1280으로 받습니다.
     stream_max_width = 1280
+    reported = ()   # 작업자 신고로 쌓인 번호(report_yt_event → _yt_reported_events)
 
     def __init__(self, config, roi_poly=None, roi_lines=None):
         super().__init__(deep_merge_dict(YT_DEFAULT_CONFIG, config), roi_poly, roi_lines)
+        self.report_seen = {}   # 신고 상자용: 종류별 마지막으로 본 topdown 상자(_yt_reported_events)
 
 
 class YTHeadCrushDetector(_YTDetectorBase):
@@ -7682,7 +7745,7 @@ class YTHeadCrushDetector(_YTDetectorBase):
     def process(self, tracks, track_map, frame, fid, **kwargs):
         snapshot = kwargs.get('yt_snapshot') or {}
         hold = float(self.config["deviation_hold_sec"])
-        triggered = []
+        triggered = _yt_reported_events(self, YT_HEAD_CRUSH_EVENT, frame, fid, kwargs)
         drop = snapshot.get("drop")
         for unit in snapshot.get("units", []):
             hit = unit["drop"]
@@ -7895,9 +7958,9 @@ class YTZonePersonDetector(_YTDetectorBase):
         if t is None or not zones:
             self._log_left(kwargs.get('camera_key'), list(self.inside_since), "감시가 끝남")
             self.inside_since, self.missed, self.last_inside = {}, {}, {}
-            return []
+            return _yt_reported_events(self, YT_ZONE_PERSON_EVENT, frame, fid, kwargs)
         hold = float(self.config["person_hold_sec"])
-        triggered, inside = [], set()
+        triggered, inside = _yt_reported_events(self, YT_ZONE_PERSON_EVENT, frame, fid, kwargs), set()
         frame_copy = None
         for person in persons:
             hits = [(unit, zone) for unit, zone in zones if _yt_box_touches_polygon(person.box, zone)]
@@ -14389,6 +14452,7 @@ def main():
                 trigger_checked = start_time
                 if os.path.exists(FLAT_CONE_REPORT_FILE):
                     report_flat_cone(cams)   # 작업자 납작콘 신고(flatcone 파일)
+                report_yt_event(cams)        # YT 신고(ythead·ythds 파일)
 
             if loop_count % fps_calc_interval == 0:
                 cpu_usage = psutil.cpu_percent(interval=None)
