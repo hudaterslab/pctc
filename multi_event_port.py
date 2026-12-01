@@ -5529,11 +5529,12 @@ def report_flat_cone(cams):
 #    gate_off_sec(2초) 이어져야 끝냅니다.
 #    갠트리 이동은 보지 않습니다(12/01 사용자).
 #    PLC 값을 못 쓰면(plc_cps_now()["plc"] None: 꺼짐·끊김·값 이상) 감시하지 않습니다.
-#  - 출발(영상, side 모델, EarlyDepartCamState): 감시가 켜진 뒤 처음 본 위치를 기준으로 (1) 잡은 컨테이너 옆 우리 차선
-#    YT_HEADER 상자 (2) 잡은 컨테이너 아래 샤시 띠의 가로 이동(프레임마다 광류의 가운데 값을 더함, 띠의 많은 화소가
-#    같은 쪽으로 움직일 때만: 사람이 지나가는 작은 움직임·비·빛 변화는 안 셈)을 잽니다. 둘 중 가장 큰 이동이
-#    화면 폭의 move_frac 넘게 depart_sec 이어지거나 line_up_max_frac 넘게 가면 출발입니다. 조금 움직였다 멈추면
-#    자리 맞춤으로 보고 기준을 다시 잡습니다(콘 NG 출발 규칙과 같음).
+#  - 출발(영상, side 모델, EarlyDepartCamState): 잡은 컨테이너(가장 큰 컨테이너 상자)를 기준으로 (1) 컨테이너 상자가
+#    옆으로 감(샤시에 얹힌 채 트럭이 끌고 감. 크레인이 옮기는 중(PLC 호이스트·트롤리 위치가 변함)에는 세지 않음)
+#    (2) 컨테이너가 내려앉을 자리 아래 샤시 띠의 가로 이동(프레임마다 광류의 가운데 값을 더함: 컨테이너는 떠 있고 트럭만 빠짐)을
+#    잽니다. 하나라도 기준(컨테이너 cont_move_frac, 띠 move_frac)을 넘어 depart_sec 이어지거나 화면 폭의 line_up_max_frac 넘게
+#    가면 출발입니다. 조금 움직였다 멈추면 자리 맞춤으로 보고 기준을 다시 잡습니다(콘 NG 출발 규칙과 같음).
+#    YT_HEADER 이동은 판정에 쓰지 않습니다(12/01 사용자: 렌즈가 젖으면 못 잡고 옆 차선 헤더와 헷갈림).
 #  - 묶음(EarlyDepartGroup): event_config.early_depart.groups(콘 NG 묶음과 따로). 묶음 안 한 대라도 출발을 보면 그 잠김
 #    (감시 세션)에 이벤트 한 건, 그 카메라 화면으로 냅니다. 나머지 카메라는 그 순간 사진을 함께 남깁니다.
 #  - 2호기 PLC 로그(11/25~12/01, 샤시 차선 위 잠김 1,614번): 잠김·풀림 때 hoist 2,780~2,870(중앙 약 2,820),
@@ -5548,7 +5549,7 @@ EARLY_DEPART_DEFAULTS = dict(
                                  # 잠금 풀림·들어 올림·차선 밖은 정상 상태라 바로 끝냄(풀고 나서 출발하면 알람 없음, 12/01 사용자)
     observe_hz=10.0,             # 감시 중 side 모델 관측 횟수 상한(콘 NG 검출을 같이 쓰는 프레임은 세지 않음)
     container_conf=0.5,          # 기준으로 삼을 컨테이너·탱크 점수
-    header_conf=0.4,             # 기준으로 삼을 YT_HEADER 점수
+    header_conf=0.4,             # 샤시 띠를 가리는 차로 볼 YT_HEADER 점수(헤더는 판정에 안 씀)
     min_w_frac=0.1,              # 컨테이너 상자 가로가 화면 폭의 이만큼은 돼야 기준으로 씀
     height_tol_frac=0.06,        # 컨테이너 바닥이 기준에서 이만큼(화면 높이 비율) 넘게 오르내리면 컨테이너 이동은 안 잼(로그용)
     band_height_frac=0.6,        # 샤시 띠: 컨테이너 바닥부터 컨테이너 높이의 이 비율만큼 아래
@@ -5556,18 +5557,23 @@ EARLY_DEPART_DEFAULTS = dict(
     flow_min_px=0.5,             # 샤시 띠 광류(줄인 그림 기준 px/프레임)가 이보다 큰 화소를 '움직이는 화소'로 셈
     flow_min_frac=0.25,          # 띠에서 움직이는 화소가 이 비율 이상이고 같은 쪽으로 움직일 때만 그 프레임 이동을 더함
     band_cover_max=0.2,          # 기준에 없던 상자(옆 차선 YT·컨테이너)가 띠를 이 비율 넘게 덮으면 그 프레임 띠 이동은 안 셈
-    header_gap_frac=0.6,         # 우리 차선 헤더: 컨테이너와 가로 간격이 컨테이너 폭의 이 비율 안이고(2호기 222: 20ft 뒤 헤더까지
-                                 # 간격이 컨테이너 폭의 약 0.4), 세로 가운데가
-                                 # 컨테이너 위쪽 ~ 샤시 띠 아래 사이(옆 차선 YT 헤더는 빼서, 옆 YT가 움직여도 출발로 안 봄)
+    land_hoist_pos=2820,         # 컨테이너가 샤시에 내려앉았을 때의 hoist_pos(2호기 잠김·풀림 2,780~2,870). 떠 있을 때 샤시 띠를
+                                 # 내려앉을 자리 아래로 잡는 데 씀(0이면 지금 바닥 바로 아래)
+    container_height_cm=259,     # 컨테이너 높이(cm, 8.5ft). hoist 차이(cm)를 화면 px로 바꿀 때 씀
+    cont_move_frac=0.04,         # 컨테이너 상자가 화면 폭의 이 비율 넘게 옆으로 가면 움직이는 중(1280폭 약 51px).
+                                 # 들어 올릴 때 흔들림(2호기 12/01 재생 20px)보다 크게 둔 처음 값, 시험 로그로 조정
+    cont_move_conf=0.8,          # 컨테이너 좌우 이동을 재는 상자의 최소 점수(선명한 화면 0.93~0.98, 물방울 낀 화면 0.5~0.6)
+    cont_max_step_frac=0.03,     # 한 프레임(0.1초)에 화면 폭의 이만큼 넘게 튀면 검출 흔들림으로 보고 기준을 다시 잡음
+    cont_band_agree=0.3,         # 샤시 띠가 보일 때: 띠 이동이 컨테이너 이동의 이 비율 이상 같은 쪽이어야 컨테이너 이동을 셈
+    crane_move_hoist=30,         # PLC hoist_pos가 한 번(약 1초)에 이만큼 변하면 호이스트가 움직이는 중(착지 때 떨림 10~20)
+    crane_move_trolley=40,       # PLC trolley_pos가 한 번에 이만큼 변하면 트롤리가 움직이는 중(멈춰 있을 때 떨림 ~28)
+    crane_hold_sec=1.5,          # 마지막으로 변한 뒤 이 시간까지는 움직이는 중으로 봄(PLC 1초 간격)
     move_frac=0.02,              # 화면 폭의 이 비율 넘게 옮겨 가면 움직이는 중(1280폭 약 26px)
     depart_sec=2.0,              # 움직임이 이만큼 이어지면 출발, 또는 ...
     line_up_max_frac=0.08,       # ... 이만큼 가면 출발(자리 맞춤 이동 30~90px/1920보다 큼)
     stop_sec=0.5,                # 출발로 정하기 전에 stop_sec 동안 이동이 화면 폭 stop_frac 안으로 멈추면 자리 맞춤
     stop_frac=0.003,
     max_gap_sec=1.0,             # 유효 관측(헤더·샤시 띠)이 이보다 오래 끊기면 '움직이는 중'을 처음부터 다시 셈(10fps 약 10장)
-    header_max_jump_frac=0.06,   # 헤더 추적: 직전 위치에서 프레임마다 화면 폭의 이 비율 안에서만 같은 헤더로 이음
-                                 # (가려진 사이 옆 차선 헤더로 건너뛰지 않게)
-    header_lost_sec=1.0,         # 헤더를 이만큼 못 이으면 그 헤더는 판정에서 뺌
     stats_sec=10.0,              # 감시 중 카메라마다 이 간격으로 [EARLY_DEPART] stats 한 줄
 )
 EARLY_DEPART_RECORDERS = {}      # 카메라 키 -> (VideoRecorder, cam_id): 묶음 사진(save_group_companions)이 씁니다
@@ -5575,7 +5581,9 @@ SIDE_YT_HEADER_CLASS = 4         # side.dxnn YT_HEADER
 
 
 class EarlyDepartGate:
-    """PLC로 '잡은 채 샤시 근처' 감시 구간을 정합니다. 켜질 때마다 세션 번호가 늘어납니다(세션당 이벤트 한 번)."""
+    """PLC로 '잡은 채 샤시 근처' 감시 구간을 정합니다. 켜질 때마다 세션 번호가 늘어납니다(세션당 이벤트 한 번).
+    호이스트·트롤리 위치가 변하는 중인지도 여기서 봅니다(moving): 크레인이 컨테이너를 옮기는 동안은 컨테이너 움직임을
+    트럭이 끈 것으로 세지 않습니다."""
 
     def __init__(self, logic, name):
         self.logic, self.name = logic, name
@@ -5587,12 +5595,28 @@ class EarlyDepartGate:
         self.off_since = None          # 감시 중 조건이 처음 아니게 된 시각(gate_off_sec 여유)
         self.plc_at_on = None
         self.on_t = None
+        self.hoist = None              # 마지막 hoist_pos(샤시 띠 자리를 정할 때 씀)
+        self._last_pos = None          # 마지막으로 본 (hoist_pos, trolley_pos)
+        self._move_t = {"hoist": None, "trolley": None}   # 그 값이 마지막으로 크게 변한 시각
+
+    def moving(self, what, now):
+        """what("hoist"·"trolley") 위치가 최근 crane_hold_sec 안에 변했으면 True(크레인이 옮기는 중)."""
+        at = self._move_t[what]
+        return at is not None and 0 <= now - at < float(self.logic["crane_hold_sec"])
 
     def update(self, plc, now):
         cfg = self.logic
         if plc is None:
             self.locked_since = None
             return self._set(False, "PLC 값 없음(끊김·꺼짐·값 이상)", None, now, "NO_PLC")
+        pos = (plc["hoist_pos"], plc["trolley_pos"])
+        if self._last_pos is not None and pos != self._last_pos:
+            # PLC 값은 1초마다 바뀌고 그 사이 프레임은 같은 값을 다시 봅니다. 값이 바뀐 순간의 변화량으로 판단합니다.
+            if abs(pos[0] - self._last_pos[0]) >= float(cfg["crane_move_hoist"]):
+                self._move_t["hoist"] = now
+            if abs(pos[1] - self._last_pos[1]) >= float(cfg["crane_move_trolley"]):
+                self._move_t["trolley"] = now
+        self._last_pos, self.hoist = pos, pos[0]
         locked = plc["spreader_twistLock"] is True
         self.locked_since = (self.locked_since if self.locked_since is not None else now) if locked else None
         lane = cfg.get("trolley_range") or []
@@ -5634,28 +5658,44 @@ class EarlyDepartGate:
 
 
 class EarlyDepartCamState:
-    """카메라 한 대: 감시가 켜진 뒤 처음 본 YT_HEADER·컨테이너·샤시 띠를 기준으로 가로 이동을 재서 출발을 정합니다."""
+    """카메라 한 대: 잡은 컨테이너(가장 큰 컨테이너 상자)를 기준으로 두 가지 가로 움직임을 재서 출발을 정합니다.
+    - container: 컨테이너 상자 자체가 옆으로 감(샤시에 얹힌 채 트럭이 끌고 감). 크레인(호이스트)이 옮기는 중이거나
+      상자가 위아래로 옮겨졌으면 세지 않고 그 자리를 새 기준으로 잡습니다. 검출 흔들림을 거르려고 점수 cont_move_conf
+      이상인 상자만, 한 번에 cont_max_step_frac 넘게 튀지 않은 값만 쓰고, 샤시 띠가 보이면 띠도 같은 쪽으로
+      움직였을 때만 셉니다(띠가 안 보이는 화면에서는 컨테이너만으로 판정).
+    - chassis_band: 컨테이너가 내려앉을 자리 바로 아래(샤시 자리) 화면이 옆으로 흘러감(컨테이너는 떠 있고 트럭만 빠짐).
+    YT_HEADER는 판정에 쓰지 않고(12/01 사용자), 샤시 띠를 가리는 다른 차를 알아보는 데만 씁니다."""
+    MOVE_KEYS = {"chassis_band": "move_frac", "container": "cont_move_frac"}
 
     def __init__(self, logic):
         self.logic = logic
         self.reset()
 
     def reset(self):
-        self.anchor = None            # {'t', 'cont', 'heads', 'band': (띠 그림, [x1, y1, x2, y2], 줄인 비율)}
+        self.anchor = None            # {'t', 'wh', 'cont', 'heads', 'band': (띠 그림, [x1, y1, x2, y2], 줄인 비율)}
         self.prev_band = None         # 직전 프레임 띠 그림(광류)
         self.band_disp = 0.0          # 기준 뒤 띠의 누적 가로 이동(원본 px)
-        self.head_last = []           # 기준 헤더마다 [마지막으로 이은 상자, 그 시각] (헤더 추적)
-        self.last_valid_t = None      # 마지막 유효 관측(헤더·샤시 띠) 시각
+        self.cont_ref = None          # 컨테이너 좌우 이동의 기준 상자(크레인이 멈춘 뒤 처음 본 자리)
+        self.cont_last = None         # 마지막으로 이은 컨테이너 상자
+        self.cont_shift_last = None   # (시각, 그때 잰 컨테이너 좌우 이동): 한 번에 튄 값(검출 흔들림) 거르기
+        self.last_valid_t = None      # 마지막 유효 관측 시각
         self.moving_since = None
         self.departed_t = None
-        self.shift_hist = deque()     # (t, 이동 px) 자리 맞춤(멈춤) 판단용
+        self.shift_hist = deque()     # (t, 이동 px, 무엇으로) 자리 맞춤(멈춤) 판단용
         self.repositions = 0
         self.last = None              # 마지막 측정 {'shift', 'by', 'parts', 'box'}
 
-    def _band(self, gray, box, w, h):
+    def _band(self, gray, box, w, h, hoist):
+        """샤시 띠 자리: 컨테이너가 내려앉았을 때의 바닥(지금 바닥 + 남은 내려갈 거리)부터 컨테이너 높이의
+        band_height_frac만큼 아래. 남은 거리는 PLC 높이(land_hoist_pos - hoist, cm)를 컨테이너 상자 높이
+        (container_height_cm)로 화면 px로 바꿉니다. 떠 있을 때 띠를 바닥 바로 아래로 잡으면 샤시가 아니라 빈 틈을 봅니다."""
         x1, y1, x2, y2 = box
-        bh = (y2 - y1) * float(self.logic["band_height_frac"])
-        rect = [int(max(0, x1)), int(max(0, y2)), int(min(w, x2)), int(min(h, y2 + bh))]
+        cfg = self.logic
+        drop = 0.0
+        if hoist is not None and float(cfg["land_hoist_pos"]) > 0:
+            drop = max(0.0, float(cfg["land_hoist_pos"]) - hoist) * (y2 - y1) / float(cfg["container_height_cm"])
+        top = y2 + drop
+        rect = [int(max(0, x1)), int(max(0, top)), int(min(w, x2)), int(min(h, top + (y2 - y1) * float(cfg["band_height_frac"])))]
         if rect[2] - rect[0] < 32 or rect[3] - rect[1] < 16:
             return None
         return self._band_at(gray, rect)
@@ -5677,16 +5717,6 @@ class EarlyDepartCamState:
                 and c["xyxy"][2] - c["xyxy"][0] >= logic["min_w_frac"] * w]
         return max(good, key=lambda b: (b[2] - b[0]) * (b[3] - b[1])) if good else None
 
-    def _own_heads(self, heads, cont):
-        """잡은 컨테이너(cont)와 같은 차선의 YT_HEADER만: 컨테이너와 가로로 붙어 있고(간격 header_gap_frac x 폭 안)
-        세로 가운데가 컨테이너 위쪽 ~ 샤시 띠 아래 사이. 컨테이너를 못 보면 어느 차선 헤더인지 몰라 쓰지 않습니다."""
-        if cont is None:
-            return []
-        cw, ch = cont[2] - cont[0], cont[3] - cont[1]
-        gap = float(self.logic["header_gap_frac"]) * cw
-        lo, hi = cont[1], cont[3] + ch * float(self.logic["band_height_frac"])
-        return [b for b in heads if b[0] - gap <= cont[2] and b[2] + gap >= cont[0] and lo <= (b[1] + b[3]) / 2 <= hi]
-
     @staticmethod
     def _cover(rect, boxes):
         """rect를 boxes가 덮는 가장 큰 비율."""
@@ -5698,68 +5728,62 @@ class EarlyDepartCamState:
                 best = max(best, iw * ih / area)
         return best
 
-    def update(self, t, wh, containers, others, gray):
-        """한 관측(containers·others는 카메라 ROI로 거른 것). 반환: 이번에 출발로 정했으면 True."""
+    def update(self, t, wh, containers, others, gray, hoist=None, hoist_moving=False, trolley_moving=False):
+        """한 관측(containers·others는 카메라 ROI로 거른 것, hoist·*_moving은 PLC). 반환: 이번에 출발로 정했으면 True."""
         cfg, (w, h) = self.logic, wh
         if self.departed_t is not None:
             return False
-        if self.anchor is not None and self.anchor["wh"] != tuple(wh):
-            # 원본 크기가 바뀜(수신 방식이 바뀜): 옛 좌표와 비교하지 않고 기준을 다시 잡습니다.
+        if self.anchor is not None and (self.anchor["wh"] != tuple(wh) or trolley_moving):
+            # 원본 크기가 바뀜, 또는 트롤리가 움직이는 중(화면 속 컨테이너 자리가 바뀜): 기준을 버리고 다시 잡습니다.
             self.reset()
-        if self.anchor is None:
-            cont = self._pick_container(containers, cfg, w)
-        else:
-            # 기준을 잡은 뒤에는 기준 컨테이너와 가장 많이 겹치는 것(옆 차선 컨테이너로 바뀌지 않게, 띠를 가리는지 볼 때 씀)
-            a_cont = self.anchor["cont"]
-            near = [c["xyxy"] for c in containers if c["conf"] >= cfg["container_conf"]
-                    and calculate_iou(c["xyxy"], a_cont) > 0.3]
-            cont = max(near, key=lambda b: calculate_iou(b, a_cont)) if near else None
+        if trolley_moving:
+            return False
         heads = [o["xyxy"] for o in others if o["cls"] == SIDE_YT_HEADER_CLASS and o["conf"] >= cfg["header_conf"]]
         if self.anchor is None:
+            cont = self._pick_container(containers, cfg, w)
             if cont is None:
                 return False
-            self.anchor = {"t": t, "wh": tuple(wh), "cont": cont, "heads": self._own_heads(heads, cont),
-                           "band": self._band(gray, cont, w, h)}
+            self.anchor = {"t": t, "wh": tuple(wh), "cont": cont, "heads": heads, "band": self._band(gray, cont, w, h, hoist)}
             self.prev_band = self.anchor["band"][0] if self.anchor["band"] else None
             self.band_disp = 0.0
-            self.head_last = [[b, t] for b in self.anchor["heads"]]
+            self.cont_last = cont
+            self.cont_ref = None
             self.last_valid_t = t
             self.shift_hist.clear()
             self.moving_since = None
             return False
         a, parts, boxes, info = self.anchor, {}, {}, {}
-        if a["cont"] is not None and cont is not None and abs(cont[3] - a["cont"][3]) < cfg["height_tol_frac"] * h:
-            # 잡은 컨테이너의 가로 이동은 로그에만 남깁니다(판정에 안 씀): 스프레더가 들어 올리기 시작할 때 컨테이너가
-            # 옆으로 흔들려(2호기 12/01 재생 20px/1280) 트럭 출발과 섞입니다. 출발은 YT 헤더·샤시 띠로만 봅니다.
-            info["container"] = round(ConeCameraState._shift((cont[0] + cont[2] - a["cont"][0] - a["cont"][2]) / 2,
-                                                             cont[0], cont[2], a["cont"][0], a["cont"][2], w, 10), 1)
-        jump = float(cfg["header_max_jump_frac"]) * w
-        for ah, track in zip(a["heads"], self.head_last):
-            # 같은 헤더: 직전에 이은 상자와 높이가 비슷하고 세로가 가깝고, 가로로 jump 안에 있는 것 가운데 가장 가까운 것.
-            # 끊긴 시간만큼 더 멀리 갈 수 있게 허용 거리를 늘립니다(header_lost_sec 넘게 끊기면 그 헤더는 버림).
-            lb, lt = track
-            if lb is None:
-                continue
-            if t - lt > float(cfg["header_lost_sec"]):
-                track[0] = None
-                continue
-            lhh, lcy, lcx = lb[3] - lb[1], (lb[1] + lb[3]) / 2, (lb[0] + lb[2]) / 2
-            allow = jump * max(1.0, (t - lt) * 10.0)
-            near = [b for b in heads if 0.6 * lhh <= b[3] - b[1] <= 1.6 * lhh and abs((b[1] + b[3]) / 2 - lcy) < 0.5 * lhh
-                    and abs((b[0] + b[2]) / 2 - lcx) <= allow]
-            if near:
-                b = min(near, key=lambda b: abs((b[0] + b[2]) / 2 - lcx))
-                track[0], track[1] = b, t
-                s = (b[0] + b[2] - ah[0] - ah[2]) / 2
-                if abs(s) > abs(parts.get("header", 0.0)):
-                    parts["header"], boxes["header"] = s, b
+        # 1) 컨테이너 좌우 이동: 직전에 이은 상자와 가장 많이 겹치는 컨테이너(옆 차선 컨테이너로 바뀌지 않게)
+        near = [c for c in containers if c["conf"] >= cfg["container_conf"]
+                and calculate_iou(c["xyxy"], self.cont_last) > 0.3]
+        best = max(near, key=lambda c: calculate_iou(c["xyxy"], self.cont_last)) if near else None
+        cont, cont_shift = (best["xyxy"] if best else None), None
+        if cont is not None:
+            self.cont_last = cont
+            if hoist_moving or best["conf"] < cfg["cont_move_conf"]:
+                # 크레인이 옮기는 중이거나 상자가 흐림(렌즈 물방울 등, 점수 낮음): 세지 않고 기준을 버립니다.
+                self.cont_ref = None
+            elif self.cont_ref is None or abs(cont[3] - self.cont_ref[3]) >= cfg["height_tol_frac"] * h:
+                # 새 기준, 또는 위아래로 옮겨짐(크레인이 옮긴 것): 지금 자리를 기준으로
+                self.cont_ref, self.cont_shift_last = cont, (t, 0.0)
+            else:
+                r = self.cont_ref
+                c_shift = ConeCameraState._shift((cont[0] + cont[2] - r[0] - r[2]) / 2, cont[0], cont[2], r[0], r[2], w, 10)
+                lt, ls = self.cont_shift_last
+                if abs(c_shift - ls) > float(cfg["cont_max_step_frac"]) * w * max(1.0, (t - lt) * 10.0):
+                    # 한 번에 튐: 트럭이 끄는 움직임이 아니라 검출 상자가 흔들린 것(2호기 12/01 재생: 물방울 낀 221에서
+                    # 서 있는 컨테이너 상자 끝이 173px 튐). 지금 자리를 새 기준으로 잡습니다.
+                    self.cont_ref, self.cont_shift_last = cont, (t, 0.0)
+                else:
+                    self.cont_shift_last, cont_shift = (t, c_shift), c_shift
+        # 2) 샤시 띠 가로 이동(광류 누적)
         if a["band"] is not None:
-            ref, rect, scale = a["band"]
-            # 띠를 가리는 다른 물체(우리 것이 아닌 헤더·컨테이너): 앞 차선 YT가 지나가며 가리면 띠가 움직여 보입니다.
-            ours = [boxes.get("header")] + [cont]
-            strangers = [b for b in heads if b is not boxes.get("header")] +                         [c["xyxy"] for c in containers if c["xyxy"] is not cont]
+            rect, scale = a["band"][1], a["band"][2]
+            # 띠를 가리는 다른 물체(기준 때 없던 자리의 YT 헤드, 우리 것이 아닌 컨테이너): 앞 차선 차가 지나가며 가리면 띠가 움직여 보입니다.
+            strangers = [b for b in heads if all(calculate_iou(b, ah) <= 0.3 for ah in a["heads"])] + \
+                        [c["xyxy"] for c in containers if c["xyxy"] is not cont]
             cur = self._band_at(gray, rect)[0]
-            covered = self._cover(rect, [b for b in strangers if b not in ours]) > cfg["band_cover_max"]
+            covered = self._cover(rect, strangers) > cfg["band_cover_max"]
             if self.prev_band is not None and cur.shape == self.prev_band.shape and not covered:
                 flow = cv2.calcOpticalFlowFarneback(self.prev_band, cur, None, 0.5, 3, 15, 3, 5, 1.2, 0)
                 fx = flow[..., 0]
@@ -5775,6 +5799,15 @@ class EarlyDepartCamState:
             if not covered:
                 parts["chassis_band"] = self.band_disp
                 boxes["chassis_band"] = rect
+        if cont_shift is not None:
+            band = parts.get("chassis_band")
+            if (band is not None and abs(cont_shift) >= float(cfg["cont_move_frac"]) * w
+                    and (band * cont_shift <= 0 or abs(band) < float(cfg["cont_band_agree"]) * abs(cont_shift))):
+                # 트럭이 컨테이너를 끌면 그 아래 샤시도 같이 갑니다. 샤시 띠가 같이 안 움직였으면 컨테이너만 흔들린 것
+                # (매달린 채 흔들림, 검출 흔들림)이라 세지 않고 로그에만 남깁니다.
+                info["container_alone"] = round(cont_shift, 1)
+            else:
+                parts["container"], boxes["container"] = cont_shift, cont
         if not parts:
             return False
         if self.last_valid_t is not None and t - self.last_valid_t > float(cfg["max_gap_sec"]):
@@ -5782,14 +5815,16 @@ class EarlyDepartCamState:
             self.moving_since = None
             self.shift_hist.clear()
         self.last_valid_t = t
-        by = max(parts, key=lambda k: abs(parts[k]))
+        # 기준(컨테이너 cont_move_frac, 샤시 띠 move_frac)에 견줘 더 크게 움직인 쪽으로 판정합니다.
+        limit = {k: float(cfg[self.MOVE_KEYS[k]]) * w for k in parts}
+        by = max(parts, key=lambda k: abs(parts[k]) / limit[k])
         shift = parts[by]
         self.last = {"shift": shift, "by": by, "parts": {**{k: round(v, 1) for k, v in parts.items()}, **info},
                      "box": boxes[by]}
-        self.shift_hist.append((t, shift))
+        self.shift_hist.append((t, shift, by))
         while self.shift_hist and self.shift_hist[0][0] < t - 2 * cfg["stop_sec"]:
             self.shift_hist.popleft()
-        if abs(shift) < cfg["move_frac"] * w:
+        if abs(shift) < limit[by]:
             self.moving_since = None
             return False
         if self.moving_since is None:
@@ -5797,11 +5832,12 @@ class EarlyDepartCamState:
         if abs(shift) >= cfg["line_up_max_frac"] * w or t - self.moving_since >= cfg["depart_sec"]:
             self.departed_t = t
             return True
-        past = [p for p in self.shift_hist if p[0] <= t - cfg["stop_sec"]]
+        past = [p for p in self.shift_hist if p[0] <= t - cfg["stop_sec"] and p[2] == by]
         if t - self.moving_since >= cfg["stop_sec"] and past and abs(shift - past[-1][1]) < cfg["stop_frac"] * w:
             # 조금 움직였다 멈춤: 크레인 아래 자리 맞춤으로 보고 지금 자리를 새 기준으로 잡습니다.
-            self.anchor = None
-            self.repositions += 1
+            repositions = self.repositions + 1
+            self.reset()
+            self.repositions = repositions
             logger.info(f"[EARLY_DEPART] 자리 맞춤으로 보고 기준을 다시 잡음 by={by} shift={shift:.0f}px "
                         f"(다시 잡은 횟수 {self.repositions})")
         return False
@@ -5862,7 +5898,10 @@ class EarlyDepartGroup:
             if st is None or st.session != session:
                 st = self.cams[camera_key] = EarlyDepartCamState(self.logic)
                 st.session = session
-            if not st.update(t, wh, containers, others, gray) or self.sent_session == session:
+            g = self.gate
+            departed = st.update(t, wh, containers, others, gray, hoist=g.hoist,
+                                 hoist_moving=g.moving("hoist", t), trolley_moving=g.moving("trolley", t))
+            if not departed or self.sent_session == session:
                 return None, st
             self.sent_session = session
             plc = self.gate.plc_at_on or {}
@@ -5901,17 +5940,20 @@ class EarlyDepartDetector(BaseEventDetector):
     def _log_stats(self, camera_key, t, st, own_infer):
         s = self._stats
         if s is None or t < s["t0"]:
-            s = self._stats = {"t0": t, "n": 0, "infer": 0, "max": 0.0, "by": Counter(), "stages": Counter()}
+            s = self._stats = {"t0": t, "n": 0, "infer": 0, "max": {}, "by": Counter(), "stages": Counter()}
         s["n"] += 1
         s["infer"] += own_infer
         if st.last is not None:
-            s["max"] = max(s["max"], abs(st.last["shift"]))
+            for key in st.MOVE_KEYS:   # 부위(컨테이너·샤시 띠)마다 이 구간 최대 이동(px): 기준값 조정용
+                if key in st.last["parts"]:
+                    s["max"][key] = max(s["max"].get(key, 0.0), abs(st.last["parts"][key]))
             s["by"][st.last["by"]] += 1
         s["stages"][st.stage] += 1
         if t - s["t0"] >= float(self.group.logic["stats_sec"]):
             span = t - s["t0"]
             logger.info(f"[EARLY_DEPART] stats cam={camera_key} session={self.group.gate.session} rate={s['n'] / span:.1f}Hz "
-                        f"own_infer={s['infer']} max_shift={s['max']:.0f}px by={dict(s['by'])} stages={dict(s['stages'])} "
+                        f"own_infer={s['infer']} max_shift_px={ {k: round(v) for k, v in s['max'].items()} } by={dict(s['by'])} "
+                        f"stages={dict(s['stages'])} "
                         f"repositions={st.repositions}")
             self._stats = None
 
@@ -5966,7 +6008,7 @@ class EarlyDepartDetector(BaseEventDetector):
         self._log_stats(camera_key, t, st, own_infer)
         a = st.anchor or {}
         self.overlay = {"state": st.stage, "why": self.group.gate.code, "session": session, "wh": (iw, ih),
-                        "anchor_heads": a.get("heads") or [], "anchor_cont": a.get("cont"),
+                        "anchor_cont": st.cont_ref if st.cont_ref is not None else a.get("cont"),
                         "band": a["band"][1] if a.get("band") else None,
                         "last": st.last, "move_frac": self.group.logic["move_frac"]}
         if event is None:
@@ -5988,7 +6030,7 @@ class EarlyDepartDetector(BaseEventDetector):
 
 
 def early_depart_draw(fr, overlay, w_frame, h_frame, px, th, fs, hud_text, for_record):
-    """화면 표시: 감시 중이면 기준 YT_HEADER(하늘색)·컨테이너(초록)·샤시 띠(노랑)와 지금 이동, 아래쪽 글자로 상태."""
+    """화면 표시: 감시 중이면 기준 컨테이너(초록)·샤시 띠(노랑)와 지금 이동, 아래쪽 글자로 상태."""
     if overlay is None:
         return
     if overlay["state"] != "OFF" and overlay.get("wh"):
@@ -5997,8 +6039,6 @@ def early_depart_draw(fr, overlay, w_frame, h_frame, px, th, fs, hud_text, for_r
 
         def rect(b, color):
             cv2.rectangle(fr, (int(b[0] * sx), int(b[1] * sy)), (int(b[2] * sx), int(b[3] * sy)), color, th(1))
-        for b in overlay["anchor_heads"]:
-            rect(b, (255, 255, 0))
         if overlay["anchor_cont"] is not None:
             rect(overlay["anchor_cont"], (0, 200, 0))
         if overlay["band"] is not None:
