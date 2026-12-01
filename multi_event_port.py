@@ -6704,8 +6704,37 @@ YT_DEFAULT_CONFIG = {
     # 카메라 설정 yt_head_crush에 적습니다: {"offset_px": [dx, dy], "ref_w": 414, "ref_h": 736, "min_ioa": 0.3}
     #   offset_px: 스프레더 상자 → 착지한 컨테이너 자리(ref_w × ref_h 화면 기준 px). 스프레더가 높이 있어 카메라 쪽으로 밀려 보이는 만큼입니다.
     # shortcut: 오프셋이 고정값이라 착지 직전 높이에서만 맞음(더 높이 있으면 F가 옆으로 밀려 판정이 늦어짐), 높이를 알게 되면 높이별로
+    # 높이 보정(12/02): spreader_proxy에 "height"를 적으면 고정 offset_px 대신 스프레더 상자 길이로 높이 배율을 구해 F를 잡습니다.
+    #   {"len_px": {"20": 117, "40": 230}, "width_px": 64, "nadir": [347, 362], "max_scale": 1.25, "hold_sec": 1.0}
+    #   len_px·width_px: 착지 높이에서 보이는 길이·폭(ref 화면 px, 샤시 위 컨테이너 상자 크기로 잼). nadir: 카메라 바로 아래 점.
+    #   배율 s = 상자 길이 / len_px(길이/폭 < aspect_20(2.6)이면 20ft, 아니면 40ft·트윈). F = nadir 기준으로 상자를 1/s로 줄인 것.
+    #   s > max_scale(아직 높이 있음)인 상자는 안 씁니다. hold_sec: 이 방식의 유지 시간(없으면 deviation_hold_sec).
+    #   재생(12/02): 236 밤 오알람 5건 → 0/37, 가상 위험 25/26. 226(nadir [-62, 480], len 135·257) 가상 위험 68/72, 착지 약 6초 전.
     "spreader_proxy": None,
 }
+
+
+def yt_height_footprint(box, hcfg, proxy, frame_size):
+    """스프레더 상자 → (높이 배율 s, 낙하 자리 F) 또는 None(spreader_proxy.height). s 1이면 착지 높이, 클수록 높이 있음.
+    위아래 끝에 잘린 상자는 길이를 못 재서 None. 좌우 끝에 잘린 상자는 길이로 s를 구하고(40ft로 봄: s가 작게 나와 알람 쪽으로 안전)
+    안 잘린 변에서 s × width_px로 폭을 다시 잡습니다. shortcut: 세로 차선(길이 = 화면 세로)만 봅니다. 가로 차선 카메라는 축을 바꿔야 함."""
+    kx, ky = frame_size[0] / proxy["ref_w"], frame_size[1] / proxy["ref_h"]
+    x1, y1, x2, y2 = box[0] / kx, box[1] / ky, box[2] / kx, box[3] / ky
+    edge = float(hcfg.get("edge_px", 8))
+    if y1 <= edge or y2 >= proxy["ref_h"] - edge:
+        return None
+    w, h = x2 - x1, y2 - y1
+    left, right = x1 <= edge, x2 >= proxy["ref_w"] - edge
+    if (left and right) or w < 1 or h < 1:
+        return None
+    if left or right:
+        s = max(1.0, h / float(hcfg["len_px"]["40"]))
+        width = s * float(hcfg["width_px"])
+        x1, x2 = (x2 - width, x2) if left else (x1, x1 + width)
+    else:
+        s = max(1.0, h / float(hcfg["len_px"]["20" if h / w < float(hcfg.get("aspect_20", 2.6)) else "40"]))
+    cx, cy = (float(v) for v in hcfg["nadir"])
+    return s, [(cx + (x1 - cx) / s) * kx, (cy + (y1 - cy) / s) * ky, (cx + (x2 - cx) / s) * kx, (cy + (y2 - cy) / s) * ky]
 
 
 def _yt_box_area(box):
@@ -7375,10 +7404,17 @@ class YTDischargeMonitor:
     def _spreader_drop(unit, spreaders, t, proxy, frame_size, cfg):
         """스프레더 방식(spreader_proxy, 12/01): 이 YT 자리(container_search_zone)에 닿은 스프레더 상자를 offset_px만큼 옮긴
         바닥면 F로 check_drop이 받는 값을 만듭니다. 스프레더가 lost_grace_sec 안에 안 보이면 마지막 F로 이어 봅니다."""
-        dx = proxy["offset_px"][0] * frame_size[0] / proxy["ref_w"]
-        dy = proxy["offset_px"][1] * frame_size[1] / proxy["ref_h"]
+        offset = proxy.get("offset_px") or (0.0, 0.0)   # 높이 보정(height)을 쓰면 없어도 됨
+        dx = offset[0] * frame_size[0] / proxy["ref_w"]
+        dy = offset[1] * frame_size[1] / proxy["ref_h"]
         zone, centre = unit.container_search_zone(cfg), _yt_center(unit.chassis_box)
-        boxes = [[s.box[0] + dx, s.box[1] + dy, s.box[2] + dx, s.box[3] + dy] for s in spreaders]
+        hcfg = proxy.get("height")
+        if hcfg:
+            # 높이 보정: 상자 길이로 구한 배율이 max_scale 이하(충분히 내려옴)인 스프레더만 낙하 자리로 씁니다.
+            feet = (yt_height_footprint(s.box, hcfg, proxy, frame_size) for s in spreaders)
+            boxes = [f[1] for f in feet if f is not None and f[0] <= float(hcfg.get("max_scale", 1.25))]
+        else:
+            boxes = [[s.box[0] + dx, s.box[1] + dy, s.box[2] + dx, s.box[3] + dy] for s in spreaders]
         boxes = [b for b in boxes if _yt_boxes_touch(b, zone)]
         if boxes:
             unit.spreader_seen = t
@@ -7392,7 +7428,8 @@ class YTDischargeMonitor:
         unit.drop_box = box
         unit.spreader_over = box is not None
         length = 0.0 if box is None else box[unit.axis + 2] - box[unit.axis]
-        unit.proxy = {"box": box, "hold_sec": float(cfg["deviation_hold_sec"]), "min_ioa": float(proxy.get("min_ioa", 0.3)),
+        unit.proxy = {"box": box, "hold_sec": float((hcfg or {}).get("hold_sec", cfg["deviation_hold_sec"])),
+                      "min_ioa": float(proxy.get("min_ioa", 0.3)),
                       "overhang_px": float(proxy["overhang_px"]) * frame_size[1] / proxy["ref_h"] if "overhang_px" in proxy
                       else 0.1 * length, "offset_px": [round(dx, 1), round(dy, 1)]}
         # 헤드를 못 본 YT(샤시만)는 overhang_px를 적은 카메라만 판정합니다: 높이 있는 스프레더는 상자가 길게 보이고, 짐에 가려 짧게 잡힌
