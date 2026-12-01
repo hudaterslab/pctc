@@ -3075,6 +3075,7 @@ class BaseEventDetector:
     stream_all_frames = False        # True면 프레임을 줄이지 않고 모두 받습니다(과속: 레이더 시각 맞춤).
     # 같은 객체(추적 번호)에 같은 이벤트는 한 번만 냅니다. 위험이 이어지는 동안 쿨다운마다 다시 내야 하는 이벤트만 False.
     alarm_once_per_object = True
+    cooldown_per_object = False   # True면 쿨다운을 카메라가 아니라 객체(추적 번호)마다 셉니다(YT 사람 진입, 12/01)
 
     @classmethod
     def stream_spec(cls):
@@ -6601,6 +6602,15 @@ YT_DEFAULT_CONFIG = {
         {"lane": 3, "trolley_mm": [8000, 12000], "screen": [0.5, 0.75]},
         {"lane": 4, "trolley_mm": [12000, 16000], "screen": [0.75, 1.0]},
     ],
+    # 스프레더 방식(12/01, 3호기 236, 기본 None = 끔): PLC 없이 영상만으로 판정할 때, 매달린 컨테이너가 안 잡히는 카메라용입니다
+    # (236은 내려오는 19초 동안 SPREADER만 잡히고 CONTAINER는 착지한 뒤에야 잡힘). 스프레더 상자를 offset_px만큼 옮긴 것을
+    # 짐이 내려앉을 바닥면 F로 보고, PLC 낙하 위치 방식과 같은 기준(check_drop: 헤드가 F에 min_ioa 넘게 듦 / 헤드를 못 봤으면
+    # F가 샤시 끝 밖으로 나감)으로 deviation_hold_sec 동안 이어지면 헤드압착입니다. 사람 진입 위험구역도 F가 그 YT 자리에
+    # 닿아 있는 동안만 켭니다(없으면 YT가 서 있는 내내 켜져 짐 없는 YT 옆 사람·착지 뒤 콘 작업자에 울림, 12/01 3건 중 2건).
+    # 카메라 설정 yt_head_crush에 적습니다: {"offset_px": [dx, dy], "ref_w": 414, "ref_h": 736, "min_ioa": 0.3}
+    #   offset_px: 스프레더 상자 → 착지한 컨테이너 자리(ref_w × ref_h 화면 기준 px). 스프레더가 높이 있어 카메라 쪽으로 밀려 보이는 만큼입니다.
+    # shortcut: 오프셋이 고정값이라 착지 직전 높이에서만 맞음(더 높이 있으면 F가 옆으로 밀려 판정이 늦어짐), 높이를 알게 되면 높이별로
+    "spreader_proxy": None,
 }
 
 
@@ -6776,6 +6786,11 @@ class _YTUnit:
         self.drop = None          # PLC 낙하 위치 방식(plc_drop)에서 이 YT가 낙하 바닥면에 걸린 상태(check_drop)
         self.drop_since = None
         self.drop_logged = None   # "헤드를 못 봄" 로그를 남긴 창 번호(창마다 한 번)
+        # 스프레더 방식(spreader_proxy): F가 이 YT 자리에 닿아 있는지(None = 방식 안 씀), 마지막으로 닿은 시각, 화면·기록용 값
+        self.spreader_over = None
+        self.spreader_seen = None
+        self.drop_box = None
+        self.proxy = None
         # PLC·CPS로 본 이 YT: None(영상만) 또는 {"over": 잠근 컨테이너가 이 YT 위(yt_plc_over), "size", "cps_lane",
         # "trolley_lane"}. YTDischargeMonitor.update가 프레임마다 정합니다.
         self.plc = None
@@ -7106,6 +7121,7 @@ class _YTUnit:
             "container": container, "evaluation": copy.deepcopy(self.evaluation),
             "deviation_sec": round(deviation_sec, 2), "deviation_hold_sec": cfg["deviation_hold_sec"],
             "plc": copy.deepcopy(self.plc), "drop": copy.deepcopy(self.drop),
+            "spreader_over": self.spreader_over, "proxy": copy.deepcopy(self.proxy),
         }
 
 
@@ -7133,6 +7149,8 @@ class YTDischargeMonitor:
         self.drop_cfg = drop_cfg if drop_cfg and not missing else None
         if drop_cfg and missing:
             logger.warning(f"[YT] {name} plc_drop에 {', '.join(missing)} 값이 없어 PLC 낙하 위치 판정을 안 씀(컨테이너 추적으로 판정)")
+        if self.config.get("spreader_proxy"):
+            logger.info(f"[YT] {name} 스프레더 방식 켬(PLC를 못 쓸 때): {self.config['spreader_proxy']}")
         self._lock_prev, self._lock_h, self._lifted = None, None, False
         self._came_down = False    # 마지막 잠김 뒤 안 잠긴 빈 스프레더가 내려온 적 있음(적하 창 조건)
         self._plc_hist = deque()   # (시각, trolley_pos, hoist_pos), t_still_sec 동안
@@ -7222,13 +7240,17 @@ class YTDischargeMonitor:
                 unit.observe(None, ch, t, cfg, self.hint)
             target = yt_plc_target(plc, lane, cfg) if frame_size else None
             drop = self._plc_drop(t, plc, frame_size)
+            proxy = cfg.get("spreader_proxy") if drop is None and target is None and frame_size else None
             for unit in self.units:
                 unit.update_arming(t, cfg)
                 unit.plc = None if target is None else {
                     "over": yt_plc_over(target, unit.chassis_box, unit.axis, frame_size), "size": target["size"],
                     "cps_lane": target["cps_lane"], "trolley_lane": target["trolley_lane"]}
+                unit.spreader_over = unit.proxy = None
                 if unit.armed and drop is not None:
                     unit.check_drop(drop, t)
+                elif unit.armed and proxy:
+                    unit.check_drop(self._spreader_drop(unit, spreaders, t, proxy, frame_size, cfg), t)
                 elif unit.armed:
                     unit.track_container(containers, spreaders, t, cfg)
                 if unit.armed:
@@ -7243,6 +7265,36 @@ class YTDischargeMonitor:
             self.snapshot = {"timestamp": t, "units": [unit.view(t, cfg) for unit in self.units], "drop": drop,
                              "lane_dir": self.lane_dir}
             return self.snapshot
+
+    @staticmethod
+    def _spreader_drop(unit, spreaders, t, proxy, frame_size, cfg):
+        """스프레더 방식(spreader_proxy, 12/01): 이 YT 자리(container_search_zone)에 닿은 스프레더 상자를 offset_px만큼 옮긴
+        바닥면 F로 check_drop이 받는 값을 만듭니다. 스프레더가 lost_grace_sec 안에 안 보이면 마지막 F로 이어 봅니다."""
+        dx = proxy["offset_px"][0] * frame_size[0] / proxy["ref_w"]
+        dy = proxy["offset_px"][1] * frame_size[1] / proxy["ref_h"]
+        zone, centre = unit.container_search_zone(cfg), _yt_center(unit.chassis_box)
+        boxes = [[s.box[0] + dx, s.box[1] + dy, s.box[2] + dx, s.box[3] + dy] for s in spreaders]
+        boxes = [b for b in boxes if _yt_boxes_touch(b, zone)]
+        if boxes:
+            unit.spreader_seen = t
+            box = min(boxes, key=lambda b: math.dist(_yt_center(b), centre))
+        else:
+            box = (unit.drop_box if unit.spreader_seen is not None and t - unit.spreader_seen <= cfg["lost_grace_sec"]
+                   else None)
+        if (box is not None) != (unit.drop_box is not None):
+            logger.info(f"[YT] {unit.name} YT{unit.uid} 스프레더 바닥면이 YT 자리에 {'닿음' if box is not None else '안 닿음'}"
+                        f"(위험구역 {'켬' if box is not None else '끔'}): F={[round(v) for v in box or unit.drop_box]}")
+        unit.drop_box = box
+        unit.spreader_over = box is not None
+        length = 0.0 if box is None else box[unit.axis + 2] - box[unit.axis]
+        unit.proxy = {"box": box, "hold_sec": float(cfg["deviation_hold_sec"]), "min_ioa": float(proxy.get("min_ioa", 0.3)),
+                      "overhang_px": float(proxy["overhang_px"]) * frame_size[1] / proxy["ref_h"] if "overhang_px" in proxy
+                      else 0.1 * length, "offset_px": [round(dx, 1), round(dy, 1)]}
+        # 헤드를 못 본 YT(샤시만)는 overhang_px를 적은 카메라만 판정합니다: 높이 있는 스프레더는 상자가 길게 보이고, 짐에 가려 짧게 잡힌
+        # 샤시만 남은 YT에서 F가 샤시 끝 밖으로 나간 것으로 보입니다(12/01 236 재생, 정상 양하에서 4.4초).
+        judged = "overhang_px" in proxy or (unit.head is not None and unit.head_seen is not None
+                                            and unit.head_seen >= unit.stop_since)
+        return dict(unit.proxy, open=box is not None and judged, head_end=proxy.get("head_end"), carry=unit.cycle)
 
     def _plc_drop(self, t, plc, frame_size):
         """PLC 낙하 위치 방식(plc_drop, 226 11/28): 짐(스프레더)이 내려앉을 바닥면 F를 트롤리 위치·스프레더 길이로 정합니다.
@@ -7475,6 +7527,24 @@ class YTHeadCrushDetector(_YTDetectorBase):
         drop = snapshot.get("drop")
         for unit in snapshot.get("units", []):
             hit = unit["drop"]
+            proxy = unit.get("proxy") if drop is None else None
+            if proxy and hit is not None and unit["armed"] and hit["sec"] >= proxy["hold_sec"]:
+                # 스프레더 방식(spreader_proxy, 12/01): PLC 없이 스프레더 상자를 옮긴 바닥면으로 같은 기준을 봅니다.
+                alarm = _yt_event_object(unit["head_label"], hit["box"], unit["head_score"], unit["head_tid"],
+                                         unit["head_class_id"])
+                triggered.append({
+                    'tid': alarm['tid'], 'bbox': [float(v) for v in hit["box"]],
+                    'frame': frame.copy() if frame is not None else None, 'fid': fid,
+                    'privacy_tracks': kwargs.get('privacy_tracks', []), 'privacy_fid': fid, 'objects': [alarm],
+                    'decision_trace': {
+                        'detector': 'YTHeadCrushDetector', 'reason': hit["reason"], 'direction': hit["reason"],
+                        'unit': unit["uid"], 'cycle': unit["cycle"], 'window': 'spreader', 'hit': hit,
+                        'hold_sec': proxy["hold_sec"], 'min_ioa': proxy["min_ioa"], 'overhang_px': proxy["overhang_px"],
+                        'footprint': proxy["box"], 'offset_px': proxy["offset_px"],
+                        'chassis_box': unit["chassis_box"], 'head_box': unit["head_box"], 'plc': None,
+                    },
+                })
+                continue
             if drop is not None and hit is not None and unit["armed"] and hit["sec"] >= drop["hold_sec"]:
                 # PLC 낙하 위치 방식(plc_drop, 11/28): 내려앉을 바닥면에 헤드가 들어감 / 헤드를 못 봤는데 짐이 샤시 끝 밖으로 나감
                 alarm = _yt_event_object(unit["head_label"], hit["box"], unit["head_score"], unit["head_tid"],
@@ -7593,6 +7663,10 @@ class YTZonePersonDetector(_YTDetectorBase):
     이하면 머문 시간을 이어 셉니다(검출 깜빡임). static_person_sec가 0보다 크면 그 시간 넘게 제자리(static_person_px 안)인
     "사람"은 물체(콘 더미 등)로 보고 뺍니다(_StaticSpots, 감시 창과 관계없이 늘 셈)."""
     gui_name = "YT ZONE PERSON"
+    # 12/01 시험 피드백: 한 사람이 알람을 내도 다른 사람은 바로 알람하고, 같은 사람은 구역에 계속 있으면 쿨다운마다 다시 알람합니다.
+    # 추적 번호가 바뀌면(가려졌다 다시 잡힘) 같은 사람도 새 사람으로 봅니다.
+    alarm_once_per_object = False
+    cooldown_per_object = True
 
     def __init__(self, config, roi_poly=None, roi_lines=None):
         super().__init__(config, roi_poly, roi_lines)
@@ -7616,7 +7690,8 @@ class YTZonePersonDetector(_YTDetectorBase):
         ratio = float(self.config["danger_zone_width_ratio"])
         return [(unit, yt_danger_zone(unit["chassis_box"], unit["axis"], ratio))
                 for unit in snapshot.get("units", [])
-                if unit["armed"] and (unit["plc"] is None or unit["plc"]["over"])]
+                # 스프레더 방식이면 스프레더 바닥면이 그 YT 자리에 닿아 있는 동안만(spreader_over, 방식을 안 쓰면 None)
+                if unit["armed"] and (unit["plc"] is None or unit["plc"]["over"]) and unit.get("spreader_over") is not False]
 
     def driver_zones(self, snapshot, zones):
         """운전자 하차 구역(driver_zone_ratio): 위험구역(zones = danger_zones)이 켜진 동안, 헤드를 본 감시 중 YT마다
@@ -7765,6 +7840,11 @@ def yt_draw_overlay(image, snapshot, scale=(1.0, 1.0), ui=1.0):
                 status += f" | OFF {evaluation['direction']} {unit['deviation_sec']:.1f}/{unit['deviation_hold_sec']:.0f}s"
             else:
                 status += " | ALIGNED"
+        proxy = unit.get("proxy")
+        if proxy and proxy["box"]:
+            # 스프레더 방식 바닥면(자홍)과 헤드가 그 안에 든 시간
+            rect(proxy["box"], (255, 0, 255), 2)
+            status += f" | SPREADER {unit['drop']['sec']:.1f}/{proxy['hold_sec']:.0f}s" if unit["drop"] else " | SPREADER"
         label(status, unit["load_area"], (0, 0, 255), 0.45)
     drop = snapshot.get("drop")
     if drop is not None and drop["open"]:
@@ -12595,7 +12675,8 @@ class Camera:
                 if tid in self.alerted:
                     self._alerted_seen[tid] = now
                 already = handler.alarm_once_per_object and ename in self.alerted.get(tid, ())
-                if not already and (now - self.last_evt_t.get(ename, 0) >= cooldown):
+                cool_key = (ename, tid) if handler.cooldown_per_object else ename
+                if not already and (now - self.last_evt_t.get(cool_key, 0) >= cooldown):
                     if ename == BACKREACH_EVENT and self._read_backreach_state() != br_state:
                         # 추론 중 감시 구간(ON·OFF)이 바뀌었으면 이전 구간의 결과로 이벤트를 만들지 않습니다.
                         break
@@ -12777,7 +12858,7 @@ class Camera:
                     self.recorder.trigger(ename, event_meta=event_meta)
                     self.alerted.setdefault(tid, set()).add(ename)
                     self._alerted_seen[tid] = now
-                    self.last_evt_t[ename] = now
+                    self.last_evt_t[cool_key] = now
 
                     newly_triggered_events.append({
                         'event_id': event_id,
@@ -12789,7 +12870,7 @@ class Camera:
                     })
 
                 else:
-                    cooldown_remaining = max(0.0, cooldown - (now - self.last_evt_t.get(ename, 0)))
+                    cooldown_remaining = max(0.0, cooldown - (now - self.last_evt_t.get(cool_key, 0)))
                     reason = "alerted" if already else "cooldown"
                     # 같은 객체가 ROI에 머무는 동안 프레임마다 같은 줄이 반복되므로, 객체마다 이유가 바뀔 때만 남깁니다.
                     if self._suppress_logged.get((ename, tid)) != reason:
@@ -12818,6 +12899,8 @@ class Camera:
             for tid in [t for t, seen in self._alerted_seen.items() if now - seen > self.ALERTED_KEEP_SEC]:
                 self.alerted.pop(tid, None)
                 del self._alerted_seen[tid]
+                for key in [k for k in self.last_evt_t if isinstance(k, tuple) and k[1] == tid]:
+                    del self.last_evt_t[key]   # 객체별 쿨다운 기록도 같이 지움
 
         return t_main, t_topdown, {t: info['evt'] for t, info in self.visual_alarms.items()}, newly_triggered_events
 
