@@ -3613,16 +3613,39 @@ def box_range_ratio(ev, range_votes, offset):
     return (len(vals), vals[len(vals) // 2]) if vals else (0, None)
 
 
-def nearer_slower_points(rows):
+def radar_approach_kmh(hist, rows, t):
+    """레이더 점마다 거리 변화로 잰 다가오는 속도(km/h, 멀어지면 음수) → {레이더 id: 속도 또는 None}.
+    hist: {레이더 id: deque[(레이더 프레임 도착 시각, 거리 m)]}(Camera.radar_range_hist, 여기서 갱신). 최근 GHOST_APPROACH_SEC초의
+    거리 변화로 재고, 기록이 그 절반도 안 되면 None(아직 모름). 같은 id가 1초 넘게 끊겼거나 거리가 5m 넘게 튀면 다른 물체로 보고
+    새로 잽니다. 레이더가 보고한 속도는 멈춘 점에도 4~20km/h로 찍히는 일이 있어(11/16 녹화) 거리 변화로 잽니다."""
+    out = {}
+    for r in rows:
+        rid, rng = int(r['radar_id']), math.hypot(r['x_m'], r['y_m'])
+        h = hist.get(rid)
+        if h is None or t < h[-1][0] or t - h[-1][0] > 1.0 or abs(rng - h[-1][1]) > 5.0:
+            h = hist[rid] = deque()
+        if not h or t > h[-1][0]:
+            h.append((t, rng))
+        while t - h[0][0] > GHOST_APPROACH_SEC:
+            h.popleft()
+        span = h[-1][0] - h[0][0]
+        out[rid] = (h[0][1] - h[-1][1]) / span * 3.6 if span >= GHOST_APPROACH_SEC / 2 else None
+    for rid in [k for k, h in hist.items() if t - h[-1][0] > 1.0]:
+        del hist[rid]
+    return out
+
+
+def nearer_slower_points(rows, approach):
     """레이더 점마다, 같은 방향(레이더에서 본 방위 차 GHOST_SAME_DIR_DEG 이내)으로 더 가까운 곳(이 점의 거리가 그 점 거리의
-    GHOST_RANGE_RATIO배 초과)에 있는 움직이는(3km/h 이상) 점 가운데 가장 느린 점을 찾습니다
-    → [(점 row, 그 점보다 빠른 정도 km/h, 그 느린 점 row), ...]. 그런 점이 없으면 빠집니다.
+    GHOST_RANGE_RATIO배 초과)에 있는, 실제로 다가오는 점(approach: radar_approach_kmh, GHOST_SLOW_APPROACH_KMH 이상) 가운데
+    가장 느린 점을 찾습니다 → [(점 row, 그 점보다 빠른 정도 km/h, 그 느린 점 row), ...]. 그런 점이 없으면 빠집니다.
     레이더 허상은 진짜 점과 같은 방향에 더 멀리·더 빠르게 찍힙니다(11/20~26 현장 기록: 거리 1.5~2.8배, 10~25km/h 빠름).
-    앞차를 바짝 따라온 진짜 차는 거리가 1.0~1.1배라 여기에 안 걸립니다."""
+    앞차를 바짝 따라온 진짜 차는 거리가 1.0~1.1배라 여기에 안 걸립니다. 멈춰 있거나 멀어지는 점은 진짜 차가 아니라서
+    기준으로 삼지 않습니다(11/16 녹화: 19m에 멈춘 점·천천히 멀어지는 점 때문에 진짜 과속 2건이 허상으로 걸러짐)."""
     out = []
     for r in rows:
         rng, az = math.hypot(r['x_m'], r['y_m']), math.atan2(r['y_m'], r['x_m'])
-        near = [q for q in rows if q is not r and float(q['speed_kmh']) >= 3.0
+        near = [q for q in rows if q is not r and (approach.get(int(q['radar_id'])) or 0.0) >= GHOST_SLOW_APPROACH_KMH
                 and math.hypot(q['x_m'], q['y_m']) * GHOST_RANGE_RATIO < rng
                 and abs(math.degrees(az - math.atan2(q['y_m'], q['x_m']))) <= GHOST_SAME_DIR_DEG]
         if near:
@@ -8227,6 +8250,11 @@ GHOST_SAME_DIR_DEG = 5.0            # 레이더에서 본 방위 차가 이 안(
                                     # GHOST_RANGE_RATIO배 초과 차이)에 GHOST_FASTER_KMH 넘게 느린 점이 GHOST_MIN_BOX_FRAMES
                                     # 프레임 이상 있었으면 허상(안 보냄). 11/20~26 현장 기록: 보낸 121건 중 알려진 허상 2건만
                                     # 18~22프레임이고 나머지는 0프레임
+GHOST_SLOW_APPROACH_KMH = 10.0      # 허상을 가를 때 '진짜 차'로 치는 느린 점: 거리 변화로 잰 다가오는 속도가 이 값(km/h) 이상.
+                                    # 거의 멈춘 점(도로 위 잡음)·멀어지는 점은 기준에서 뺍니다(11/30: 5km/h로 떠 있던 점 때문에
+                                    # 트럭을 추월하던 승합차의 진짜 과속이 허상으로 걸러짐). 허상은 진짜 차의 약 2배 속도라,
+                                    # 과속 기준을 넘는 허상을 만드는 진짜 차는 17km/h 이상입니다(11/16 녹화: 14~28km/h)
+GHOST_APPROACH_SEC = 1.0            # 다가오는 속도를 재는 구간(초). 기록이 이 절반도 안 되면 아직 모르는 것으로 보고 기준에서 뺍니다
 
 
 def plates_at_radar_point(result):
@@ -9880,6 +9908,7 @@ class Camera:
         # 과속: (카메라 시각, 레이더 id, 같은 방향으로 더 가까운 가장 느린 점보다 빠른 정도 km/h, 그 점 id, 그 점 속도).
         # 허상 거르기(nearer_slower_frames)
         self.assoc_nearer = deque(maxlen=4000)
+        self.radar_range_hist = {}                 # 과속: 레이더 id -> deque[(레이더 도착 시각, 거리 m)] 다가오는 속도(radar_approach_kmh)
         self.track_boxes = {}                      # 과속: tid -> deque[[pts, 박스]] 번호판 촬영 시점 고르기용
         self.plr_follow = {}                       # 과속: event_id -> 판정 후 차량 박스를 따라가며 원본 추출 대기
         self._radar_zone_key = None                # 과속: 레이더 판정 구역으로 넘긴 (ROI, 보정값) — 바뀔 때만 다시 계산
@@ -10340,7 +10369,7 @@ class Camera:
                     if box_range:
                         self.assoc_range.append((camera_time, int(row['radar_id']),
                                                  math.hypot(row['x_m'], row['y_m']) / max(1.0, box_range)))
-                # 한 박스에 걸린 점들(붙은 점 1개 + 옆 점들): 가장 느린 점이 그 차의 속도입니다. 점마다 그보다 얼마나
+                # 한 박스에 걸린 점들(붙은 점 1개 + 옆 점들): 실제로 다가오는 점 가운데 가장 느린 점이 그 차의 속도입니다. 점마다 그보다 얼마나
                 # 빠른지 적습니다(SpeedingDetector가 판정 구간 기록으로 허상을 거름, shared_box_frames).
                 on_box = {}
                 for row, tid, holder in shared_box_points(moving, matched, projected, gate):
@@ -10349,14 +10378,22 @@ class Camera:
                 self.radar_log["on_box"] = [[tid, [int(r['radar_id']) for r in box_rows]] for tid, box_rows in on_box.items()]
                 # 같은 방향으로 더 가까운 곳에 더 느린 점이 있는 점: 허상은 진짜 점과 같은 방향에 더 멀리·더 빠르게 찍힙니다
                 # (진짜 점이 화면 밖으로 나가 박스에 안 붙어 있어도 레이더 점끼리 비교해 가릅니다).
-                for row, faster, near in nearer_slower_points(all_rows):
+                # 느린 점이 진짜 차인지: 거리 변화로 잰 다가오는 속도(멈춘 점·멀어지는 점은 허상을 가르는 기준에서 뺌)
+                approach = (radar_approach_kmh(self.radar_range_hist, all_rows, float(radar_frame['arrival']))
+                            if radar_frame is not None else {})
+                # 레이더 점마다 다가오는 속도 [[레이더 id, km/h], ...](분석용)
+                self.radar_log["approach"] = [[rid, round(v, 1)] for rid, v in approach.items() if v is not None]
+                for row, faster, near in nearer_slower_points(all_rows, approach):
                     self.assoc_nearer.append((camera_time, int(row['radar_id']), faster, int(near['radar_id']),
                                               float(near['speed_kmh'])))
                 for tid, box_rows in on_box.items():
-                    slowest = min(float(r['speed_kmh']) for r in box_rows)
+                    # 그 박스의 차 속도 = 실제로 다가오는 점(GHOST_SLOW_APPROACH_KMH 이상) 가운데 가장 느린 점. 거의 멈춘 점
+                    # (도로 위 잡음 등)은 차가 아니라서 기준으로 삼지 않습니다. 다가오는 점이 없으면 빠른 정도는 0으로 적습니다.
+                    real = [float(r['speed_kmh']) for r in box_rows
+                            if (approach.get(int(r['radar_id'])) or 0.0) >= GHOST_SLOW_APPROACH_KMH]
                     for r in box_rows:
                         self.assoc_shared.append((camera_time, int(r['radar_id']), tid, int(track_map_main[tid]),
-                                                  float(r['speed_kmh']) - slowest))
+                                                  float(r['speed_kmh']) - min(real) if real else 0.0))
             if rc.get("display_speed", True):
                 speed_boxes = {int(x[4]): [float(c) for c in x[:4]] for x in moving}
                 # 컨테이너 등 과속 대상이 아닌 상자에 붙은 점도 그립니다(그런 과속은 excluded 폴더로 가고, 영상으로 살펴봄).
