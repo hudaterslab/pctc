@@ -6844,7 +6844,7 @@ def _yt_event_object(label, box, score, raw_tid, class_id):
 # 이벤트 카메라 첫 대) 메인 루프가 약 1초 안에 파일을 지우고, 그 카메라의 다음 판정 프레임에서 실제 이벤트와 같은 길(사진·녹화,
 # 캐빈·스피커 알람, 관제 전송)로 한 건을 냅니다. 상자는 화면 전체, 단말 기록에는 reason operator_reported·source operator.
 YT_REPORT_FILES = {"ythead": (YT_HEAD_CRUSH_EVENT, 0), "ythds": (YT_ZONE_PERSON_EVENT, 7)}   # 파일 이름: (이벤트, topdown 클래스)
-YT_REPORT_BOX_ORDER = {2: 1}   # 신고 상자: 20ft 컨테이너(2)는 40ft(1)와 같은 칸에 기억(헤드 0 → 컨테이너 1 → 스프레더 6)
+YT_REPORT_BOX_ORDER = {2: 1}   # 신고 상자: 20ft 컨테이너(2)는 40ft(1)와 같은 칸에 기억(헤드 0 → 스프레더 6 → 컨테이너 1)
 YT_REPORT_BOX_SEC = 10.0        # 이 시간 안에 본 상자만 씁니다(오래된 자리는 안 씀)
 _YT_REPORT_COUNT = [0]
 
@@ -6878,7 +6878,7 @@ def report_yt_event(cams):
 
 def _yt_reported_events(handler, ename, frame, fid, kwargs):
     """report_yt_event가 쌓아 둔 신고를 이벤트로 바꿉니다(프레임이 없으면 다음 프레임으로 미룸). 상자는 마지막으로 본 YT 헤드,
-    최근 YT_REPORT_BOX_SEC초 안에 헤드가 없으면 컨테이너, 그것도 없으면 스프레더, 다 없으면 화면 전체입니다(상자는 하나,
+    최근 YT_REPORT_BOX_SEC초 안에 헤드가 없으면 스프레더, 그것도 없으면 컨테이너, 다 없으면 화면 전체입니다(상자는 하나,
     12/02 사용자 결정)."""
     now = time.time()
     for obj in sorted(_yt_parse_tracks(kwargs.get('topdown_tracks')), key=lambda o: o.score):
@@ -6887,7 +6887,7 @@ def _yt_reported_events(handler, ename, frame, fid, kwargs):
         return []
     numbers, handler.reported = handler.reported, ()
     h, w = frame.shape[:2]
-    seen = next((handler.report_seen[k][1] for k in (0, 1, 6)
+    seen = next((handler.report_seen[k][1] for k in (0, 6, 1)
                  if k in handler.report_seen and now - handler.report_seen[k][0] <= YT_REPORT_BOX_SEC), None)
     class_id = seen.cls if seen else next(cid for event, cid in YT_REPORT_FILES.values() if event == ename)
     box = [float(v) for v in seen.box] if seen else [0.0, 0.0, float(w), float(h)]
