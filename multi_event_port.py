@@ -1458,7 +1458,14 @@ SITE_SOUND_DIR = os.path.join(PROJECT_ROOT, "sounds")   # 경고 음성 파일 �
 SITE_SOUND_MAX_SEC = 60.0     # 방송 한 번(반복 포함)의 최대 길이(초). 더 길면 여기서 끊습니다.
 SITE_SOUND_REPEAT = 3         # 방송 한 번에 음성을 이만큼 이어서 틉니다(12/01 사용자: 모든 알람 3번씩). 전화는 한 통
 SITE_SOUND_BY_CAM = {}        # {str(cctv_id): (스피커 주소, 음성 파일)} — Camera가 설정을 읽을 때마다 채웁니다(방송 안 하면 None).
-SITE_SOUND_BUSY = set()       # 지금 방송 중인 스피커 주소. 방송이 끝나기 전에 난 이벤트는 방송하지 않습니다.
+SITE_SOUND_BUSY = {}          # {스피커 주소: 지금 트는 음성 파일(첫 방송을 고르는 중이면 None)} — 방송 중인 스피커
+# 스피커 대기열(12/01 사용자: 같이 나면 콘 3번 → PPE 3번). 방송 중에 난 이벤트는 버리지 않고 여기 두었다가 앞 방송이 끝나면
+# 냅니다. {스피커 주소: [(우선순위, 들어온 시각, 음성, tag, record)]}. 우선순위 0(콘·그 밖)을 1(PPE)보다 먼저, 같으면 먼저 온 것.
+# 같은 음성이 이미 나가는 중이거나 대기 중이면 한 번만 냅니다(안전모·조끼가 같이 나도 PPE 음성 한 번).
+SITE_SOUND_PENDING = {}
+SITE_SOUND_LOW_PRIORITY = (NO_HELMET_EVENT, NO_VEST_EVENT)
+SITE_SOUND_GATHER_SEC = 0.5     # 첫 방송이 PPE뿐이면 이만큼 기다려, 같이 난 콘이 있으면 콘부터 냅니다
+SITE_SOUND_MAX_WAIT_SEC = 60.0  # 앞 방송을 이보다 오래 기다린 방송은 늦은 알람이라 내지 않습니다
 SITE_SOUND_LOCK = threading.Lock()
 # 판정 순간에 방송하는 이벤트. 안전모·조끼 미착용은 육측 스피커로 안내합니다(12/01).
 SITE_SOUND_DETECT_EVENTS = (CONE_NG_EVENT, SEASIDE_PERSON_EVENT, YT_HEAD_CRUSH_EVENT, NO_HELMET_EVENT, NO_VEST_EVENT,
@@ -1686,7 +1693,8 @@ def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
         sock.close()
 
 
-def _site_sound_worker(speaker, sound, tag, record):
+def _site_sound_play(speaker, sound, tag, record):
+    """음성 하나를 방송하고 결과를 화면 상태 줄·감사 기록에 남깁니다."""
     started = time.monotonic()
     hud = ("sip", speaker)
     try:
@@ -1701,16 +1709,45 @@ def _site_sound_worker(speaker, sound, tag, record):
         reason = None if ok else SPEAKER_HUD.get(hud, ("",))[0].partition(" FAIL")[2].strip() or "failed"
         append_event_audit_record(record, stage="site_sound", status="ok" if ok else "failed",
                                   extra=dict(elapsed, reason=reason))
-    finally:
+    except Exception as error:
+        logger.warning(f"[SITE SOUND] 방송 처리 실패: {error}. {tag}")
+
+
+def _site_sound_worker(speaker):
+    """이 스피커 대기열을 우선순위(콘 먼저, PPE 나중) 순서로 하나씩 방송하고, 비면 스피커를 놓습니다."""
+    gather = True
+    while True:
         with SITE_SOUND_LOCK:
-            SITE_SOUND_BUSY.discard(speaker)
+            queue = SITE_SOUND_PENDING.get(speaker) or []
+            wait = gather and bool(queue) and all(item[0] for item in queue)
+        if wait:
+            time.sleep(SITE_SOUND_GATHER_SEC)
+        gather = False
+        with SITE_SOUND_LOCK:
+            queue = SITE_SOUND_PENDING.get(speaker) or []
+            if not queue:
+                SITE_SOUND_PENDING.pop(speaker, None)
+                SITE_SOUND_BUSY.pop(speaker, None)
+                return
+            queue.sort(key=lambda item: item[:2])
+            _, queued_at, sound, tag, record = queue.pop(0)
+            SITE_SOUND_BUSY[speaker] = sound
+        waited = time.monotonic() - queued_at
+        if waited > SITE_SOUND_MAX_WAIT_SEC:
+            logger.info(f"[SITE SOUND] 앞 방송을 {waited:.0f}초 기다려 늦은 알람이라 내지 않습니다. {tag}")
+            append_event_audit_record(record, stage="site_sound", status="skipped", extra={"reason": "stale"})
+            continue
+        if waited > 1.0:
+            logger.info(f"[SITE SOUND] 앞 방송이 끝나 이어서 냅니다({waited:.1f}초 기다림). {tag}")
+        _site_sound_play(speaker, sound, tag, record)
 
 
 def play_site_sound(cctv_id, event_id, event_name=None):
     """이 카메라에 현장 스피커 방송이 설정돼 있으면(ip_speaker·sound) 별도 스레드로 음성을 냅니다(부른 쪽을 붙잡지 않음).
     콘 NG·해측·헤드압착은 판정 순간(Camera 이벤트 처리), 과속은 사진이 관제로 전송됐을 때(_send_event_image_task) 부릅니다.
     event_name이 카메라 설정 sound_by_event에 있으면 그 음성을 냅니다(SITE_SOUND_EVENT_BY_CAM).
-    방송을 시작했으면 True. 설정이 없으면 아무것도 하지 않고, 방송하지 않는 이유가 있으면 로그만 남깁니다."""
+    방송 중이면 대기열에 넣어 앞 방송 뒤에 냅니다(같이 나면 콘 먼저, PPE 나중, _site_sound_worker).
+    방송을 시작했거나 대기열에 넣었으면 True. 설정이 없으면 아무것도 하지 않고, 방송하지 않는 이유가 있으면 로그만 남깁니다."""
     conf = SITE_SOUND_BY_CAM.get(str(cctv_id))
     record = {"event_id": event_id, "cctv_id": cctv_id}
     if not conf:
@@ -1723,22 +1760,30 @@ def play_site_sound(cctv_id, event_id, event_name=None):
         return False
     record.update(speaker=speaker, sound=os.path.basename(sound))
     tag = f"event_id={event_id} cam={cctv_id} speaker={speaker} sound={os.path.basename(sound)}"
-    reason = None
+    reason, start, waiting = None, False, 0
     if not os.path.isfile(sound):
         reason = f"음성 파일 없음({sound})"
     else:
         with SITE_SOUND_LOCK:
-            if speaker in SITE_SOUND_BUSY:
-                reason = "앞 방송이 아직 안 끝남"
+            queue = SITE_SOUND_PENDING.setdefault(speaker, [])
+            if SITE_SOUND_BUSY.get(speaker) == sound or any(item[2] == sound for item in queue):
+                reason = "같은 음성이 이미 나가는 중이거나 대기 중"
             else:
-                SITE_SOUND_BUSY.add(speaker)
+                queue.append((1 if event_name in SITE_SOUND_LOW_PRIORITY else 0, time.monotonic(), sound, tag, record))
+                waiting = len(queue)
+                start = speaker not in SITE_SOUND_BUSY
+                if start:
+                    SITE_SOUND_BUSY[speaker] = None
     if reason:
         logger.info(f"[SITE SOUND] 방송하지 않습니다({reason}). {tag}")
         append_event_audit_record(record, stage="site_sound", status="skipped",
-                                  extra={"reason": "busy" if "안 끝남" in reason else "sound_file_missing"})
+                                  extra={"reason": "same_sound" if "같은 음성" in reason else "sound_file_missing"})
         return False
-    logger.info(f"[SITE SOUND] 방송 시작. {tag}")
-    threading.Thread(target=_site_sound_worker, args=(speaker, sound, tag, record), daemon=True, name="site-sound").start()
+    if start:
+        logger.info(f"[SITE SOUND] 방송 시작. {tag}")
+        threading.Thread(target=_site_sound_worker, args=(speaker,), daemon=True, name="site-sound").start()
+    else:
+        logger.info(f"[SITE SOUND] 앞 방송 뒤에 냅니다(대기 {waiting}건). {tag}")
     return True
 
 
