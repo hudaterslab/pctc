@@ -470,7 +470,7 @@ def load_system_config():
                               "helmet_color_min_height_ratio": 0.0, "helmet_color_min_ratio": 0.25,
                               "helmet_color_hsv": [[0, 180, 0, 60, 170], [20, 35, 90, 255, 120],
                                                    [0, 20, 140, 255, 120], [95, 130, 90, 255, 70]],
-                              "color_on_source": False, "min_box_hw_ratio": 1.4},
+                              "color_on_source": False, "min_box_hw_ratio": 1.4, "groups": {}, "group_cooldown_sec": 30.0},
             # 안전조끼 미착용(11/29): 안전모와 같은 시간 규칙. 사람 몸(위 10~80%) 안에 조끼 상자가 조끼 면적의 vest_min_ioa 넘게
             # 들어가면 입은 것. 조끼 모델은 vest_infer_interval_sec마다만 돌림(NPU 아낌). 관제 번호 없음 = 단말에만 저장
             # (관제 PPE_DETECT 16은 안전모와 같이 쓰도록 준비됐지만 조끼는 보내지 않음, 11/30 사용자 결정).
@@ -484,7 +484,10 @@ def load_system_config():
                             "vest_min_ioa": 0.5, "vest_infer_interval_sec": 0.5,
                             "vest_color_min_height_ratio": 0.2, "vest_color_min_ratio": 0.15,
                             "vest_color_hsv": [[25, 60, 100, 80], [2, 16, 110, 60]], "color_on_source": False, "min_box_hw_ratio": 1.4,
-                            "worn_confirm_sec": 1.0, "worn_memory_sec": 60.0},
+                            "worn_confirm_sec": 1.0, "worn_memory_sec": 60.0, "groups": {}, "group_cooldown_sec": 30.0},
+            # PPE 묶음(12/02): groups {"묶음 이름": [카메라 키, ...]}(콘 카메라 + PPE 카메라, 안전모·조끼 같은 묶음을 적음).
+            # 묶음 안 한 대가 안전모(또는 조끼) 이벤트를 내면 group_cooldown_sec 동안 묶음의 다른 카메라는 같은 이벤트를 안 냄
+            # (같은 사람이 여러 화면에 잡혀 2~3건으로 나가지 않게, 같은 사람인지는 따지지 않음). 안전모·조끼는 서로 막지 않음(PpeGroup).
             # 작업중 트럭출발 감지(관제 17 EARLY_DEPART). PLC가 꼭 있어야 하고(plc_cps.use_for_events, 값이 끊기면 판정 안 함),
             # 판정 기준값은 EARLY_DEPART_DEFAULTS이고 바꿀 것만 logic에 적습니다(감시 높이 hoist_min_pos, 트롤리 범위 등).
             # groups: 같은 크레인 차선을 보는 카메라 묶음 {"묶음 이름": [카메라 키, ...]}(마법사가 정함, 콘 NG 묶음과 따로).
@@ -8073,6 +8076,33 @@ class SeaSideGroup:
         return save_group_companions(self, camera_key, event_id)
 
 
+PPE_GROUP_RECORDERS = {}   # 안전모·조끼 카메라 키 -> (VideoRecorder, cam_id): 묶음 함께 저장 사진
+
+
+class PpeGroup(SeaSideGroup):
+    """안전모·조끼 묶음(12/02 사용자: 콘 이벤트는 콘 묶음, PPE 이벤트는 콘 + PPE 카메라 묶음). 해측 묶음처럼 묶음 쿨다운
+    (group_cooldown_sec)과 나머지 카메라 그 순간 사진만 남기고, 4분할 영상은 만들지 않습니다(NPU·CPU 부하).
+    안전모와 조끼가 서로 막지 않도록 이벤트마다 묶음을 따로 둡니다. 같은 사람인지는 따지지 않습니다."""
+    KIND = "ppe_group"
+    RECORDERS = PPE_GROUP_RECORDERS
+    _groups = {}
+    _registry_lock = threading.Lock()
+
+    @classmethod
+    def for_event(cls, event_name, camera_key, cfg):
+        name = next((g for g, members in (cfg.get("groups") or {}).items() if camera_key in members), camera_key)
+        with cls._registry_lock:
+            if (event_name, name) not in cls._groups:
+                cls._groups[(event_name, name)] = cls(name, cfg)
+                logger.info(f"[PPE] {event_name} 묶음 '{name}' 시작 (카메라 {(cfg.get('groups') or {}).get(name, [camera_key])}, "
+                            f"묶음 쿨다운 {float(cfg.get('group_cooldown_sec', 30.0)):g}초)")
+            return cls._groups[(event_name, name)]
+
+    def on_event(self, camera_key, event_id):
+        """이벤트를 낸 뒤: 묶인 카메라가 2대 이상이면 나머지 카메라 그 순간 사진을 남깁니다(4분할 영상은 안 만듦)."""
+        return save_group_companions(self, camera_key, event_id) if len(self.members) >= 2 else {}
+
+
 class SeaSidePersonDetector(BaseEventDetector):
     """해측 위험 구역(설치 때 그린 그대로) 안에 사람 위치가 person_hold_sec 이상 머물면 알람합니다(카메라마다 판정).
     이벤트를 낼지는 Camera가 묶음 쿨다운(SeaSideGroup.claim)으로 한 번 더 봅니다."""
@@ -12010,6 +12040,8 @@ class Camera:
             EARLY_DEPART_RECORDERS[self.camera_key] = (self.recorder, cam_id)
         if SEASIDE_PERSON_EVENT in self.events:
             SEASIDE_GROUP_RECORDERS[self.camera_key] = (self.recorder, cam_id)
+        if NO_HELMET_EVENT in self.events or NO_VEST_EVENT in self.events:
+            PPE_GROUP_RECORDERS[self.camera_key] = (self.recorder, cam_id)
         self.current_frame_meta = None
         self.speed_track_hist = {}                 # 과속: 움직이는 차량 판정 이력(moving_tracks)
         self.assoc_votes = deque(maxlen=4000)      # 과속: (카메라 시각, 레이더 id, 박스 tid, 박스 클래스) 프레임별 연결 → 이벤트 차량 다수결
@@ -12847,6 +12879,10 @@ class Camera:
                     if ename == SEASIDE_PERSON_EVENT and not handler.group.claim(self.camera_key, now):
                         # 묶음 쿨다운: 같은 크레인의 다른 카메라가 방금 이벤트를 냈습니다(겹치는 화면의 같은 사람일 수 있음).
                         continue
+                    if (ename in (NO_HELMET_EVENT, NO_VEST_EVENT)
+                            and not PpeGroup.for_event(ename, self.camera_key, handler.config).claim(self.camera_key, now)):
+                        # PPE 묶음 쿨다운: 묶음의 다른 카메라(콘·PPE)가 방금 같은 이벤트를 냈습니다(같은 사람일 수 있음).
+                        continue
                     event_ts_dt = now_kst()
                     event_ts = event_ts_dt.isoformat()
                     event_fid = int(ev.get('fid', fid))
@@ -12960,6 +12996,11 @@ class Camera:
                         # 작업중 트럭출발 묶음: 나머지 카메라도 그 순간 화면을 같은 이벤트로 남깁니다.
                         event_meta['group_companions'] = save_group_companions(EarlyDepartGroup._groups.get(group_name),
                                                                                self.camera_key, event_id)
+                    elif ename in (NO_HELMET_EVENT, NO_VEST_EVENT):
+                        # PPE 묶음: 나머지 카메라 그 순간 사진을 같은 이벤트로 남깁니다(묶음이 2대 이상일 때).
+                        companions = PpeGroup.for_event(ename, self.camera_key, handler.config).on_event(self.camera_key, event_id)
+                        if companions:
+                            event_meta['group_companions'] = companions
                     elif ename == SEASIDE_PERSON_EVENT:
                         # 해측 묶음: 나머지 카메라 그 순간 사진과 4분할 영상을 같은 이벤트로 남깁니다(묶음이 2대 이상일 때).
                         companions = handler.group.on_event(self.camera_key, event_id)
