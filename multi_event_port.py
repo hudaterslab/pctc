@@ -470,7 +470,7 @@ def load_system_config():
                               "helmet_color_min_height_ratio": 0.0, "helmet_color_min_ratio": 0.25,
                               "helmet_color_hsv": [[0, 180, 0, 60, 170], [20, 35, 90, 255, 120],
                                                    [0, 20, 140, 255, 120], [95, 130, 90, 255, 70]],
-                              "color_on_source": False},
+                              "color_on_source": False, "min_box_hw_ratio": 1.4},
             # 안전조끼 미착용(11/29): 안전모와 같은 시간 규칙. 사람 몸(위 10~80%) 안에 조끼 상자가 조끼 면적의 vest_min_ioa 넘게
             # 들어가면 입은 것. 조끼 모델은 vest_infer_interval_sec마다만 돌림(NPU 아낌). 관제 번호 없음 = 단말에만 저장
             # (관제 PPE_DETECT 16은 안전모와 같이 쓰도록 준비됐지만 조끼는 보내지 않음, 11/30 사용자 결정).
@@ -483,7 +483,8 @@ def load_system_config():
                             "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55,
                             "vest_min_ioa": 0.5, "vest_infer_interval_sec": 0.5,
                             "vest_color_min_height_ratio": 0.2, "vest_color_min_ratio": 0.15,
-                            "vest_color_hsv": [[20, 45, 90, 110], [5, 20, 140, 130]], "color_on_source": False},
+                            "vest_color_hsv": [[25, 60, 100, 80], [2, 16, 110, 60]], "color_on_source": False, "min_box_hw_ratio": 1.4,
+                            "worn_confirm_sec": 1.0, "worn_memory_sec": 60.0},
             # 작업중 트럭출발 감지(관제 17 EARLY_DEPART). PLC가 꼭 있어야 하고(plc_cps.use_for_events, 값이 끊기면 판정 안 함),
             # 판정 기준값은 EARLY_DEPART_DEFAULTS이고 바꿀 것만 logic에 적습니다(감시 높이 hoist_min_pos, 트롤리 범위 등).
             # groups: 같은 크레인 차선을 보는 카메라 묶음 {"묶음 이름": [카메라 키, ...]}(마법사가 정함, 콘 NG 묶음과 따로).
@@ -8126,6 +8127,9 @@ class SeaSidePersonDetector(BaseEventDetector):
 # ============================================================================
 
 
+EDGE_PX = 3   # 사람 상자가 화면 좌우 끝에서 이 픽셀 안이면 잘린 사람으로 봄(안전모·조끼 색 판정 안 함, 12/01)
+
+
 class NoHelmetDetector(BaseEventDetector):
     """안전모 미착용(no_helmet). hai multi_event.py HelmetDetector의 판정을 그대로 옮겼습니다(11/28).
     사람은 한진 모델 사람(topdown_tracks, topdown PERSON 번호), 머리는 안전모 모델의 no_helmet(helmet_tracks)입니다.
@@ -8149,6 +8153,9 @@ class NoHelmetDetector(BaseEventDetector):
         self.window_sec = float(config.get("window_sec", 30.0))
         self.ignore_top_ratio = float(config.get("ignore_top_ratio", 0.2))
         self.in_vehicle_foot_ratio = float(config.get("in_vehicle_foot_ratio", 0.55))
+        # 사람 상자 높이/폭이 이보다 작으면 판정 안 함: 창문 너머 상반신(1.0~1.3)·다리만 잡힌 상자(중앙 1.1)를 뺌.
+        # 허리 숙인 작업자도 빠짐(12/01 2호기 조끼 입은 사람 68명 중 9명이 1.4 미만). 0이면 끔
+        self.min_box_hw_ratio = float(config.get("min_box_hw_ratio", 0.0))
         self.red_helmet_tids = set()
         self.in_vehicle_tids = set()   # 차량 안에서 본 사람 추적 번호(차량 검출이 깜빡여도 계속 뺌)
         self._stats = None
@@ -8258,6 +8265,8 @@ class NoHelmetDetector(BaseEventDetector):
             return None   # 원본이 아직 없으면 판정하지 않음(작은 추론 프레임에서 머리 색은 못 믿음)
         if self._head_on_person(self._helmets, box)[1] >= 0.5:
             return None   # 안전모 모델이 안전모를 찾음: 씀
+        if px1 <= EDGE_PX or px2 >= self._frame.shape[1] - EDGE_PX:
+            return None   # 화면 좌우 끝에 잘린 사람: 상자 맨 위 가운데가 머리가 아닐 수 있음(12/01 PTZ 색 알람 25건 중 13건)
         head = [px1 + 0.3 * pw, py1, px2 - 0.3 * pw, py1 + 0.12 * ph]
         if not self._in_roi(((head[0] + head[2]) / 2, (head[1] + head[3]) / 2)):
             return None
@@ -8325,6 +8334,7 @@ class NoHelmetDetector(BaseEventDetector):
                    for vx1, vy1, vx2, vy2 in vehicles):
                 self.in_vehicle_tids.add(p_tid)
             if (p_tid in self.red_helmet_tids or p_tid in self.in_vehicle_tids or py1 <= ignore_y
+                    or py2 - py1 < self.min_box_hw_ratio * (px2 - px1)
                     or not self._in_roi(((px1 + px2) / 2, py2))):
                 continue
             hit = self._match(p_tid, (px1, py1, px2, py2))
@@ -8397,6 +8407,13 @@ class NoVestDetector(NoHelmetDetector):
         self.color_min_h = float(config.get("vest_color_min_height_ratio", 0.0))
         self.color_min_ratio = float(config.get("vest_color_min_ratio", 0.15))
         self.color_hsv = [[float(v) for v in r] for r in config.get("vest_color_hsv", [])]
+        # 착용 기억(12/01): 같은 추적 번호가 worn_confirm_sec 넘게 이어서 입은 것으로 보이면 그 뒤 worn_memory_sec 동안
+        # 입은 것으로 둡니다(옆모습·숙인 자세로 조끼가 잠깐 안 보여도 알람 안 냄. 2호기 12-01 밤 오알람 42명 재생: 제안 색 범위만 7명,
+        # 기억 1초를 더하면 2명 남음). 다른 사람과 상자가 겹치면 두 번호의 기억을 지웁니다(SimpleTracker가 겹칠 때 번호를
+        # 바꿔 붙일 수 있어 조끼 안 입은 사람이 기억을 넘겨받지 않게). worn_memory_sec 0이면 끔.
+        self.worn_confirm_sec = float(config.get("worn_confirm_sec", 1.0))
+        self.worn_memory_sec = float(config.get("worn_memory_sec", 0.0))
+        self._worn_since, self._worn_until = {}, {}
 
     @staticmethod
     def vest_color_ratio(frame, box, hsv_ranges):
@@ -8418,15 +8435,42 @@ class NoVestDetector(NoHelmetDetector):
         boxes = kwargs.get('vest_boxes')
         self._vests = [[float(v) for v in b[:5]] for b in (boxes if boxes is not None else []) if int(b[5]) == self.VEST_ID]
         self._windows = [[float(v) for v in w] for w in (kwargs.get('vest_windows') or [])]
+        if self.worn_memory_sec > 0:
+            tracks = kwargs.get('topdown_tracks')
+            ps = [p for p in (tracks if tracks is not None else []) if int(p[6]) == self.PERSON_ID]
+            for i, a in enumerate(ps):
+                for b in ps[i + 1:]:
+                    if calculate_iou(a[:4], b[:4]) > 0.1:
+                        for tid in (int(a[4]), int(b[4])):
+                            self._worn_since.pop(tid, None)
+                            self._worn_until.pop(tid, None)
+            now, alive = time.time(), {int(p[4]) for p in ps}
+            self._worn_since = {t: s for t, s in self._worn_since.items() if t in alive}
+            self._worn_until = {t: u for t, u in self._worn_until.items() if u > now}
+
+    def _seen_worn(self, p_tid):
+        """입은 것으로 본 프레임: 이어서 worn_confirm_sec 넘게 보이면 착용 기억을 worn_memory_sec 동안 둡니다. 늘 None."""
+        if self.worn_memory_sec > 0:
+            now = time.time()
+            if now - self._worn_since.setdefault(p_tid, now) >= self.worn_confirm_sec:
+                self._worn_until[p_tid] = now + self.worn_memory_sec
+        return None
+
+    def _remembered_worn(self, p_tid):
+        """조끼를 못 본 프레임: 이어진 착용 구간은 끊고, 착용 기억이 남아 있으면 True."""
+        self._worn_since.pop(p_tid, None)
+        return self._worn_until.get(p_tid, 0.0) > time.time()
 
     def _match(self, p_tid, box):
         px1, py1, px2, py2 = box
         ph = max(1.0, py2 - py1)
         color = None
+        if self._frame is not None and (px1 <= EDGE_PX or px2 >= self._frame.shape[1] - EDGE_PX):
+            return None   # 화면 좌우 끝에 잘린 사람: 몸통 자리도 조끼 상자도 믿을 수 없어 판정 안 함(12/01)
         if self.color_min_h > 0 and self._frame is not None and ph >= self.color_min_h * self._frame.shape[0]:
             color = self.vest_color_ratio(*self._color_view(box), self.color_hsv)
         if color is not None and color >= self.color_min_ratio:
-            return None   # 몸통이 형광 조끼 색: 입음
+            return self._seen_worn(p_tid)   # 몸통이 형광 조끼 색: 입음
         if color is None and not any(wx1 <= px1 and wy1 <= py1 and px2 <= wx2 and py2 <= wy2
                                      for wx1, wy1, wx2, wy2 in self._windows):
             return None   # 몸이 작아 색으로 못 보고 조끼 모델 크롭도 이 사람을 다 덮지 않음: 판정 안 함
@@ -8436,7 +8480,9 @@ class NoVestDetector(NoHelmetDetector):
                 continue
             inter = max(0.0, min(vx2, px2) - max(vx1, px1)) * max(0.0, min(vy2, py2) - max(vy1, py1))
             if inter / max(1.0, (vx2 - vx1) * (vy2 - vy1)) >= self.vest_min_ioa:
-                return None   # 조끼 입음
+                return self._seen_worn(p_tid)   # 조끼 입음
+        if self._remembered_worn(p_tid):
+            return None   # 조끼는 못 봤지만 이 번호는 조금 전 입은 것을 봄
         if not self._in_roi(((px1 + px2) / 2, (py1 + py2) / 2)):
             return None
         return {
