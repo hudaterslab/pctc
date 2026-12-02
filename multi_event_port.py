@@ -5576,6 +5576,8 @@ def report_flat_cone(cams):
 #    샤시 높이 근처)이고, trolley_pos가 trolley_range 안(샤시 차선 위)이면 감시합니다. 잠금이 풀리거나 들어 올리거나
 #    트롤리가 차선을 벗어나면 바로 끝냅니다(잠금을 풀고 출발하면 알람 없음, 12/01 사용자). PLC 값이 안 들어오는 것만
 #    gate_off_sec(2초) 이어져야 끝냅니다.
+#    들어 올림은 두 가지로 봅니다: hoist_pos가 hoist_min_pos보다 위, 또는 이번 잠금에서 차선 위 가장 낮았던 높이보다
+#    lift_off_hoist 넘게 올라옴(컨테이너가 샤시에서 뜸. 뜬 뒤 트럭이 가는 것은 정상 출발, 12/02).
 #    갠트리 이동은 보지 않습니다(12/01 사용자).
 #    PLC 값을 못 쓰면(plc_cps_now()["plc"] None: 꺼짐·끊김·값 이상) 감시하지 않습니다.
 #  - 출발(영상, side 모델, EarlyDepartCamState): 잡은 컨테이너(가장 큰 컨테이너 상자)를 기준으로 (1) 컨테이너 상자가
@@ -5592,6 +5594,10 @@ def report_flat_cone(cams):
 # ============================================================================
 EARLY_DEPART_DEFAULTS = dict(
     hoist_min_pos=2650,          # 이 값 이상(샤시 높이 근처까지 내려옴)일 때만 감시. 샤시 위 잠김 높이 약 2,820
+    lift_off_hoist=60,           # 이번 잠금에서 차선 위 가장 낮았던 hoist_pos보다 이만큼 넘게 올라오면 뜬 것으로 보고 감시를 끝냄
+                                 # (0이면 안 봄, trolley_range가 없어도 안 봄). 2호기 12/01 PLC 138구간: hoist_min_pos만 보면
+                                 # 뜨기 시작한 뒤에도 중앙 2초(최대 24초) 감시가 남았음. 줄이 느슨했다 팽팽해지는 폭(착지 핀이
+                                 # 떨어질 때까지 hoist 중앙 12, 최대 47)보다 크게 둠
     trolley_range=[2800, 4300],  # 트롤리가 이 안(샤시 차선 위)일 때만 감시. [] 또는 null이면 보지 않음
     gate_on_sec=1.0,             # 잠금이 이만큼 이어져야 감시 시작(잠금 신호 깜빡임 거르기, PLC는 1초 간격)
     gate_off_sec=2.0,            # PLC 값이 안 들어오는(끊김) 상태가 이만큼 이어져야 감시를 끝냄(한두 번 빠짐에 기준을 잃지 않게).
@@ -5642,6 +5648,7 @@ class EarlyDepartGate:
         self.code = "NO_PLC"           # 화면 글자용(영문)
         self.locked_since = None
         self.off_since = None          # 감시 중 조건이 처음 아니게 된 시각(gate_off_sec 여유)
+        self.low_hoist = None          # 이번 잠금에서 차선 위 가장 낮았던 hoist_pos(가장 큰 값): 뜬 것을 알아보는 기준
         self.plc_at_on = None
         self.on_t = None
         self.hoist = None              # 마지막 hoist_pos(샤시 띠 자리를 정할 때 씀)
@@ -5656,8 +5663,12 @@ class EarlyDepartGate:
     def update(self, plc, now):
         cfg = self.logic
         if plc is None:
-            self.locked_since = None
-            return self._set(False, "PLC 값 없음(끊김·꺼짐·값 이상)", None, now, "NO_PLC")
+            # 감시 중 끊김은 gate_off_sec 동안 이어 갑니다. 그동안 잠금 시각을 지우면 값이 돌아온 순간 '잠금 확인 중'이 되어
+            # 감시가 끝나고 새 세션이 열립니다(유예가 소용없음, 12/02 고침). 감시가 끝난 뒤에만 지웁니다.
+            on = self._set(False, "PLC 값 없음(끊김·꺼짐·값 이상)", None, now, "NO_PLC")
+            if not on:
+                self.locked_since = self.low_hoist = None
+            return on
         pos = (plc["hoist_pos"], plc["trolley_pos"])
         if self._last_pos is not None and pos != self._last_pos:
             # PLC 값은 1초마다 바뀌고 그 사이 프레임은 같은 값을 다시 봅니다. 값이 바뀐 순간의 변화량으로 판단합니다.
@@ -5669,14 +5680,24 @@ class EarlyDepartGate:
         locked = plc["spreader_twistLock"] is True
         self.locked_since = (self.locked_since if self.locked_since is not None else now) if locked else None
         lane = cfg.get("trolley_range") or []
+        in_lane = len(lane) != 2 or lane[0] <= plc["trolley_pos"] <= lane[1]
+        lift_off = float(cfg.get("lift_off_hoist") or 0)
+        # 차선 위에서 잠겨 있는 동안 가장 낮았던 높이. 차선 범위가 없으면 배 안에서 잠근 높이가 기준이 될 수 있어 쓰지 않습니다.
+        if locked and len(lane) == 2 and in_lane:
+            self.low_hoist = plc["hoist_pos"] if self.low_hoist is None else max(self.low_hoist, plc["hoist_pos"])
+        else:
+            self.low_hoist = None
         if not locked:
             why, code = "잠금 안 됨", "UNLOCKED"
         elif now - self.locked_since < float(cfg["gate_on_sec"]):
             why, code = "잠금 확인 중", "LOCK_WAIT"
         elif plc["hoist_pos"] < int(cfg["hoist_min_pos"]):
             why, code = f"들어 올림(hoist {plc['hoist_pos']} < {cfg['hoist_min_pos']})", f"HIGH H{plc['hoist_pos']}"
-        elif len(lane) == 2 and not lane[0] <= plc["trolley_pos"] <= lane[1]:
+        elif not in_lane:
             why, code = f"샤시 차선 밖(trolley {plc['trolley_pos']})", f"OUT_LANE T{plc['trolley_pos']}"
+        elif lift_off > 0 and self.low_hoist is not None and plc["hoist_pos"] <= self.low_hoist - lift_off:
+            why = f"들어 올림(뜸: hoist {plc['hoist_pos']}, 가장 낮았던 {self.low_hoist}에서 {lift_off:g} 넘게 올라옴)"
+            code = f"LIFTED H{plc['hoist_pos']}"
         else:
             why, code = None, "ON"
         return self._set(why is None, why, plc, now, code)
