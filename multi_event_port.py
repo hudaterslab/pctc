@@ -8607,7 +8607,7 @@ class NoVestDetector(NoHelmetDetector):
         # 착용 기억(12/01): 같은 추적 번호가 worn_confirm_sec 넘게 이어서 입은 것으로 보이면 그 뒤 worn_memory_sec 동안
         # 입은 것으로 둡니다(옆모습·숙인 자세로 조끼가 잠깐 안 보여도 알람 안 냄. 2호기 12-01 밤 오알람 42명 재생: 제안 색 범위만 7명,
         # 기억 1초를 더하면 2명 남음). 다른 사람과 상자가 겹치면 두 번호의 기억을 지웁니다(SimpleTracker가 겹칠 때 번호를
-        # 바꿔 붙일 수 있어 조끼 안 입은 사람이 기억을 넘겨받지 않게). worn_memory_sec 0이면 끔.
+        # 바꿔 붙일 수 있어 조끼 안 입은 사람이 기억을 넘겨받지 않게. 둘 다 기억 중이면 그대로 둠). worn_memory_sec 0이면 끔.
         self.worn_confirm_sec = float(config.get("worn_confirm_sec", 1.0))
         self.worn_memory_sec = float(config.get("worn_memory_sec", 0.0))
         self._worn_since, self._worn_until = {}, {}
@@ -8635,13 +8635,16 @@ class NoVestDetector(NoHelmetDetector):
         if self.worn_memory_sec > 0:
             tracks = kwargs.get('topdown_tracks')
             ps = [p for p in (tracks if tracks is not None else []) if int(p[6]) == self.PERSON_ID]
+            now = time.time()
             for i, a in enumerate(ps):
                 for b in ps[i + 1:]:
                     if calculate_iou(a[:4], b[:4]) > 0.1:
+                        if all(self._worn_until.get(int(p[4]), 0.0) > now for p in (a, b)):
+                            continue   # 둘 다 입은 것을 기억 중이면 번호가 바뀌어도 결과가 같아 지우지 않음(12/02, 나란히 걷는 두 사람)
                         for tid in (int(a[4]), int(b[4])):
                             self._worn_since.pop(tid, None)
                             self._worn_until.pop(tid, None)
-            now, alive = time.time(), {int(p[4]) for p in ps}
+            alive = {int(p[4]) for p in ps}
             self._worn_since = {t: s for t, s in self._worn_since.items() if t in alive}
             self._worn_until = {t: u for t, u in self._worn_until.items() if u > now}
 
