@@ -6695,6 +6695,7 @@ YT_DEFAULT_CONFIG = {
     # 키운 구역을 하나 더 두고, 사람이 있으면 같은 사람 진입 이벤트(reason driver_alighting_zone)로 알람합니다
     # (머무름·제자리 빼기 기준도 같음). 0이면 끔. 현장 보정 전 처음 값이고, 사람 진입(yt_zone_person) 설정에 적습니다.
     "driver_zone_ratio": 1.0,
+    "driver_zone_len_ratio": 1.5,   # 하차 구역을 헤드 앞뒤로 헤드 길이의 이만큼씩 더 넓힘(0 = 예전처럼 헤드 옆만)
     # 작업 차선 ROI(초록, 카메라 roi_poly_norm)가 있으면 그 안에 중심이 있는 YT만 감시합니다. 없으면 화면 전체입니다.
     # Backreach와 같은 카메라면 Backreach 다각형 ROI를 같이 씁니다.
     "use_roi": True,
@@ -7939,7 +7940,10 @@ class YTZonePersonDetector(_YTDetectorBase):
 
     def driver_zones(self, snapshot, zones):
         """운전자 하차 구역(driver_zone_ratio): 위험구역(zones = danger_zones)이 켜진 동안, 헤드를 본 감시 중 YT마다
-        헤드 상자를 x축 양쪽으로 헤드 폭 × driver_zone_ratio씩 키운 구역 (YT 상태 + hds_kind "driver", [x1, y1, x2, y2]).
+        헤드 상자를 x축 양쪽으로 헤드 폭 × driver_zone_ratio씩, y축 앞뒤로 헤드 길이 × driver_zone_len_ratio씩 키운 구역
+        (YT 상태 + hds_kind "driver", [x1, y1, x2, y2]). 앞뒤 1.5배(12/02 사용자 결정): 감시 중인 YT의 헤드 자리는 고정이라
+        다시 세는 기준(샤시 길이의 depart_move_ratio) 미만으로 움직이면 어긋나는데, 좌우 띠만으로는 실제 헤드 옆이 비어
+        운전자 하차를 놓쳤습니다(12/02 11:00:32, 52px 전진).
         PLC 낙하 위치 방식이면 낙하 바닥면 F가 샤시에 걸린 YT만(옆 차선에 세워 둔 YT 빼기), 아니면 위험구역이 켜진 YT만 봅니다.
         shortcut: 진행 방향을 따지지 않아 조수석 쪽 사람도 하차로 봅니다(11/30 사용자 결정). x축이라 세로 차선 카메라용입니다."""
         ratio = float(self.config["driver_zone_ratio"])
@@ -7953,8 +7957,8 @@ class YTZonePersonDetector(_YTDetectorBase):
             if unit["chassis_source"] == "chassis_only":
                 continue   # 헤드를 못 본 YT(헤드 상자 = 샤시 상자)
             x1, y1, x2, y2 = unit["head_box"]
-            grow = (x2 - x1) * ratio
-            out.append((dict(unit, hds_kind="driver"), [x1 - grow, y1, x2 + grow, y2]))
+            grow, grow_len = (x2 - x1) * ratio, (y2 - y1) * float(self.config["driver_zone_len_ratio"])
+            out.append((dict(unit, hds_kind="driver"), [x1 - grow, y1 - grow_len, x2 + grow, y2 + grow_len]))
         return out
 
     def zone_shapes(self, snapshot):
