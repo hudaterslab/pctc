@@ -1449,7 +1449,7 @@ def receiver_event_off_hours(cctv_id, event_name, when):
 # 방송은 같은 카메라의 speaker_enable이 true일 때만 합니다(기본값 false, 마법사가 false로 적음).
 # 주소와 음성을 적어 둔 채로 speaker_enable만 바꿔 방송을 켜고 끕니다(cameras.json만 고치면 앱을 다시 켜지 않아도 됨).
 # 언제 내나:
-#   - 콘 NG·해측·YT 헤드압착·안전모·조끼 미착용(SITE_SOUND_DETECT_EVENTS): 판정 순간. 관제 전송·회선과 상관없이 현장에 바로 알립니다.
+#   - 콘 NG·해측·YT 헤드압착·YT 사람 진입(12/02)·안전모·조끼 미착용(SITE_SOUND_DETECT_EVENTS): 판정 순간. 관제 전송·회선과 상관없이 현장에 바로 알립니다.
 #     PCTC는 이벤트마다 스피커가 달라(콘 = 육측, 해측 = 해측, 헤드압착 = 헤드압착 스피커) 그 이벤트 카메라에 그 스피커를 적습니다.
 #   - 과속: 사진이 관제로 전송됐을 때. 관제로 안 가는 과속(차량 상자 없음, 차량번호 없음, 같은 번호 중복,
 #     꺼짐 시간대 receiver_event_off_hours, 전송 실패)은 방송하지 않습니다.
@@ -1471,7 +1471,8 @@ SITE_SOUND_GATHER_SEC = 0.5     # 첫 방송이 PPE뿐이면 이만큼 기다려
 SITE_SOUND_MAX_WAIT_SEC = 60.0  # 앞 방송을 이보다 오래 기다린 방송은 늦은 알람이라 내지 않습니다
 SITE_SOUND_LOCK = threading.Lock()
 # 판정 순간에 방송하는 이벤트. 안전모·조끼 미착용은 육측 스피커로 안내합니다(12/01).
-SITE_SOUND_DETECT_EVENTS = (CONE_NG_EVENT, SEASIDE_PERSON_EVENT, YT_HEAD_CRUSH_EVENT, NO_HELMET_EVENT, NO_VEST_EVENT,
+SITE_SOUND_DETECT_EVENTS = (CONE_NG_EVENT, SEASIDE_PERSON_EVENT, YT_HEAD_CRUSH_EVENT, YT_ZONE_PERSON_EVENT, NO_HELMET_EVENT,
+                            NO_VEST_EVENT,
                             EARLY_DEPART_EVENT)
 # 이벤트별 음성(12/01): 한 카메라에 콘 NG와 작업중 트럭출발을 같이 켜면 음성을 나눠야 해서, 카메라 설정 sound_by_event
 # {"이벤트": "음성 파일"}에 적은 이벤트는 그 음성을 냅니다(적지 않은 이벤트는 sound). {str(cctv_id): {이벤트: 절대 경로}}
