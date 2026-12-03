@@ -4660,9 +4660,13 @@ def format_ai_fps_log(cam):
 # 클래스 이름은 topdown 표(TOPDOWN_CLASS_NAMES)입니다.
 YT_DEFAULT_CONFIG = {
     # 양하 감시 시작: YT 헤드나 빈·반 샤시가 이 시간 동안 서 있으면 감시합니다(빈 샤시가 없어도 됨, 11/28).
-    # 2호기 226 시험 설정은 3초지만, 3초면 226 재생(이벤트 구간 230개)에서 헤드압착이 0 → 14~16건으로 늘어 기본은 5초로 둡니다
-    # (12/03 사용자 결정: 원인 분석 뒤 다시 정함).
-    "arm_stop_sec": 5.0,
+    # 12/03 5초 → 3초(2호기 226 시험 설정, 사용자 결정). 아래 arm_reseen_sec와 함께 씁니다.
+    "arm_stop_sec": 3.0,
+    # 감시를 켜려면 정차를 시작하고 이 시간(초) 뒤에 헤드나 빈·반 샤시를 다시 봐야 합니다(12/03).
+    # YT가 굴러 들어오는 동안 한 대가 유닛 여러 개로 갈리고, 지나간 자리 유닛이 정차 첫 순간에 본 헤드를 기억한 채 감시를
+    # 켜면 헤드압착 오탐이 납니다. 감시 시작 3초만 쓰면 226 재생(이벤트 구간 230개)에서 헤드압착이 0 → 14건(모두 오탐)이었고,
+    # 이 값 2초를 함께 쓰면 0건(사람 진입 343 → 344건)이었습니다. 5초 시절에는 release_sec 3초 때문에 저절로 이렇게 동작했습니다.
+    "arm_reseen_sec": 2.0,
     # 샤시 길이 대비 이 비율보다 많이 움직이면 정지 시간을 처음부터 다시 잽니다.
     "stop_move_ratio": 0.05,
     # 감시 중에는 컨테이너가 헤드를 일부 가려 박스가 흔들리므로, 이 비율 넘게 움직여야 출발로 봅니다.
@@ -5176,8 +5180,10 @@ class _YTUnit:
             return
         # 정차 시간이 찬 순간 헤드나 빈·반 샤시 중 하나를 release_sec(3초) 안에 봤으면 켭니다(빈 샤시가 없어도 됨, 11/28:
         # 226은 빈·반 샤시를 20%만 잡음). 짐 실은 YT도 켜지지만 스프레더에 매달린 컨테이너가 없으면 알람할 것이 없습니다.
+        # 본 시각은 정차 시작 + arm_reseen_sec 뒤여야 합니다(정차 첫 순간에만 본 지나간 자리 유닛 막기, 12/03).
+        reseen_from = self.stop_since + float(cfg.get("arm_reseen_sec", 0.0))
         seen = [f"{what} {t - at:.1f}초 전" for what, at in (("헤드", self.head_seen), ("빈·반 샤시", self.empty_seen))
-                if at is not None and at >= self.stop_since and t - at <= cfg["release_sec"]]
+                if at is not None and at >= reseen_from and t - at <= cfg["release_sec"]]
         if t - self.stop_since < cfg["arm_stop_sec"]:
             return
         if seen:
@@ -5191,7 +5197,8 @@ class _YTUnit:
             # 정차 시간이 찼는데 못 켠 이유를 이번 정차에 한 번만 남깁니다(조건이 채워지면 그때 켜짐).
             self.waited = True
             logger.info(f"[YT] {self.name} YT{self.uid} 정차 {t - self.stop_since:.1f}초가 찼는데 감시를 못 켬: "
-                        f"헤드·빈 샤시를 {cfg['release_sec']:g}초 안에 못 봄")
+                        f"정차 {float(cfg.get('arm_reseen_sec', 0.0)):g}초 뒤에 헤드·빈 샤시를 "
+                        f"{cfg['release_sec']:g}초 안에 못 봄")
 
     def load_area(self, cfg):
         margin = cfg["load_margin_ratio"] * self.length
