@@ -111,7 +111,7 @@ HELMET_CLASS_NAMES = ("helmet", "no_helmet")
 # (작업 폴더 dataset_platform/dhkim/261129_vest_dhkim). 조끼 미착용은 vest만 씁니다.
 VEST_MODEL = "VEST"
 VEST_CLASS_NAMES = ("helmet", "head", "person", "vest", "lowerbody")
-# YT·해측 이벤트 tid = 이 값 + topdown 추적 번호(과속 1,000,000+·콘 900,000+와 겹치지 않게).
+# YT·해측 이벤트 tid = 이 값 + topdown 추적 번호(콘 900,000+와 겹치지 않게).
 TOPDOWN_TID_BASE = 3_000_000
 # 개인정보 블러용으로 topdown 클래스 번호를 메인 모델 번호로 바꿉니다(사람=얼굴 블러, 차량·YT=번호판 블러).
 TOPDOWN_PRIVACY_CLASS = {TOPDOWN_CLASS_NAMES.index(name): main_id for name, main_id in (
@@ -1061,7 +1061,7 @@ def receiver_response_ok(response):
         return False
 
 
-# cameras.json 카메라별 receiver_event_status {이벤트 이름: false}로 사람이 끈 이벤트: 판정·녹화·번호판 읽기는 그대로 하고
+# cameras.json 카메라별 receiver_event_status {이벤트 이름: false}로 사람이 끈 이벤트: 판정·녹화는 그대로 하고
 # 관제 전송(사진·영상)만 막습니다. 관제가 헬스체크 activeSettings(eventStatus)로 끈 이벤트는 반대로 현장 알람(스피커·CPS
 # 캐빈)만 끄고 판정·저장·관제 전송은 합니다(receiver_alarm_off, 11/30 사용자 결정. 11/26에는 관제 전송만 막았음).
 # {str(cctv_id): {이벤트 이름: bool}} — Camera가 설정을 읽을 때마다 채웁니다.
@@ -1080,7 +1080,7 @@ def receiver_event_send_allowed(cctv_id, event_name):
 
 
 # cameras.json 카메라별 receiver_event_off_hours {이벤트 이름: ["17:30", "08:00"]}(시작, 끝): 이 시간대에 난 이벤트는
-# 판정·녹화·번호판 읽기는 그대로 하고 관제 전송(사진·영상)만 막습니다. 시작 시각부터 끝 시각 직전까지이고, 시작이 끝보다
+# 판정·녹화는 그대로 하고 관제 전송(사진·영상)만 막습니다. 시작 시각부터 끝 시각 직전까지이고, 시작이 끝보다
 # 늦으면 자정을 넘깁니다(17:30~다음 날 08:00). 보내는 시각이 아니라 이벤트 시각(KST)으로 봅니다. 이 값이 없는 이벤트는
 # 항상 보냅니다. 마법사는 RECEIVER_OFF_HOURS_DEFAULT에 있는 이벤트를 고른 카메라에 그 기본값을 적습니다(지금은 없음).
 RECEIVER_OFF_HOURS_DEFAULT = {}
@@ -7036,13 +7036,13 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
     return configs
 
 
-# 카메라 여러 대를 한 묶음(크레인 하나)으로 판정하는 이벤트: {이벤트: (마법사 표시 이름, 묶음 영상 칸 수)}.
-# 묶음은 event_config.<이벤트>.groups {"묶음 이름": [카메라 키(IP), ...]}에 저장합니다. 다른 이벤트는 카메라마다 판정합니다.
 # 마법사 이벤트 메뉴(번호 = 순서): {이벤트: 표시 이름}. 안전모·조끼 카메라 묶음은 system_config.json
 # event_config.no_helmet.groups(PpeGroup)에 손으로 적습니다.
 WIZARD_EVENT_MENU = {CONE_NG_EVENT: "콘 미제거 출차", YT_HEAD_CRUSH_EVENT: "YT 헤드압착", YT_ZONE_PERSON_EVENT: "YT 위험구역 사람 진입",
                      SEASIDE_PERSON_EVENT: "해측 추락 방지", EARLY_DEPART_EVENT: "작업중 트럭출발 감지",
                      NO_HELMET_EVENT: "안전모 미착용", NO_VEST_EVENT: "안전조끼 미착용"}
+# 카메라 여러 대를 한 묶음(크레인 하나)으로 판정하는 이벤트: {이벤트: (마법사 표시 이름, 묶음 영상 칸 수)}.
+# 묶음은 event_config.<이벤트>.groups {"묶음 이름": [카메라 키(IP), ...]}에 저장합니다. 다른 이벤트는 카메라마다 판정합니다.
 GROUP_EVENTS = {CONE_NG_EVENT: ("콘 미제거 출차", 4), SEASIDE_PERSON_EVENT: ("해측 추락 방지", 4),
                 EARLY_DEPART_EVENT: ("작업중 트럭출발 감지", 4)}
 
@@ -7984,7 +7984,7 @@ class Camera:
                             f"max_fps={self.reader.max_fps or '-'} width={self.reader.source_max_width}")
             self._load_roi_conf(new_conf)
             self._rebuild_handlers()
-    
+
             logger.info(
                 f" [CAM:{self.ip}] 무중단 설정 리로드 완료: "
                 f"{old_events} -> {self.events}"
@@ -8016,8 +8016,6 @@ class Camera:
                 handler.roi_poly = np.empty((0, 2), dtype=np.int32)
             handler.roi_lines = roi_lines or []
 
-    # ------------------------------------------------------------------
-    # ------------------------------------------------------------------
 
 
     def _reader_spec(self):
@@ -8039,7 +8037,7 @@ class Camera:
         idle_infer_fps(해측 설정, 없으면 3, 0 = 줄이지 않음)장만 추론하고 그 사이는 직전 검출을 다시 씁니다
         (화면·추적은 계속). 이름은 예전 Backreach 때 붙인 그대로입니다. YT가 멈춰 5초를 기다리는 동안은 초당 3장으로
         YT를 충분히 찾고, 감시가 시작되면 객체·5초 이탈·사람 진입을 놓치지 않게 매 프레임 추론합니다.
-        1280 모델이 NPU를 많이 써서, 감시 OFF인 동안 아낀 NPU를 콘 카메라가 씁니다.
+        1280 모델이 NPU를 많이 써서, 감시할 것이 없는 동안 아낀 NPU를 콘 카메라가 씁니다.
         해측 추락 방지는 위험 구역 근처(near_zone_m)에 사람이 보이는 동안 매 프레임 추론합니다.
         안전모 카메라는 늘 매 프레임 추론합니다(머리는 작고 몇 초 이어져야 판정이라 줄이면 놓침)."""
         now = time.monotonic() if now is None else now
@@ -8333,7 +8331,7 @@ class Camera:
         newly_triggered_events = []
 
         for ename, handler in self.handlers.items():
-            # 설정에서 관제 전송을 끈 이벤트(receiver_event_status false)도 판정·녹화·번호판 읽기는 그대로 합니다.
+            # 설정에서 관제 전송을 끈 이벤트(receiver_event_status false)도 판정·녹화는 그대로 합니다.
             # 관제 전송(사진·영상)만 _send_receiver_file이 막습니다.
             # 1. 이벤트 핸들러에 전달할 인자 세팅
             handler_tracks, handler_track_map = t_main, track_map_main
