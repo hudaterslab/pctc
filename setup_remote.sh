@@ -10,7 +10,7 @@
 #   1. xrdp 제거: 실제 화면과 다른 세션을 따로 만들어, GUI 프로그램 화면과 어긋나고 VNC 화면 공유와 겹칩니다.
 #   2. 자동 로그인(SDDM): 모니터 없이도 실제 화면(:0)이 떠서 GUI 프로그램과 VNC가 동작합니다.
 #   3. Tailscale 설치·로그인: 원격 접속용 사설망(100.x 주소).
-#   4. 절전·화면 꺼짐 막기, 모니터가 없으면 화면을 1920x1080으로(그대로 두면 1024x768로 떠서 GUI가 잘림).
+#   4. 절전·화면 꺼짐·화면보호기 막기, 모니터가 없으면 화면을 1920x1080으로(그대로 두면 1024x768로 떠서 GUI가 잘림).
 #   5. VNC(x11vnc): 실제 화면 :0을 5900번으로 공유하는 시스템 서비스(remote-x11vnc.service).
 #      로그인 시작 프로그램이 아니라 서비스라서 부팅 때 켜지고, 죽으면 3초 뒤 다시 켭니다.
 #      기본은 Tailscale 주소에만 엽니다(1분 안에 주소를 못 찾으면 모든 네트워크).
@@ -165,7 +165,22 @@ Name=Set VNC Resolution
 Exec=$BIN_DIR/set-vnc-resolution
 Terminal=false
 EOF
-echo "-> 절전 끔, 로그인 때 화면 꺼짐 끄기·화면 크기($VNC_RESOLUTION, 모니터 없을 때) 등록"
+
+# LXQt가 로그인 때 xscreensaver를 따로 띄우는데, 위 스크립트의 -exit보다 늦게 뜨면 화면보호기가 그대로 돈다(12/03 1호기).
+# 그래서 자동 시작을 숨기고, 누가 띄워도 동작하지 않게 mode off로 두고, LXQt 유휴 감시도 끈다.
+if [ -f /etc/xdg/autostart/lxqt-xscreensaver-autostart.desktop ]; then
+    cp /etc/xdg/autostart/lxqt-xscreensaver-autostart.desktop "$AUTOSTART_DIR/"
+    echo "Hidden=true" >> "$AUTOSTART_DIR/lxqt-xscreensaver-autostart.desktop"
+fi
+printf 'mode:\t\toff\nlock:\t\tFalse\n' > "$USER_HOME/.xscreensaver"
+PM_CONF="$USER_HOME/.config/lxqt/lxqt-powermanagement.conf"
+if [ -f "$PM_CONF" ]; then
+    sed -i 's/^enableIdlenessWatcher=true/enableIdlenessWatcher=false/' "$PM_CONF"
+else
+    mkdir -p "$(dirname "$PM_CONF")"
+    printf '[General]\nenableIdlenessWatcher=false\n' > "$PM_CONF"
+fi
+echo "-> 절전 끔, 화면보호기(xscreensaver) 끔, 로그인 때 화면 꺼짐 끄기·화면 크기($VNC_RESOLUTION, 모니터 없을 때) 등록"
 
 echo "-----------------------------------------------------"
 echo " 6. VNC 비밀번호"
