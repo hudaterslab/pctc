@@ -3,6 +3,7 @@
 #   bash download.sh : 허깅페이스 HudatersU/port의 모델(.dxnn, .onnx)을 이 폴더(multi_event_port.py 옆)에 받습니다.
 # 공개 저장소라 로그인은 필요 없습니다. 받을 목록과 sha256은 허깅페이스에서 읽으므로, 모델을 바꿔 올려도 이 파일은 그대로 씁니다.
 # 이미 같은 파일(sha256 같음)이 있으면 건너뛰고, 내용이 다르면 허깅페이스 것으로 바꿉니다.
+# 이 저장소는 PCTC 전용입니다(12/03). HJIT 과속·번호판 읽기 모델(SKIP_MODELS)은 받지 않습니다.
 #   HF_REPO=다른/저장소 HF_REVISION=브랜치 bash download.sh : 다른 저장소·브랜치에서 받습니다.
 
 set -u
@@ -31,8 +32,12 @@ if ! LISTING=$(curl -fsSL --retry 3 --connect-timeout 20 "$API_URL"); then
 fi
 MODELS=$(printf '%s' "$LISTING" | python3 -c '
 import json, sys
+# HJIT 과속(speeding)과 과속 번호판 읽기(펴기·OCR) 모델: PCTC 앱은 쓰지 않습니다. 사진 번호판 가리기는 plate.dxnn을 씁니다.
+SKIP_MODELS = {"speeding.dxnn", "pose_plate.onnx", "plate_ocr.onnx", "plate_rec_flat_64x320.onnx"}
 for f in json.load(sys.stdin):
     lfs = f.get("lfs") or {}
+    if f["path"] in SKIP_MODELS:
+        continue
     if f.get("type") == "file" and lfs.get("oid") and f["path"].endswith((".dxnn", ".onnx")):
         print(f["path"], lfs["oid"], lfs["size"])
 ')

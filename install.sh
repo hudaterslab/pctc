@@ -413,7 +413,8 @@ except Exception as exc:
 
 missing = []
 for key, value in sorted((cfg.get("models") or {}).items()):
-    if not value:
+    # MAIN_V2(speeding.dxnn)는 HJIT 과속 모델이라 PCTC 앱은 쓰지 않습니다(예전 설정에 남아 있어도 건너뜀, 12/03).
+    if not value or key == "MAIN_V2":
         continue
     path = value if os.path.isabs(value) else os.path.join(project_dir, value)
     if not os.path.exists(path):
