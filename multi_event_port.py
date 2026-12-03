@@ -307,7 +307,7 @@ def load_system_config():
             # 합쳐 trigger_total_sec가 되면 냅니다(사이가 max_gap_sec 안이면 같은 구간). 머리 위쪽 끝이 화면 위 ignore_top_ratio 안인 사람은 보지 않습니다.
             # 차량(한진 normalvehicle·trunklinetruck) 상자 안에 머리가 있고 발이 상자 위에서 in_vehicle_foot_ratio 안이면
             # 운전석 안 사람으로 보고 그 사람(추적 번호)을 더 보지 않습니다(11/29 220 YT 운전자 오탐).
-            # 색 판정(12/01, 기본 끔): helmet_color_min_height_ratio가 0보다 크면, 상자 높이가 화면 높이의 그 비율 이상인 사람은
+            # 색 판정(12/01, 12/03부터 기본 켬 0.075): helmet_color_min_height_ratio가 0보다 크면, 상자 높이가 화면 높이의 그 비율 이상인 사람은
             # 안전모 모델이 머리를 못 찾았을 때(안전모도 맨머리도 없음) 사람 상자 맨 위(위 12%, 가운데 40%)의 안전모 색
             # (helmet_color_hsv [H 최소, H 최대, S 최소, S 최대, V 최소]: 흰·노랑·주황·파랑) 화소 비율을 봅니다.
             # helmet_color_min_ratio 이상이면 쓴 것, 아니면 미착용으로 셉니다(맨머리를 본 것이 아니라 안전모를 못 본 것).
@@ -6532,7 +6532,7 @@ class NoHelmetDetector(BaseEventDetector):
         }
 
     def _match(self, p_tid, box):
-        """이 사람에 겹침 0.5 이상인 미착용 머리가 있으면 그것, 없으면 색 판정(_match_color, 기본 끔). 없으면 None."""
+        """이 사람에 겹침 0.5 이상인 미착용 머리가 있으면 그것, 없으면 색 판정(_match_color, 12/03부터 기본 켬). 없으면 None."""
         px1, py1, px2, py2 = box
         best, best_ioa = self._head_on_person(self._heads, box)
         if best is None or best_ioa < 0.5:
