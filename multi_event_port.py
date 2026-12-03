@@ -7037,7 +7037,7 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
 
 
 # 마법사 이벤트 메뉴(번호 = 순서): {이벤트: 표시 이름}. 안전모·조끼 카메라 묶음은 system_config.json
-# event_config.no_helmet.groups(PpeGroup)에 손으로 적습니다.
+# event_config.no_helmet.groups와 no_vest.groups(PpeGroup, 이벤트마다 따로 읽음)에 같은 묶음을 손으로 적습니다.
 WIZARD_EVENT_MENU = {CONE_NG_EVENT: "콘 미제거 출차", YT_HEAD_CRUSH_EVENT: "YT 헤드압착", YT_ZONE_PERSON_EVENT: "YT 위험구역 사람 진입",
                      SEASIDE_PERSON_EVENT: "해측 추락 방지", EARLY_DEPART_EVENT: "작업중 트럭출발 감지",
                      NO_HELMET_EVENT: "안전모 미착용", NO_VEST_EVENT: "안전조끼 미착용"}
