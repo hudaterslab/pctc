@@ -8094,7 +8094,9 @@ class Camera:
 
                 fcx = fx1 + (fw / 2.0)
                 fcy = fy1 + (fh / 2.0)
-                is_valid_face = False
+                # 사람 상자가 없으면(콘 NG·트럭출발만 켠 카메라의 ROI 사진, 사람을 넘기지 않은 이벤트 사진) 찾은 얼굴을
+                # 모두 가립니다. 전에는 하나도 안 가렸습니다(12/03). 사람 상자가 있으면 그 둘레 얼굴만 가립니다(오검출 줄이기).
+                is_valid_face = not person_boxes
 
                 matched_person_tid = -1
                 for p in person_boxes:
