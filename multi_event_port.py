@@ -6731,6 +6731,30 @@ EVENT_REGISTRY = {
     EARLY_DEPART_EVENT: EarlyDepartDetector,
 }
 
+
+def drop_unknown_events(conf, label):
+    """cameras.json 카메라 설정의 events에서 이 앱에 없는 이벤트를 빼고 경고합니다(conf를 그 자리에서 고침).
+    단말의 옛 설정에 남은 speeding·backreach(12/03 HJIT 저장소로 옮김)가 남아 있으면 지금까지는 조용히 건너뛰어,
+    과속만 적힌 카메라가 판정 없이 영상만 받았습니다. 뺀 이름 목록을 돌려줍니다."""
+    if not isinstance(conf, dict):
+        return []
+    events = conf.get("events") or []
+    unknown = [name for name in events if name not in EVENT_REGISTRY]
+    if unknown:
+        conf["events"] = [name for name in events if name in EVENT_REGISTRY]
+        logger.warning(f"[CONFIG] {label}: 이 앱에 없는 이벤트 {unknown}를 뺍니다(과속·Backreach는 HJIT 저장소). "
+                       f"남은 이벤트: {', '.join(conf['events']) or '없음(이 카메라는 돌리지 않음)'}")
+    return unknown
+
+
+def receiver_url_warning(url):
+    """관제 주소가 PCTC 관제 주소 형태(/pctc/)가 아니면 경고 문장, 맞으면 None. 옛 설정에 HJIT 주소가 남아 있으면
+    이벤트가 HJIT 관제로 가므로 시작할 때 알립니다(12/03)."""
+    if "/pctc/" in str(url or ""):
+        return None
+    return (f"[RECEIVER] 관제 주소가 PCTC 주소 형태(/pctc/)가 아닙니다: {url or '(비어 있음)'}. 예전 HJIT 설정이 남았으면 "
+            f"마법사나 system_config.json receiver.base_url을 고치세요(기본값 {RECEIVER_DEFAULT_URL}).")
+
 # ==========================================
 # [9] 터미널 마법사 및 설정 UI
 # ==========================================
@@ -9513,6 +9537,7 @@ def main():
     for i, rtsp in enumerate(rtsp_list):
         ip = extract_ip(rtsp)
         conf = camera_configs.get(ip)
+        drop_unknown_events(conf, f"cameras.json {ip}")
 
         if not conf or not conf.get('events'):
             continue
@@ -9545,6 +9570,9 @@ def main():
     log_disk_health([("event_root", EVENT_ROOT_DIR), ("log_dir", LOG_DIR)])
     logger.info(f"[RECEIVER] enabled={receiver_send_enabled()} craneId={crane_id} "
                 f"cctvIds={SYS_CFG['receiver']['cctv_ids']}")
+    url_warning = receiver_url_warning(SYS_CFG["receiver"]["base_url"])
+    if url_warning:
+        logger.warning(url_warning)
     plc_cps = PlcCpsPoller(SYS_CFG["plc_cps"])
     health_daemon = HealthCheckDaemon(
         crane_id,
@@ -9716,6 +9744,8 @@ def main():
                     try:
                         with open(config_file, 'r', encoding='utf-8') as f:
                             new_configs = json.load(f)
+                        for ip_key, new_conf in new_configs.items():
+                            drop_unknown_events(new_conf, f"cameras.json {ip_key}")
                         # 새로 추가된 이벤트(콘 NG·YT·해측·안전모·조끼)가 쓰는 모델을 먼저 올립니다.
                         load_event_models({evt for conf in new_configs.values() if isinstance(conf, dict)
                                            for evt in conf.get('events', [])})
