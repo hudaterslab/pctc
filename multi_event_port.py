@@ -1,96 +1,6 @@
 import os
 import sys
 
-# ==========================================
-# [0] 레이더 MSE SDK 워커 (자식 프로세스 진입점)
-# ==========================================
-# UMRR-11 Type 132 SDK는 Python 종료 API가 없어 자식 프로세스가 소켓/스레드를 독점합니다.
-# MseRadarHub는 이 파일을 RADAR_MSE_WORKER_FLAG와 레이더 client_id들로 다시 실행하고, 아래 분기에서 바로 워커로
-# 들어가므로 OpenCV/DeepX 로드, 설정 파일 쓰기 같은 엔진 초기화를 거치지 않습니다(표준 라이브러리만 사용).
-# 레이더가 여러 대면 SDK routing_table.json에 client로 하나씩 적고, 워커 하나가 모두 받습니다.
-MSE_CLIENT_ID = 344113  # routing_table.json을 못 읽을 때 쓰는 기본 레이더
-MSE_INTERFACE_NAME = 'umrr11_t132_mse'
-MSE_PREFIX = 'HAI_MSE '
-MSE_MAX_LINE = 262144
-RADAR_MSE_WORKER_FLAG = '--radar-mse-worker'
-
-
-def mse_client_ids(smart_access_config_path):
-    """SDK 설정(smart_access_config.json)의 config_path에 있는 routing_table.json에서 MSE 레이더 client_id 목록을 읽습니다.
-    못 읽거나 없으면 [MSE_CLIENT_ID]."""
-    import json
-    try:
-        with open(smart_access_config_path, encoding='utf-8') as f:
-            cfg_dir = json.load(f).get('config_path') or os.path.dirname(os.path.abspath(smart_access_config_path))
-        with open(os.path.join(cfg_dir, 'routing_table.json'), encoding='utf-8') as f:
-            clients = json.load(f).get('clients') or []
-        ids = [int(c['client_id']) for c in clients
-               if c.get('user_interface_name', MSE_INTERFACE_NAME) == MSE_INTERFACE_NAME and 'client_id' in c]
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        ids = []
-    return list(dict.fromkeys(ids)) or [MSE_CLIENT_ID]
-
-
-def mse_object_record(data, client_id, client_ids):
-    header = data.GetGenericPortHeader()
-    if (client_id not in client_ids or header.GetPortId() != 67
-            or header.GetPortVersionMajor() != 4 or header.GetPortVersionMinor() != 0):
-        raise ValueError('unexpected MSE object port version')
-    objects = [dict(id=int(row.GetObjectID()), status=int(row.GetStatus()),
-                    x_m=float(row.GetxPos()), y_m=float(row.GetyPos()), z_m=float(row.GetzPos()),
-                    speed_mps=float(row.GetSpeedAbsolute()), heading_rad=float(row.GetHeading()),
-                    quality=float(row.GetQuality())) for row in data.GetObjectList()]
-    return {'kind': 'objects', 'client_id': int(client_id),
-            'timestamp_us': int(header.GetTimestamp()), 'objects': objects}
-
-
-def run_mse_worker(client_ids):
-    import fcntl
-    import json
-    import signal
-    import threading
-    import time
-    import smart_access_binding as smart
-    import umrr11_t132_mse_v1_1_1_binding as mse
-
-    # SDK has no Python shutdown API. This child exclusively owns its sockets/threads.
-    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
-    signal.signal(signal.SIGINT, lambda *_: os._exit(0))
-    lock = open('/tmp/hai-radar-mse.lock', 'a')
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    output_lock = threading.Lock()
-
-    def emit(record):
-        with output_lock:
-            print(MSE_PREFIX + json.dumps(record, allow_nan=False), flush=True)
-
-    def receive(data, client_id):
-        try:
-            emit(mse_object_record(data, client_id, client_ids))
-        except Exception as error:
-            emit({'kind': 'error', 'message': str(error)})
-
-    service = smart.CommunicationServicesIface.Get()
-    if not service.Init():
-        raise RuntimeError('Smart Access initialization failed')
-    stream = mse.DataStreamServiceIface.Get()
-    for client_id in client_ids:
-        status = stream.RegisterComObjectListPortReceiveCallback(client_id, receive)
-        if status != smart.ErrorCode.ERROR_CODE_OK:
-            raise RuntimeError(f'MSE callback registration failed for client {client_id}: {status}')
-    emit({'kind': 'ready', 'client_ids': client_ids})
-    while True:
-        time.sleep(1)
-
-
-if __name__ == '__main__' and sys.argv[1:2] == [RADAR_MSE_WORKER_FLAG]:
-    try:
-        run_mse_worker([int(v) for v in sys.argv[2:]] or [MSE_CLIENT_ID])
-    except Exception as error:
-        import json
-        print(MSE_PREFIX + json.dumps({'kind': 'error', 'message': str(error)}), flush=True)
-        os._exit(1)
-
 os.environ["GST_VAAPI_DISPLAY"] = "drm"
 os.environ["GST_VAAPI_DRM_DEVICE"] = "/dev/dri/renderD128"
 os.environ["LIBVA_DRIVER_NAME"] = "iHD"
@@ -149,33 +59,18 @@ EVENT_ROOT_DIR = os.path.join(PROJECT_ROOT, "CCTV_EVENT_ALERT")
 SCREEN_WIDTH = 1280
 SCREEN_HEIGHT = 720
 WATCHDOG_TIMEOUT = 30.0
-# 과속 측정용 PTS 평활 구간(프레임 수). 카메라 PTS의 미세 흔들림을 평균으로 상쇄합니다.
-PTS_SMOOTH_WINDOW = 15
-
-# 과속 카메라 모델(speeding.dxnn, models.MAIN_V2) 클래스 번호입니다. 사람·차량 번호는 다른 모델(topdown·side) 검출을
-# 사진 가리기에 넘길 때도 공통 번호로 씁니다.
-# 6·7번(사람·하반신)은 지금 모델(6클래스)에 없어 이름을 비워 둔 자리입니다. 사람·하반신이 든 8클래스 모델을 넣을 때
-# 이름을 채우고 model_confidences.MAIN_V2에 기준을 적으면 과속 사진의 얼굴 가리기가 다시 됩니다(그 전에는 사람 상자가
-# 없어 과속 사진은 얼굴을 가리지 않습니다).
-SPEEDING_CLASS_NAMES = ("trunklinetruck", "normalvehicle", "container", "reachstacker", "yardtruck", "plate", "", "")
+# 사진 가리기(얼굴·번호판)에 쓰는 공통 사람·차량 번호입니다. topdown·side·한진 모델 검출을 이 번호로 바꿔 넘깁니다.
+# (예전 과속 모델 번호를 그대로 쓴 것이라 번호가 띄엄띄엄입니다.)
 ID_G_TRUCK = 0        # trunklinetruck
 ID_G_CAR = 1          # normalvehicle
-ID_CONTAINER = 2      # container
-ID_REACHSTACKER = 3   # reachstacker
-ID_YARDTRUCK = 4      # yardtruck
-ID_PLATE = 5          # plate(쓰지 않음. 번호판은 plate.dxnn이 원본에서 찾습니다)
 ID_G_PERSON = 6       # person(지금 모델에는 없는 자리)
 ID_PERSON_LOW = 7     # lowerbody(지금 모델에는 없는 자리)
-# 과속 대상 차량: 레이더 점이 이 상자에 붙은 과속만 관제로 보냅니다(야드트럭도 대상, 11/25).
-TARGET_VEHICLES = [ID_G_CAR, ID_G_TRUCK, ID_YARDTRUCK]
-# 과속 대상이 아닌 물체: 레이더 점이 이 상자에 붙으면 과속으로 보지 않습니다(리치스태커는 단속 대상이 아니고,
-# 컨테이너에 붙은 점은 레이더 값이 튄 것). 관제로 보내지 않고 excluded 폴더에 남깁니다(speeding_box_verdict).
-SPEEDING_EXCLUDED_CLASSES = (ID_CONTAINER, ID_REACHSTACKER)
+# 번호판을 가릴 차량 번호
+TARGET_VEHICLES = [ID_G_CAR, ID_G_TRUCK]
 
 # ------------------------------------------------------------
-# 항만 이벤트: 과속(speeding), 콘 미제거 출차(cone_ng), YT 헤드압착(yt_head_crush, yt_zone_person)
+# 항만 이벤트(PCTC): 콘 미제거 출차(cone_ng), YT 헤드압착(yt_head_crush, yt_zone_person), 해측 추락, 안전모·조끼, 작업중 트럭출발
 # ------------------------------------------------------------
-SPEEDING_EVENT = "speeding"
 CONE_NG_EVENT = "cone_ng"
 # YT 헤드압착(협의안 v2 02): 헤드압착 알람과 양하 중 위험구역 사람 진입 알람을 이벤트 둘로 나눴습니다.
 # 쿨다운이 이벤트 이름 단위라서, 하나로 묶으면 사람 알람 때문에 헤드압착 알람이 쿨다운에 막힙니다.
@@ -240,7 +135,7 @@ SIDE_CLASS_NAMES = ("container", "tank", "spreader", "person", "YT_HEADER")
 # container_ocr_detector.dxnn(컨테이너 번호 OCR의 글자 영역) 클래스. 0 BIC 컨테이너 번호, 1 TYPE 크기·형식 코드
 CONTAINER_OCR_DET_CLASS_NAMES = ("BIC", "TYPE")
 # 모델의 클래스 이름(model_confidences에 이름으로 적음). 이름이 빈 칸은 아직 없는 클래스입니다(번호로는 적을 수 있음).
-MODEL_CLASS_NAMES = {"MAIN_V2": SPEEDING_CLASS_NAMES, TOPDOWN_MODEL: TOPDOWN_CLASS_NAMES,
+MODEL_CLASS_NAMES = {TOPDOWN_MODEL: TOPDOWN_CLASS_NAMES,
                      HANJIN_MODEL: HANJIN_CLASS_NAMES, HELMET_MODEL: HELMET_CLASS_NAMES, VEST_MODEL: VEST_CLASS_NAMES,
                      "FACE": ("face",),
                      "PLATE": ("plate",), "SIDE": SIDE_CLASS_NAMES, "CONE": ("cone",),
@@ -293,8 +188,8 @@ def apply_class_confidences(model, model_key):
     logger.info(f"[MODEL] {model_key} 점수 기준: " + ", ".join(
         f"{names.get(k, k)}({k})={v:g}" for k, v in sorted(model.class_conf.items())))
 
-# 관제 receiver(새 API) 이벤트 번호 → 이름. 인천(10~13)과 평택(10, 11, 14, 15)을 합쳤습니다(번호 충돌 없음).
-RECEIVER_EVENT_NAMES = {10: "QC_APRON_HDS", 11: "YT_HEAD_CRUSH", 13: "SPEED_VIOLATION",
+# 관제 receiver(새 API) 이벤트 번호 → 이름(PCTC). 12(Backreach)·13(과속)은 HJIT 번호라 이 저장소에서 뺐습니다.
+RECEIVER_EVENT_NAMES = {10: "QC_APRON_HDS", 11: "YT_HEAD_CRUSH",
                         14: "SEASIDE_DETECT", 15: "CONTAINER_CONE_DETECT", 16: "PPE_DETECT", 17: "EARLY_DEPART"}
 
 # 관제 사이트(마법사 첫 단계에서 고름, receiver.site): {사이트: (표시 이름, 처음 고를 때 주소)}.
@@ -365,39 +260,6 @@ def load_system_config():
             "disk_free_warn_gb": 5.0
         },
         "event_config": {
-            # 과속: 레이더 트랙 기준 판정. 트랙당 1회라 카메라 cooldown은 0입니다.
-            # 번호판은 모자이크하지 않습니다(blur_plate false: 판정 순간 사진·관제 사진 모두). 얼굴은 모자이크합니다.
-            "speeding": {
-                "enabled": True, "cooldown_sec": 0, "api_event_type": 13, "blur_face": True, "blur_plate": False,
-                "speed_limit_kmh": 30.0, "margin_kmh": 5.0,
-                "track_timeout_sec": 1.0,
-                # 재검출: 과속을 낸 레이더 점이 사라진 자리 redetect_guard_m 안에 redetect_guard_sec 안에 새로 잡힌 점은
-                # 같은 점을 레이더가 새 번호로 다시 잡은 것으로 보고 다시 판정하지 않습니다.
-                "redetect_guard_sec": 3.0, "redetect_guard_m": 8.0,
-                # 같은 상자: 과속을 낸 차량 상자에 이 시간(초) 안에 다른 레이더 점의 과속이 또 붙으면 같은 차로 보고 내지 않습니다
-                # (레이더가 차 한 대를 점 둘로 잡은 경우).
-                "same_box_guard_sec": 3.0,
-                # 카메라(레이더)로 다가오는 차만 단속합니다(앞번호판).
-                # 속도를 재는 구간(레이더 거리 m, [가까운 끝, 먼 끝]): 이 구간 안 속도 중앙값으로 판정합니다.
-                # 가까운 끝을 지날 때 판정합니다.
-                "measure_m": [30.0, 80.0],
-                # 측정 구간 안에서 ROI(단속 차로)를 레이더 좌표로 바꾼 다각형(roi_radar_polygon) 안에 이만큼 이상 찍힌
-                # 트랙만 그 카메라 판정 대상입니다. 샘플 수 조건은 이것 하나입니다(레이더 간격 약 0.114초라 10번이면 약 1초).
-                "lane_min_samples": 10,
-                # 레이더 트랙 샘플을 들고 있는 시간(초): 먼 곳에서 잰 속도를 ROI에 들어온 뒤 판정할 때까지 둡니다.
-                "track_keep_sec": 20.0,
-                # 관제(receiver) 과속 사진: 번호판을 읽은 뒤 detectedObjects에 label "speedviolation"·regNo(차량번호, 여러 장
-                # 다수결)·speed(레이더 속도 km/h)를 넣어 보냅니다(관제 요청, 관제가 TOS로 넘김). 상태(확정·불확실 등)와
-                # 상관없이 다수결 번호를 보내고 상태는 plateStatus로 같이 보냅니다. 차량번호가 없으면(번호판을 못 찾음,
-                # api_wait_sec 안에 못 읽음) 관제로 보내지 않고 로그만 남깁니다(사진·영상). 판독은 한 번에 한 건이라
-                # 차가 몰리면 밀리므로 넉넉히 둡니다.
-                "api_wait_sec": 120.0,
-                # 같은 카메라에서 같은 차량번호를 이 시간(초) 안에 이미 보냈으면 다시 보내지 않습니다(0 = 끔). 레이더가 같은 차를
-                # 새 번호로 다시 잡아 몇 초 뒤 이벤트가 또 나는 경우입니다. 같은 차가 한 바퀴 돌아 다시 오는 것은 몇 분 뒤라 보냅니다.
-                "same_plate_guard_sec": 60.0,
-                # 레이더가 보는 범위. ROI 다각형이 없는 카메라(보정값 없음)는 이 범위(와 polygon)로 차로를 정합니다.
-                "zone": {"min_range_m": 0.0, "max_range_m": 200.0, "max_abs_lateral_m": 50.0}
-            },
             # 콘 미제거 출차: 양하 후 착지한 컨테이너에 콘이 달린 채 YT가 출발하면 NG.
             # 원본 1920폭 프레임으로 받습니다(ConeNgDetector.stream_spec, 공통 수신기 FrameReader). 판정은 세션당 1회라 cooldown 0.
             "cone_ng": {
@@ -414,7 +276,6 @@ def load_system_config():
                 # 콘 카메라의 디코더 출력(원본 프레임) 가로 상한(topdown 1280, 그 밖 720). 720폭에서는 콘이 작아 잡히지 않습니다.
                 "source_max_width": 1920,
                 # 콘 카메라가 초당 받는 장수 상한(0 = 제한 없음). 1080p 30fps를 모두 내려받으면 실시간을 못 따라갑니다.
-                # 과속이 함께 있는 카메라는 레이더 연결에 모든 프레임이 필요해 줄이지 않습니다.
                 "source_max_fps": 10.0,
                 # 컨테이너 번호 인식: 착지해 있는 동안 컨테이너가 가장 크게 보인 원본 프레임을 카메라마다 N장 모아 읽습니다.
                 # "LANDED": 착지(정차) 뒤 ocr_landed_delay_sec가 지나면 NG를 기다리지 않고 세션마다 한 번 읽습니다.
@@ -488,9 +349,8 @@ def load_system_config():
                                  "blur_plate": False, "groups": {}, "logic": {},
                                  "source_max_width": 1280, "source_max_fps": 10.0}
         },
-        # NPU 모델 8개. 키는 model_confidences·model_output_formats·model_engine_pool_sizes와 같습니다.
-        # - MAIN_V2(speeding 640x384, SPEEDING_CLASS_NAMES): 과속 카메라의 차량·컨테이너·리치스태커·야드트럭.
-        #   FACE(face): 사진 얼굴 가리기. PLATE(plate): 사진 번호판 가리기·과속 번호판 인식
+        # NPU 모델. 키는 model_confidences·model_output_formats·model_engine_pool_sizes와 같습니다.
+        # - FACE(face): 사진 얼굴 가리기. PLATE(plate): 사진 번호판 가리기(모든 이벤트, 앱 시작 때 항상 올림)
         # - TOPDOWN(topdown 1280x736, 9클래스): YT 헤드압착·사람 진입
         # - SIDE(side 640x384, 5클래스: 0 container, 1 tank, 2 spreader, 3 person, 4 YT_HEADER): 콘 NG의 컨테이너(0·1),
         #   NG 사진 얼굴 가리기용 사람(3). 5클래스 모두 콘 카메라 화면에 그립니다.
@@ -501,7 +361,6 @@ def load_system_config():
         # - HELMET(helmet_260622, PPU, 2클래스: 0 helmet, 1 no_helmet): 안전모 미착용 머리. 안전모 카메라에만 올림
         # side·cone은 raw 출력이어야 합니다(PPU는 장치에서 0.25 미만을 버려 콘 0.01 기준을 못 씀).
         "models": {
-            "MAIN_V2": "speeding.dxnn",
             "FACE": "face.dxnn",
             "PLATE": "plate.dxnn",
             "TOPDOWN": "topdown.dxnn",
@@ -514,18 +373,13 @@ def load_system_config():
         },
         # 모델별·클래스별 점수 기준. 모델마다 {"클래스": 기준}이고, 적지 않은 클래스는 버립니다(모델이 찾아도 쓰지 않음).
         # 클래스는 이름(대소문자 무관, model_class_names) 또는 번호("7")로 적습니다.
-        # - 메인 V2(speeding): 승용차·트럭·야드트럭 0.6, 컨테이너·리치스태커 0.5. plate는 적지 않아 버립니다(번호판은
-        #   plate.dxnn). 사람·하반신(6·7번)은 모델에 들어오면 이름을 채우고 여기에 적습니다.
         # - topdown: 9클래스 모두 0.25(YT 헤드압착·사람 진입이 같이 씀)
         # - side: 컨테이너·탱크 0.25, NG 사진 얼굴 가리기용 사람 0.5, 스프레더·YT_HEADER 0.25(화면 표시만, 판정에는 안 씀)
         # - cone: 콘 0.01
         # - container_ocr_detector: 컨테이너 번호 영역 BIC·TYPE 0.25
         # - PPU 출력 모델(얼굴)은 장치가 약 0.25 아래를 먼저 버려서 그보다 낮은 값은 효과가 없습니다.
-        # 검출한 뒤의 판정 기준은 이벤트 설정에 따로 있습니다(콘 판정 cone_ng.logic container_conf 0.7·cone_conf 0.05,
-        # 번호판 인식 plr.det_conf).
+        # 검출한 뒤의 판정 기준은 이벤트 설정에 따로 있습니다(콘 판정 cone_ng.logic container_conf 0.7·cone_conf 0.05).
         "model_confidences": {
-            "MAIN_V2": {"trunklinetruck": 0.6, "normalvehicle": 0.6, "container": 0.5, "reachstacker": 0.5,
-                        "yardtruck": 0.6},
             "FACE": {"face": 0.35},
             "PLATE": {"plate": 0.1},
             "TOPDOWN": {name: 0.25 for name in TOPDOWN_CLASS_NAMES},
@@ -539,7 +393,6 @@ def load_system_config():
             "CONTAINER_OCR_DET": {"BIC": 0.25, "TYPE": 0.25}
         },
         "model_output_formats": {
-            "MAIN_V2": "yolo",
             "FACE": "ppu",
             "PLATE": "yolo",
             "TOPDOWN": "yolo",
@@ -551,11 +404,10 @@ def load_system_config():
             "CONTAINER_OCR_DET": "yolo"
         },
         # NPU 엔진 수. 엔진 하나는 한 번에 한 장만 처리해(코어 하나), 여러 카메라가 같은 모델을 쓰면 엔진이 많아야 코어
-        # 3개를 나눠 씁니다. 엔진마다 NPU 메모리를 따로 씁니다. 메인 V2(과속)·topdown(YT 카메라 여러 대)·
+        # 3개를 나눠 씁니다. 엔진마다 NPU 메모리를 따로 씁니다. topdown(YT 카메라 여러 대)·
         # side·cone(콘 카메라 여러 대, 모서리 크롭 두 장)은 2개입니다. 엔진이 많을수록 NPU 메모리가 늘고 온도가 빨리 오릅니다.
         # container_ocr_detector는 NG 때 번호 OCR 스레드 하나만 써서 1개입니다.
         "model_engine_pool_sizes": {
-            "MAIN_V2": 2,
             "FACE": 1,
             "PLATE": 1,
             "TOPDOWN": 2,
@@ -576,48 +428,7 @@ def load_system_config():
             "fps_limit": 10.0,
             "gstreamer_latency_ms": 50,
             "gstreamer_protocols": "tcp",
-            "stats_log_interval_sec": 60.0,
-            "max_pts_lag_sec": 5.0
-        },
-        # 이벤트 시 원본 해상도 프레임 확보. ffmpeg 디코딩 백엔드에서만 동작합니다.
-        "fullres_capture": {
-            "enabled": True,
-            "ring_dir": "/dev/shm/hai_accel_ring",
-            # 추출은 카메라마다 한 건씩(약 10~13초)이라, 이벤트가 몰려도 대기 중인 구간이 덮어써지지 않게 넉넉히 둡니다
-            # (세그먼트가 2초씩이라 실제 보관은 ring_sec의 약 2배, 120이면 약 4분·카메라당 약 250MB, /dev/shm 메모리).
-            # 번호판 판독을 기다리는 상한(과속 api_wait_sec)보다 길어야 밀린 이벤트의 원본이 남습니다.
-            "ring_sec": 120,
-            # 과속 재현 묶음(오탐을 같은 입력으로 다시 돌려 보는 용도): 번호판 읽기가 끝난 뒤 clip.ts를 판정 replay_pre_sec 앞
-            # ~ 뽑는 구간 끝 replay_post_sec 뒤로 다시 쓰고, 같은 구간의 레이더 값을 radar.jsonl로 남깁니다(원본은 초당 약 1MB).
-            # 판정기가 레이더 기록을 20초(track_keep_sec)까지 들고 있어 앞 20초면 판정에 쓰인 값이 다 들어갑니다.
-            # replay_pre_sec이 0이면 예전처럼 뽑는 구간만 저장합니다.
-            "replay_pre_sec": 20.0,
-            "replay_post_sec": 5.0,
-            "pre_sec": 3.0,
-            "post_sec": 2.0,
-            "every_n": 1,
-            "events": ["speeding"],
-            "jpeg_quality": 95,
-            "hwaccel": True
-        },
-        # 번호판 인식(PLR). fullres_capture가 뽑은 원본 프레임에서 번호판을 찾고(사진 번호판 가리기와 같은
-        # models.PLATE plate.dxnn 엔진), 번호판을 편 뒤(pose_model, PlateFlattener) 글자는 CPU(ONNX Runtime)로 읽습니다.
-        # dxnn으로 바꾼 PP-OCR은 ONNX보다 정확도가 10% 넘게 낮아 OCR은 CPU만 씁니다.
-        "plr": {
-            "enabled": True,
-            # 상대 경로는 프로젝트 폴더 기준입니다(resolve_model_path).
-            # OCR 모델은 편 번호판으로 학습한 것입니다. 펴지 않은 번호판을 넣으면 정확도가 떨어집니다.
-            "ocr_cpu_model": "plate_ocr.onnx",
-            # 번호판 모서리 4점 모델(CPU ONNX). 이 4점으로 번호판을 폅니다(PlateFlattener).
-            "pose_model": "pose_plate.onnx",
-            "ocr_dict": "plate_dict.txt",
-            "ocr_cpu_threads": 2,
-            # 번호판 인식에 쓸 번호판의 최소 점수. 모델 점수 기준(model_confidences.PLATE, 사진 가리기)보다 높게 씁니다.
-            "det_conf": 0.25,
-            "max_dt_sec": 0.35,
-            "vehicle_margin": 0.3,
-            "plate_padding": 0.5,
-            "compare_csv": "plr_compare.csv"
+            "stats_log_interval_sec": 60.0
         },
         # 컨테이너 번호 OCR(cone_ng NG 때). 번호 영역은 models.CONTAINER_OCR_DET(container_ocr_detector.dxnn, 0 BIC,
         # 1 TYPE, 점수 기준 model_confidences.CONTAINER_OCR_DET)으로 찾고, 글자는 PP-OCR 48x320으로 읽습니다.
@@ -634,22 +445,6 @@ def load_system_config():
             # 번호를 못 읽으면 기다리지 않고 번호 없이 보냅니다(첫 NG는 OCR 모델을 올리느라 몇 초 걸릴 수 있음).
             "api_wait_sec": 3.0
         },
-        # 레이더↔카메라 연결. homography는 레이더 지면 (x, y) → 추론 프레임 픽셀 (u, v), image_size는 그때의 [w, h].
-        # latency_offset_sec = 카메라 지연 - 레이더 지연.
-        "radar_camera": {
-            "latency_offset_sec": 0.0,
-            "homography": None,
-            "image_size": None,
-            "assoc_gate_px": 80,
-            "display_speed": True,
-            "calibration_collect": False,
-            "calibration_dir": "./CCTV_EVENT_ALERT/logs/radar_calib"
-        },
-        # 레이더 여러 대(카메라·레이더 한 쌍씩). 레이더는 SDK routing_table.json에 client로 적고, 카메라는 cameras.json의
-        # radar_client_id로 자기 레이더를 고릅니다(없으면 routing_table의 첫 레이더).
-        # 키는 client_id, 값은 그 레이더에만 덮어쓸 설정: radar_camera(보정값), speeding(event_config.speeding의
-        # zone·measure_m·speed_limit_kmh 등). 예: {"344114": {"radar_camera": {"colocated": {...}}, "speeding": {"zone": {...}}}}
-        "radars": {},
         "BATCH_SIZE": 9,
         "CURRENT_FPS_LOG_INTERVAL_SEC": 60.0,
         # 관제 이벤트 영상: 이벤트 순간 앞·뒤 초(API 담당자 요청 총 1분)
@@ -716,25 +511,6 @@ def polygon_contour(points):
     if not np.isfinite(contour).all() or cv2.contourArea(contour) <= 0:
         return None
     return contour
-
-
-# 과속 카메라 메인 검출에서 화면 넓이의 이 비율을 넘는 박스는 비·적외선 노이즈로 보고 버립니다.
-# 가까이 온 트럭은 화면 절반을 넘으므로(번호판이 가장 커질 때) 0.9로 둡니다.
-SPEEDING_MAX_BOX_AREA_FRAC = 0.9
-
-
-def filter_speed_main_detections(raw_dets, max_area_threshold):
-    """과속 카메라 메인 모델 검출에서 승용차·트럭·야드트럭, 컨테이너·리치스태커, 사람·하반신만 남깁니다(plate는 버림).
-    점수 기준(model_confidences.MAIN_V2
-    클래스별)은 infer가 이미 걸렀습니다."""
-    rows = []
-    for d in raw_dets:
-        # BBox 면적이 max_area_threshold(화면의 SPEEDING_MAX_BOX_AREA_FRAC)를 넘는 거대 객체(비/IR 노이즈 등) 차단
-        if (float(d[2]) - float(d[0])) * (float(d[3]) - float(d[1])) > max_area_threshold:
-            continue
-        if int(d[5]) in (ID_G_PERSON, ID_PERSON_LOW, *TARGET_VEHICLES, *SPEEDING_EXCLUDED_CLASSES):
-            rows.append(d)
-    return detection_array(rows)
 
 
 def resolve_model_path(model_path):
@@ -841,40 +617,6 @@ logger = logging.getLogger("CCTV_SYSTEM")
 logger.setLevel(logging.DEBUG)
 
 
-_SHOWINFO_FILTER = None
-
-
-# showinfo 한 줄: "n: 12 pts: 21756738558 pts_time:241742 ...". pts_time 글자는 유효숫자 6자리로만 찍혀, 프로그램을 켠 지
-# 1만 초(2.8시간)가 넘으면 0.1초, 10만 초(27.8시간)가 넘으면 1초 단위로 뭉개집니다(같은 초의 프레임 시각이 모두 같아져
-# 레이더·차량 상자·원본 사진의 시각 맞춤이 어긋남). 그래서 시각은 정수 pts × 시간 단위로 계산합니다.
-# 시간 단위는 showinfo가 처음에 한 번 찍는 "config in time_base: 1/90000" 줄에서 읽습니다.
-SHOWINFO_TIME_BASE_RE = re.compile(r"Parsed_showinfo.*?config in time_base:\s*(\d+)/(\d+)")
-
-
-def showinfo_time_base(line):
-    """showinfo의 시간 단위 줄이면 그 값(초, 예 1/90000), 아니면 None."""
-    m = SHOWINFO_TIME_BASE_RE.search(line)
-    return int(m.group(1)) / float(m.group(2)) if m and int(m.group(2)) else None
-
-
-def showinfo_seconds(pts, pts_time, time_base):
-    """showinfo 프레임 줄의 시각(초): 정수 pts × 시간 단위. 시간 단위 줄을 못 읽었으면 pts_time 글자를 그대로 씁니다."""
-    return int(pts) * time_base if time_base else float(pts_time)
-
-
-def showinfo_filter():
-    """PTS를 얻는 showinfo 필터. 기본값은 프레임마다 모든 픽셀의 체크섬·평균·표준편차를 계산해
-    1080p 10fps에서 ffmpeg 하나에 CPU 17%를 더 씁니다(2026-10-20 146: 39% → 23%). checksum 옵션(FFmpeg 4.4+)이 있으면 끕니다."""
-    global _SHOWINFO_FILTER
-    if _SHOWINFO_FILTER is None:
-        try:
-            out = subprocess.run(["ffmpeg", "-hide_banner", "-h", "filter=showinfo"],
-                                 capture_output=True, text=True, timeout=10).stdout
-            _SHOWINFO_FILTER = "showinfo=checksum=0" if re.search(r"^\s*checksum\b", out, re.M) else "showinfo"
-        except Exception:
-            _SHOWINFO_FILTER = "showinfo"
-        logger.info(f"[DECODE] PTS 필터: {_SHOWINFO_FILTER}")
-    return _SHOWINFO_FILTER
 formatter = logging.Formatter('%(asctime)s | %(levelname)-7s | [%(funcName)s] %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
 
 log_filename = datetime.datetime.now().strftime("cctv_%Y%m%d.log")
@@ -1349,8 +1091,8 @@ def receiver_event_send_allowed(cctv_id, event_name):
 # cameras.json 카메라별 receiver_event_off_hours {이벤트 이름: ["17:30", "08:00"]}(시작, 끝): 이 시간대에 난 이벤트는
 # 판정·녹화·번호판 읽기는 그대로 하고 관제 전송(사진·영상)만 막습니다. 시작 시각부터 끝 시각 직전까지이고, 시작이 끝보다
 # 늦으면 자정을 넘깁니다(17:30~다음 날 08:00). 보내는 시각이 아니라 이벤트 시각(KST)으로 봅니다. 이 값이 없는 이벤트는
-# 항상 보냅니다. 마법사가 과속을 고른 카메라에 기본값(RECEIVER_OFF_HOURS_DEFAULT)을 적고, 사람이 고칩니다.
-RECEIVER_OFF_HOURS_DEFAULT = {SPEEDING_EVENT: ["17:30", "08:00"]}
+# 항상 보냅니다. 마법사는 RECEIVER_OFF_HOURS_DEFAULT에 있는 이벤트를 고른 카메라에 그 기본값을 적습니다(지금은 없음).
+RECEIVER_OFF_HOURS_DEFAULT = {}
 # {str(cctv_id): {이벤트 이름: (시작 분, 끝 분)}} — Camera가 설정을 읽을 때마다 채웁니다.
 RECEIVER_OFF_HOURS_BY_CAM = {}
 
@@ -1364,7 +1106,7 @@ def _clock_minutes(text):
 
 
 def wizard_receiver_off_hours(events, old_hours):
-    """마법사가 cameras.json에 적을 receiver_event_off_hours: 고른 이벤트 중 기본값이 있는 것(과속)에 기본값을 적고,
+    """마법사가 cameras.json에 적을 receiver_event_off_hours: 고른 이벤트 중 기본값이 있는 것에 기본값을 적고,
     전에 적어 둔 값이 있으면 그 값을 둡니다. 고르지 않은 이벤트 것은 뺍니다."""
     hours = {name: list(value) for name, value in RECEIVER_OFF_HOURS_DEFAULT.items() if name in events}
     if isinstance(old_hours, dict):
@@ -1400,7 +1142,7 @@ def receiver_event_off_hours(cctv_id, event_name, when):
 
 
 # 현장 IP 스피커 방송. cameras.json 카메라별 ip_speaker(스피커 주소, 예 "172.16.45.97")와 sound(경고 음성 파일 이름,
-# 예 "06_speeding.wav". 프로젝트의 sounds 폴더에서 찾습니다. ffmpeg이 읽는 형식이면 wav·mp3·mp4 등 모두, 절대 경로를
+# 예 "03_cone_departure.wav". 프로젝트의 sounds 폴더에서 찾습니다. ffmpeg이 읽는 형식이면 wav·mp3·mp4 등 모두, 절대 경로를
 # 적으면 그 파일)가 둘 다 적혀 있으면 그 스피커로 음성을 한 번 냅니다. 하나라도 "none"(기본값, 마법사가 적음)이면
 # 방송 없이 이벤트만 냅니다.
 # 방송은 같은 카메라의 speaker_enable이 true일 때만 합니다(기본값 false, 마법사가 false로 적음).
@@ -1408,8 +1150,6 @@ def receiver_event_off_hours(cctv_id, event_name, when):
 # 언제 내나:
 #   - 콘 NG·해측·YT 헤드압착·YT 사람 진입(12/02)·안전모·조끼 미착용(SITE_SOUND_DETECT_EVENTS): 판정 순간. 관제 전송·회선과 상관없이 현장에 바로 알립니다.
 #     PCTC는 이벤트마다 스피커가 달라(콘 = 육측, 해측 = 해측, 헤드압착 = 헤드압착 스피커) 그 이벤트 카메라에 그 스피커를 적습니다.
-#   - 과속: 사진이 관제로 전송됐을 때. 관제로 안 가는 과속(차량 상자 없음, 차량번호 없음, 같은 번호 중복,
-#     꺼짐 시간대 receiver_event_off_hours, 전송 실패)은 방송하지 않습니다.
 # shortcut: 음성은 카메라마다 하나라, 한 카메라에 위 이벤트를 둘 이상 켜면 같은 음성이 납니다. 그런 카메라가 생기면 이벤트별 음성으로.
 # 스피커(Inter-M IP-1015HS)에는 계정·교환기 없이 SIP 전화를 직접 걸어(sip:<주소>) 음성을 G.711(PCMU) RTP로 보냅니다.
 # 스피커 SIP 계정을 가려야 하면 ip_speaker를 "97@172.16.45.97"처럼 적습니다.
@@ -1447,9 +1187,9 @@ def speaker_hud(key, text, state):
 
 
 def wizard_site_sound(events, old_conf):
-    """마법사가 cameras.json에 적을 speaker_enable·ip_speaker·sound: 방송하는 이벤트(과속, SITE_SOUND_DETECT_EVENTS)를
+    """마법사가 cameras.json에 적을 speaker_enable·ip_speaker·sound: 방송하는 이벤트(SITE_SOUND_DETECT_EVENTS)를
     고른 카메라에 묻지 않고 false·"none"·"none"으로 적어 둡니다(사람이 나중에 채움). 전에 적어 둔 값은 그대로 둡니다."""
-    if not any(name in events for name in (SPEEDING_EVENT, *SITE_SOUND_DETECT_EVENTS)):
+    if not any(name in events for name in SITE_SOUND_DETECT_EVENTS):
         return {}
     old_conf = old_conf or {}
     out = {"speaker_enable": old_conf.get("speaker_enable") is True,
@@ -1705,7 +1445,7 @@ def _site_sound_worker(speaker):
 
 def play_site_sound(cctv_id, event_id, event_name=None):
     """이 카메라에 현장 스피커 방송이 설정돼 있으면(ip_speaker·sound) 별도 스레드로 음성을 냅니다(부른 쪽을 붙잡지 않음).
-    콘 NG·해측·헤드압착은 판정 순간(Camera 이벤트 처리), 과속은 사진이 관제로 전송됐을 때(_send_event_image_task) 부릅니다.
+    판정 순간(Camera 이벤트 처리)에 부릅니다.
     event_name이 카메라 설정 sound_by_event에 있으면 그 음성을 냅니다(SITE_SOUND_EVENT_BY_CAM).
     방송 중이면 대기열에 넣어 앞 방송 뒤에 냅니다(같이 나면 콘 먼저, PPE 나중, _site_sound_worker).
     방송을 시작했거나 대기열에 넣었으면 True. 설정이 없으면 아무것도 하지 않고, 방송하지 않는 이유가 있으면 로그만 남깁니다."""
@@ -2101,68 +1841,6 @@ def _save_and_send_task(img, img_path, api_img, api_img_path, api_params):
     elif rect is not None:
         logger.info(f"[RECTIFY] send false(1단계)라 관제에는 원본을 보냅니다. 보냈다면: 사진 {rect_path(api_img_path)}, "
                     f"상자 {len(rect['bboxes'])}개, {rect['ref_w']}x{rect['ref_h']} event_id={event_id}")
-    plate_future = api_params.get('plate_future')
-    if api_params['event_name'] == SPEEDING_EVENT and plate_future is None:
-        # 번호판을 읽지 않는 과속 이벤트(원본 추출 꺼짐): 차량번호가 없어 관제로 보내지 않음
-        RECEIVER_SKIPPED_EVENTS.append(str(event_id))
-        logger.info(f"[SPEEDING API] 차량번호가 없어(번호판 읽기 안 함) 관제로 보내지 않습니다(사진·영상). event_id={event_id}")
-        append_event_audit_record(audit_base, stage="api_send", status="skipped", extra={"reason": "plate_not_read"})
-        return
-    if plate_future is not None:
-        # 과속: 번호판(원본 추출·PLR, 보통 이벤트 5~15초 뒤)을 읽은 뒤 보냅니다. 전송 일꾼을 붙잡지 않게 결과가 나오면
-        # 예약하고, 차량번호가 없으면(못 찾음, api_wait_sec 안에 못 읽음) 보내지 않습니다.
-        wait = float(SYS_CFG["event_config"][SPEEDING_EVENT].get("api_wait_sec", 120.0))
-        timer = threading.Timer(wait, resolve_plate_future, args=(event_id, None))
-        timer.daemon = True
-        timer.start()
-
-        def send(done):
-            timer.cancel()
-            final = done.result()
-            reason = plate_number_missing_reason(final)
-            if reason:
-                # 차량번호 없음(번호판 못 찾음·읽기 시간초과) 또는 차량 상자 없는 과속(ghost·excluded):
-                # 관제로 보내지 않고 로그만(영상도 _queue_video_upload에서 뺌)
-                RECEIVER_SKIPPED_EVENTS.append(str(event_id))
-                no_vehicle = reason in NO_VEHICLE_STATUS.values()
-                logger.info(f"[SPEEDING API] {'차량 상자가 없어' if no_vehicle else '차량번호가 없어'}({reason}) 관제로 보내지 "
-                            f"않습니다(사진·영상). event_id={event_id}")
-                append_event_audit_record(audit_base, stage="api_send", status="skipped",
-                                          extra={"reason": "no_vehicle_box" if no_vehicle else "no_plate_number",
-                                                 "plate_status": reason})
-                return
-            guard = float(SYS_CFG["event_config"][SPEEDING_EVENT].get("same_plate_guard_sec", 60.0))
-            gap = duplicate_plate_event(api_params['cctv_id'], final["text"], api_params['event_ts'], guard) if guard > 0 else None
-            if gap is not None:
-                # 같은 차량번호를 방금 보냄(같은 차의 두 번째 이벤트): 관제로 보내지 않고 로그만(영상도 _queue_video_upload에서 뺌)
-                RECEIVER_SKIPPED_EVENTS.append(str(event_id))
-                logger.info(f"[SPEEDING API] 같은 차량번호({final['text']})를 {gap:.0f}초 차이로 이미 보내 관제로 보내지 않습니다"
-                            f"(사진·영상). event_id={event_id}")
-                append_event_audit_record(audit_base, stage="api_send", status="skipped",
-                                          extra={"reason": "duplicate_plate", "plate": final["text"], "gap_sec": round(gap, 1)})
-                return
-            params = dict(api_params, plate_final=final)
-            scene = final.get("api_scene")
-            if scene:
-                # 관제 사진을 번호판이 읽힌 원본 장면(write_api_scene)으로 바꿉니다. 판정 순간 화면은 차가 이미 지나가
-                # 번호판이 안 보일 때가 많습니다. 상자 좌표·크기도 그 사진 기준으로 보냅니다.
-                try:
-                    box = list(scene["box"])
-                    if rect is not None and rect["send"]:
-                        # 보정 2단계 + 원본 장면(FULLRES): 장면 사진도 그 크기용 H_f로 보정해 보냅니다.
-                        Hs = rectify_matrix(rect, *scene["size"])
-                        if not cv2.imwrite(api_img_path, rectify_image(cv2.imread(scene["path"]), Hs)):
-                            raise OSError(f"cv2.imwrite 실패: {api_img_path}")
-                        box = rectify_box(Hs, box, *scene["size"])
-                    else:
-                        shutil.copyfile(scene["path"], api_img_path)
-                    params.update(bboxes=[dict(b, box=box) for b in api_params['bboxes']],
-                                  img_width=scene["size"][0], img_height=scene["size"][1])
-                except Exception as e:
-                    logger.warning(f"[SPEEDING API] 관제 사진을 원본 장면으로 못 바꿔 판정 순간 사진을 보냅니다. event_id={event_id}: {e}")
-            submit_event_send(_send_event_image_task, api_img_path, params)
-        plate_future.add_done_callback(send)
-        return
     submit_event_send(_send_event_image_task, api_img_path, api_params)
 
 
@@ -2178,15 +1856,8 @@ def _send_event_image_task(api_img_path, api_params):
         bboxes = [b if b.get("label") == "cone" else dict(b, **fields) for b in bboxes]
         logger.info(f"[CONTAINER_OCR] 관제 사진에 번호 포함 event_id={event_id} containerNo='{fields['containerNo']}' "
                     f"sizeType='{fields['containerSizeType']}' status={fields['ocrStatus']}")
-    if api_params['event_name'] == SPEEDING_EVENT:
-        # 과속: 관제 요청 형식(label speedviolation, regNo 번호판)
-        bboxes = speeding_api_objects(bboxes, api_params.get('plate_final'))
-        logger.info(f"[SPEEDING API] 관제 사진에 번호판 포함 event_id={event_id} "
-                    f"regNo='{bboxes[0]['regNo'] if bboxes else ''}' status={bboxes[0]['plateStatus'] if bboxes else '-'} "
-                    f"speed={bboxes[0]['speed'] if bboxes else '-'}")
-
     try:
-        sent = send_event_image_to_receiver(
+        send_event_image_to_receiver(
             image_path=api_img_path,
             event_name=api_params['event_name'],
             crane_id=api_params['crane_id'],
@@ -2198,14 +1869,6 @@ def _send_event_image_task(api_img_path, api_params):
             api_event_type=api_params.get("api_event_type"),
             event_ts=api_params["event_ts"],
         )
-        if api_params['event_name'] == SPEEDING_EVENT:
-            # 현장 스피커 방송(cameras.json ip_speaker·sound): 과속 사진이 관제로 전송됐을 때 냅니다(관제 activeSettings false면 안 냄).
-            off = "image_not_sent" if not sent else "control_alarm_off" if receiver_alarm_off(api_params.get("api_event_type")) else None
-            if off:
-                append_event_audit_record({"event_id": event_id, "cctv_id": api_params['cctv_id']}, stage="site_sound",
-                                          status="skipped", extra={"reason": off})
-            else:
-                play_site_sound(api_params['cctv_id'], event_id, SPEEDING_EVENT)
     except Exception as e:
         logger.error(f"[Task 내부 API 호출 에러] {e}")
 
@@ -2220,10 +1883,9 @@ def _write_jsonl_records(path, records):
         logger.error(f"[InferLog] JSONL write failed: {path} | {e}")
 
 def save_event_image_with_mark(frame, ip, event_type, bbox, tid, crane_id, cctv_id, objects_meta, event_id, event_ts,
-                               api_event_type, ocr_future=None, plate_future=None, rectify=None):
+                               api_event_type, ocr_future=None, rectify=None):
     """원본 프레임 이미지를 로컬에 저장하고 탐지 메타데이터를 API 큐에 등록합니다.
     ocr_future(콘 NG)가 있으면 컨테이너 번호를 읽은 뒤 detectedObjects에 넣어 보냅니다(container_ocr_api_fields).
-    plate_future(과속)가 있으면 번호판을 읽은 뒤 regNo를 넣어 보냅니다(speeding_api_objects).
     rectify(카메라 설정)가 있으면 보정 좌표(rect_bboxes)·보정 행렬을 돌려주는 meta에 넣고, 보정 사진은 저장 일꾼이 만듭니다."""
     if IMAGE_SAVER_POOL._work_queue.qsize() > 50:
         logger.warning("이미지 저장 큐가 포화 상태입니다. 저장을 스킵합니다.")
@@ -2258,8 +1920,6 @@ def save_event_image_with_mark(frame, ip, event_type, bbox, tid, crane_id, cctv_
             item = {"box": [int(b) for b in o['box']], "label": o['label'], "score": round(float(o['score']), 2)}
             if o.get('tid') is not None:
                 item["tid"] = int(o['tid'])
-            if o.get('speed_kmh') is not None:   # 과속: 레이더 판정 속도(관제 detectedObjects speed)
-                item["speed_kmh"] = round(float(o['speed_kmh']), 1)
             ai_detected_bboxes.append(item)
 
         api_params = {
@@ -2274,7 +1934,6 @@ def save_event_image_with_mark(frame, ip, event_type, bbox, tid, crane_id, cctv_
             'img_width': w,
             'img_height': h,
             'ocr_future': ocr_future,
-            'plate_future': plate_future,
             'rect': None
         }
         if rectify:
@@ -2668,134 +2327,9 @@ class SimpleTracker:
         return np.array(res_tracks)
 
 
-class MotionTracker:
-    """SimpleTracker의 ID 바뀜을 줄인 추적기(출력 형식 동일: [x1, y1, x2, y2, tid, conf, cls]).
-
-    SimpleTracker와 다른 점
-    - 움직임 예측: 박스 이동 속도를 기억해 다음 위치를 예측하고, 예측 박스와 검출을 비교
-    - 전체 짝짓기: 오래된 추적부터 먼저 가져가지 않고, 모든 (추적, 검출) 쌍을 겹침 큰 순서로 1:1. 방금까지 보이던 추적이 놓친 추적보다 우선
-    - 크기 급변 거부: 박스 넓이가 한 번에 AREA_RATIO(2.2)배 이상 바뀌면 같은 차로 보지 않음
-      (주차 트럭 앞을 지나가는 차의 박스를 트럭 ID가 가져가는 경우 방지)
-    - 박스 가로세로 비율이 ASPECT_RATIO(1.5)배 이상 다르면 같은 차로 보지 않음
-      (주차 트럭 앞을 지나가는 승용차가 잠깐 가려졌다 다시 보일 때 트럭과 ID가 맞바뀌는 것 방지)
-    - 승용/트럭 분류가 프레임마다 바뀌어도 같은 차로 이어 붙이고, 종류는 다수결
-    - 놓친 추적은 MAX_LOST(30프레임)까지 유지"""
-    IOU_THR = 0.2        # 예측 박스와 검출의 최소 겹침
-    AREA_RATIO = 2.2
-    ASPECT_RATIO = 1.5
-    MAX_LOST = 30
-
-    def __init__(self, history_len=60):
-        self.history_len = history_len
-        self.next_id = 1
-        self.tracks = {}
-
-    def _pred(self, trk):
-        k = trk['lost'] + 1
-        return [b + v * k for b, v in zip(trk['bbox'], trk['vel'])]
-
-    def update(self, detections):
-        dets = [list(map(float, d[:6])) for d in detections] if len(detections) else []
-        preds = {tid: self._pred(trk) for tid, trk in self.tracks.items()}
-        pairs = []
-        for tid, pb in preds.items():
-            pa = max(1.0, (pb[2] - pb[0]) * (pb[3] - pb[1]))
-            pasp = max(1.0, pb[2] - pb[0]) / max(1.0, pb[3] - pb[1])
-            for i, d in enumerate(dets):
-                ov = calculate_iou(pb, d[:4])
-                if ov < self.IOU_THR:
-                    continue
-                ratio = max(1.0, (d[2] - d[0]) * (d[3] - d[1])) / pa
-                if ratio > self.AREA_RATIO or ratio < 1.0 / self.AREA_RATIO:
-                    continue
-                asp = max(1.0, d[2] - d[0]) / max(1.0, d[3] - d[1]) / pasp
-                if asp > self.ASPECT_RATIO or asp < 1.0 / self.ASPECT_RATIO:
-                    continue  # 가로로 긴 승용차 박스와 정사각형에 가까운 트럭 정면 박스가 서로 ID를 바꾸는 것 방지
-                # 방금까지 보이던 추적 우선, 그다음 겹침 큰 순
-                pairs.append((self.tracks[tid]['lost'] > 0, -ov, tid, i))
-        used_t, used_d = set(), set()
-        for _, _, tid, i in sorted(pairs):
-            if tid in used_t or i in used_d:
-                continue
-            used_t.add(tid)
-            used_d.add(i)
-            trk, d = self.tracks[tid], dets[i]
-            k = trk['lost'] + 1
-            step = [(n - o) / k for n, o in zip(d[:4], trk['bbox'])]
-            trk['vel'] = [0.6 * v + 0.4 * s for v, s in zip(trk['vel'], step)]
-            trk['bbox'], trk['lost'], trk['conf'] = d[:4], 0, d[4]
-            trk['cls_votes'][int(d[5])] += 1
-            trk['history'].append((int((d[0] + d[2]) / 2), int((d[1] + d[3]) / 2)))
-        for tid, trk in list(self.tracks.items()):
-            if tid in used_t:
-                continue
-            trk['lost'] += 1
-            trk['vel'] = [v * 0.8 for v in trk['vel']]  # 놓친 동안 예측 이동을 점점 줄임
-            if trk['lost'] > self.MAX_LOST:
-                del self.tracks[tid]
-        for i, d in enumerate(dets):
-            if i in used_d:
-                continue
-            self.tracks[self.next_id] = {
-                'bbox': d[:4], 'vel': [0.0, 0.0, 0.0, 0.0], 'lost': 0, 'conf': d[4],
-                'cls_votes': Counter({int(d[5]): 1}),
-                'history': deque([(int((d[0] + d[2]) / 2), int((d[1] + d[3]) / 2))], maxlen=self.history_len)}
-            self.next_id += 1
-        res = [[*trk['bbox'], tid, trk['conf'], trk['cls_votes'].most_common(1)[0][0]]
-               for tid, trk in self.tracks.items() if trk['lost'] == 0]
-        return np.array(res)
-
-
-MOVING_TRACK_MAX_MISSED = 3   # 박스가 이 프레임 수까지 연속으로 안 보여도 움직임 이력을 잇습니다(검출이 깜빡이는 차)
-
-
-def moving_tracks(hist_store, tracks, now):
-    """움직이는 차량 박스만 골라냅니다(레이더는 움직이는 차량만 내보내므로 연결 후보).
-
-    - 최근 1초(window) 동안 박스 하단 중심이 박스 폭의 15%(ratio) 이상
-      움직였거나, 박스 크기가 6% 이상 바뀌면(정면으로 천천히 오가는 차) 움직이는 차
-    - 단, 3초(long_sec) 넘게 보인 박스가 최근 3초 동안 거의 제자리(이동 < 폭 30%, 크기 변화 < 15%)면 서 있는 차.
-      앞을 지나가는 차에 가렸다 보이면서 주차 차량 박스가 1초 사이 출렁이는 것을 움직임으로 오인하지 않게 함
-    - 박스가 MOVING_TRACK_MAX_MISSED 프레임까지 연속으로 안 보여도 이력을 지우지 않습니다. 다시 보이면 이어서 판단합니다
-      (점수가 기준 근처라 검출이 깜빡이는 차도 0.5초 이력이 쌓이게). 안 보이는 프레임에는 박스가 없으니 후보도 아닙니다.
-    hist_store: {tid: deque[(시각, 하단 중심 x, 하단 y, 폭)]} 호출하는 쪽이 보관(프레임마다 같은 것을 넘김).
-    "missed" 칸에는 {tid: 연속으로 안 보인 프레임 수}를 함께 둡니다."""
-    window, ratio, long_sec = 1.0, 0.15, 3.0
-    live, moving = set(), []
-    missed = hist_store.setdefault("missed", {})
-    for t in tracks:
-        tid = int(t[4])
-        live.add(tid)
-        missed.pop(tid, None)
-        hist = hist_store.setdefault(tid, deque(maxlen=128))
-        hist.append((now, (float(t[0]) + float(t[2])) / 2.0, float(t[3]), float(t[2]) - float(t[0])))
-        while hist and now - hist[0][0] > long_sec + 0.5:
-            hist.popleft()
-        old = next((h for h in hist if now - h[0] <= window), None)
-        if old is None or now - old[0] < window * 0.5:
-            continue  # 이력이 짧으면 아직 판단하지 않음(연결 후보 아님)
-        cur = hist[-1]
-        grow = abs(cur[3] - old[3]) / max(8.0, old[3])  # 정면으로 천천히 오가는 차는 위치보다 크기가 변함
-        if not (math.hypot(cur[1] - old[1], cur[2] - old[2]) >= ratio * max(8.0, cur[3]) or grow >= 0.06):
-            continue
-        first = hist[0]
-        if now - first[0] >= long_sec:
-            net = math.hypot(cur[1] - first[1], cur[2] - first[2])
-            grow_long = abs(cur[3] - first[3]) / max(8.0, first[3])
-            if net < 0.3 * max(8.0, cur[3]) and grow_long < 0.15:
-                continue
-        moving.append(t)
-    for tid in [k for k in hist_store if k != "missed" and k not in live]:
-        missed[tid] = missed.get(tid, 0) + 1
-        if missed[tid] > MOVING_TRACK_MAX_MISSED:
-            del hist_store[tid]
-            del missed[tid]
-    return np.array(moving) if moving else np.empty((0, 7))
-
-
 def record_frame_from_display(display_fr, size):
     """녹화용 그림(Camera.draw(for_record=True) 결과)을 녹화 크기(size = (가로, 세로), 추론 프레임 크기)로 맞춥니다.
-    과속(고해상도 원본)·콘(가로 1280) 카메라는 화면이 추론 프레임보다 커서 줄입니다(녹화 메모리는 예전과 같음).
+    콘(가로 1280) 카메라는 화면이 추론 프레임보다 커서 줄입니다(녹화 메모리는 예전과 같음).
     관제 요청으로 시각(Event Time)은 적지 않습니다."""
     w, h = int(size[0]), int(size[1])
     if display_fr.shape[1] != w or display_fr.shape[0] != h:
@@ -2889,34 +2423,10 @@ class VideoRecorder:
         return "mp4v"
 
     def _queue_video_upload(self, fpath, frame_count, size, meta, codec, fps):
-        """새 receiver API: 녹화가 끝난 영상을 그 이벤트의 사진과 같은 collectedAt으로 보냅니다.
-        과속: 아직 번호판을 읽는 중이면 결과를 기다렸다가 보내고, 차량번호가 없는 이벤트는 보내지 않습니다."""
+        """새 receiver API: 녹화가 끝난 영상을 그 이벤트의 사진과 같은 collectedAt으로 보냅니다."""
         if not isinstance(meta, dict) or not meta.get("event_id"):
             return
         event_id = str(meta["event_id"])
-        with PLATE_FUTURES_LOCK:
-            pending = PLATE_FUTURES.get(event_id)
-        if pending is not None:
-            pending.add_done_callback(lambda _: self._queue_video_upload(fpath, frame_count, size, meta, codec, fps))
-            return
-        kind = NO_VEHICLE_EVENTS.get(event_id)
-        if kind:
-            gdir = no_vehicle_event_dir(self.ip, event_id, kind)
-            stem = fpath[:-4] if fpath.endswith(".mp4") else fpath
-            try:
-                os.makedirs(gdir, exist_ok=True)
-                for path in (fpath, stem + ".meta.json", stem + ".infer.jsonl"):
-                    if os.path.exists(path):
-                        shutil.move(path, os.path.join(gdir, os.path.basename(path)))
-            except Exception as e:
-                logger.error(f"{NO_VEHICLE_LOG_TAG[kind]} 영상 옮기기 실패 event_id={event_id}: {e}")
-            logger.info(f"{NO_VEHICLE_LOG_TAG[kind]} 관제로 보내지 않는 과속이라 영상을 {gdir}로 옮기고 "
-                        f"보내지 않습니다. event_id={event_id}")
-            return
-        if event_id in RECEIVER_SKIPPED_EVENTS:
-            logger.info(f"[VIDEO API] 관제로 보내지 않기로 한 과속 이벤트(차량번호 없음·같은 번호 중복)라 영상도 보내지 않습니다. "
-                        f"event_id={event_id}")
-            return
         send_video = (RECEIVER_ACTIVE_STREAMING if RECEIVER_ACTIVE_STREAMING is not None
                       else RECEIVER_SEND_VIDEO.get(receiver_site(), True))
         if not send_video:
@@ -3077,9 +2587,9 @@ class BaseEventDetector:
     # ---- 영상 수신 이름표: 카메라가 자기 이벤트들의 이름표를 모아 수신기를 하나 만듭니다(Camera._reader_spec). ----
     # 새 이벤트는 아무것도 적지 않으면 공통 수신기(FrameReader)로 초당 video_decode.fps_limit(기본 10)장, 가로 720으로 받습니다.
     # 다르게 받아야 하는 이벤트만 아래 값(또는 stream_spec)을 바꿉니다.
-    stream_reader = "FrameReader"    # 수신기 클래스 이름. 자기 수신 방식이 있는 이벤트만 바꿉니다(과속: "SpeedFrameReader").
+    stream_reader = "FrameReader"    # 수신기 클래스 이름. 자기 수신 방식이 있는 이벤트만 바꿉니다(지금은 모두 공통 수신기).
     stream_max_width = 720           # 원본 그림 가로 상한(더 큰 그림이 필요한 이벤트만 키움)
-    stream_all_frames = False        # True면 프레임을 줄이지 않고 모두 받습니다(과속: 레이더 시각 맞춤).
+    stream_all_frames = False        # True면 프레임을 줄이지 않고 모두 받습니다.
     # 같은 객체(추적 번호)에 같은 이벤트는 한 번만 냅니다. 위험이 이어지는 동안 쿨다운마다 다시 내야 하는 이벤트만 False.
     alarm_once_per_object = True
     cooldown_per_object = False   # True면 쿨다운을 카메라가 아니라 객체(추적 번호)마다 셉니다(YT 사람 진입, 12/01)
@@ -3099,688 +2609,6 @@ class BaseEventDetector:
         return []
 
 
-# ==========================================
-# 실제 레이더 입력: UMRR-11 Type 132 MSE (SDK 워커 프로세스 수신)
-# ==========================================
-# Object SpeedAbsolute는 이미 m/s 단위 절대 속도이며 raw Doppler가 아닙니다.
-MSE_LOGGER = logging.getLogger("CCTV_SYSTEM.radar_mse")
-
-
-def radar_unit_cfg(client_id):
-    """system_config radars.<client_id>: 이 레이더에만 덮어쓸 설정(없으면 {})."""
-    if client_id is None:
-        return {}
-    return SYS_CFG["radars"].get(str(client_id)) or {}
-
-
-def radar_camera_cfg(client_id=None):
-    """레이더↔카메라 보정값: radar_camera 위에 radars.<client_id>.radar_camera를 덮어씁니다."""
-    base = SYS_CFG["radar_camera"]
-    over = radar_unit_cfg(client_id).get("radar_camera")
-    return deep_merge_dict(base, over) if over else base
-
-
-def radar_speeding_cfg(client_id=None):
-    """과속 판정 설정: event_config.speeding 위에 radars.<client_id>.speeding을 덮어씁니다."""
-    base = SYS_CFG["event_config"]["speeding"]
-    over = radar_unit_cfg(client_id).get("speeding")
-    return deep_merge_dict(base, over) if over else base
-
-
-class MseRadarHub:
-    """MSE SDK 워커 프로세스 1개로 routing_table.json의 레이더 전부를 받아 client_id별 MseRadarInput에 나눠 줍니다.
-    SDK가 센서 UDP 포트를 독점하므로 레이더가 여러 대여도 워커는 하나입니다."""
-    _shared = None
-    _shared_lock = threading.Lock()
-
-    @classmethod
-    def shared(cls):
-        with cls._shared_lock:
-            if cls._shared is None or cls._shared._closed:
-                cls._shared = cls()
-            return cls._shared
-
-    @classmethod
-    def close_shared(cls):
-        with cls._shared_lock:
-            return True if cls._shared is None else cls._shared.close()
-
-    def __init__(self, config_path=None):
-        self.config_path = Path(config_path) if config_path else (
-            Path(PROJECT_ROOT) / 'hardware_check/config/smart_access_config.json')
-        self.client_ids = mse_client_ids(self.config_path)
-        self._lock = threading.RLock()
-        self._process = None
-        self._thread = None
-        self._closed = False
-        self._error = None
-        self._retry_at = 0.0
-        self._last_log = -math.inf
-        self._inputs = {}
-
-    def input(self, client_id=None):
-        """client_id 레이더의 입력(없으면 routing_table의 첫 레이더). routing_table에 없는 id면 경고하고 데이터 없이 둡니다."""
-        if client_id in (None, ''):
-            if len(self.client_ids) > 1:
-                MSE_LOGGER.warning('[Radar] radar_client_id가 없는 과속 카메라는 첫 레이더 %s를 씁니다(레이더 %s대). '
-                                   'cameras.json에 radar_client_id를 적어 주세요.', self.client_ids[0], len(self.client_ids))
-            client_id = self.client_ids[0]
-        client_id = int(client_id)
-        with self._lock:
-            radar = self._inputs.get(client_id)
-            if radar is None:
-                if client_id not in self.client_ids:
-                    MSE_LOGGER.warning('[Radar] client %s is not in routing_table.json %s', client_id, self.client_ids)
-                radar = self._inputs[client_id] = MseRadarInput(self, client_id)
-            return radar
-
-    def start(self):
-        with self._lock:
-            if self._closed:
-                return False
-            if self._process is not None and self._process.poll() is None:
-                return True
-            if self._thread is not None and self._thread.is_alive():
-                return False
-            if time.monotonic() < self._retry_at:
-                return False
-            process = None
-            try:
-                cfg = json.loads(self.config_path.read_text(encoding='utf-8'))
-                library = str(Path(cfg['shared_lib_path']).resolve())
-                env = os.environ.copy()
-                for name in ('PYTHONPATH', 'LD_LIBRARY_PATH'):
-                    env[name] = library + (os.pathsep + env[name] if env.get(name) else '')
-                env['SMART_ACCESS_CFG_FILE_PATH'] = str(self.config_path.resolve())
-                for radar in self._inputs.values():
-                    radar.reset()
-                self._error = None
-                process = subprocess.Popen(
-                    ['/usr/bin/python3', '-u', os.path.abspath(__file__), RADAR_MSE_WORKER_FLAG,
-                     *[str(c) for c in self.client_ids]],
-                    env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace',
-                    start_new_session=True)
-                self._process = process
-                self._thread = threading.Thread(target=self._read, args=(process,),
-                                                name='radar-mse-reader', daemon=True)
-                self._thread.start()
-                MSE_LOGGER.info('[Radar] real MSE input started; sensors=%s', self.client_ids)
-                return True
-            except Exception as error:
-                if process is not None:
-                    self._stop_process(process)
-                    process.stdout.close()
-                self._fail(str(error))
-                self._retry_at = time.monotonic() + 5.0
-                return False
-
-    def _fail(self, message):
-        with self._lock:
-            for radar in self._inputs.values():
-                radar.reset()
-            self._error = message
-            now = time.monotonic()
-            if now - self._last_log >= 30.0:
-                MSE_LOGGER.warning('[Radar] real MSE input: %s', message)
-                self._last_log = now
-
-    def error(self):
-        with self._lock:
-            return 'closed' if self._closed else self._error
-
-    def _accept(self, record):
-        if record.get('kind') == 'error':
-            raise ValueError(str(record.get('message', 'SDK error')))
-        if record.get('kind') == 'ready':
-            return
-        client_id = record.get('client_id')
-        if record.get('kind') != 'objects' or client_id not in self.client_ids:
-            raise ValueError('unexpected MSE message or sensor')
-        with self._lock:
-            radar = self._inputs.get(client_id)
-            self._error = None
-        if radar is not None:  # 이 레이더를 쓰는 카메라가 없으면 버립니다.
-            radar.accept(record)
-
-    def _read(self, process):
-        try:
-            while True:
-                line = process.stdout.readline(MSE_MAX_LINE + 1)
-                if not line:
-                    break
-                if len(line) > MSE_MAX_LINE:
-                    raise ValueError('MSE worker message exceeds size limit')
-                if line.startswith(MSE_PREFIX):
-                    self._accept(json.loads(line[len(MSE_PREFIX):]))
-            if not self._closed:
-                self._fail('MSE worker stopped')
-        except Exception as error:
-            if not self._closed:
-                self._fail(str(error))
-        finally:
-            self._stop_process(process)
-            process.stdout.close()
-            with self._lock:
-                for radar in self._inputs.values():
-                    radar.reset()
-                self._retry_at = time.monotonic() + 5.0
-
-    @staticmethod
-    def _stop_process(process):
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=3)
-
-    def close(self):
-        with self._lock:
-            self._closed = True
-            process, thread = self._process, self._thread
-            for radar in self._inputs.values():
-                radar.reset()
-        if process is not None:
-            self._stop_process(process)
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=7)
-        return ((process is None or process.poll() is not None)
-                and (thread is None or not thread.is_alive()))
-
-
-class MseRadarInput:
-    """레이더 1대(client_id)의 최근 프레임. 수신·워커 관리는 MseRadarHub가 합니다."""
-
-    def __init__(self, hub, client_id):
-        self.hub = hub
-        self.client_id = int(client_id)
-        self._lock = threading.RLock()
-        self._latest = None
-        self._last_timestamp = None
-        self._frame_listeners = []
-        self._history = deque(maxlen=64)  # 최근 레이더 프레임(약 8초). 화면 두 곳이 같은 프레임을 그리도록 시각으로 찾습니다.
-        self._replay_frames = deque()     # 최근 REPLAY_KEEP_SEC 동안의 레이더 프레임(과속 재현 묶음 radar.jsonl용)
-
-    def add_frame_listener(self, listener):
-        """레이더 프레임마다 listener({'timestamp_us','arrival','objects','client_id'})를 수신 스레드에서 호출합니다."""
-        with self._lock:
-            if listener not in self._frame_listeners:
-                self._frame_listeners.append(listener)
-
-    def start(self):
-        return self.hub.start()
-
-    def reset(self):
-        """워커 재시작·오류 때 지난 프레임을 버립니다(센서 시각 기준도 새로 잡음)."""
-        with self._lock:
-            self._latest = None
-            self._last_timestamp = None
-
-    def accept(self, record):
-        stamp = record.get('timestamp_us')
-        rows = record.get('objects')
-        if type(stamp) is not int or stamp <= 0 or not isinstance(rows, list) or len(rows) > 1024:
-            raise ValueError('invalid MSE frame')
-        objects, dropped, ids = [], [], set()
-        for row in rows:
-            if not isinstance(row, dict):
-                raise ValueError('invalid MSE object')
-            oid, status = row.get('id'), row.get('status')
-            if (type(oid) is not int or not 0 <= oid <= 65535 or oid in ids
-                    or type(status) is not int or not 0 <= status <= 255):
-                raise ValueError('invalid or duplicate MSE object identity')
-            ids.add(oid)
-            for key in ('x_m', 'y_m', 'z_m', 'speed_mps', 'heading_rad', 'quality'):
-                value = row.get(key)
-                if type(value) not in (int, float) or not math.isfinite(value):
-                    raise ValueError('non-finite MSE object field')
-            if not 0 <= row['speed_mps'] <= 300.0/3.6:
-                raise ValueError('MSE absolute speed outside 0..300 km/h')
-            if status != 0:  # Vendor definition: 0 = object, 2 = guardrail.
-                dropped.append(dict(row))  # 판정·화면에는 안 쓰고 분석 기록(.infer.jsonl radar.dropped)에만 남깁니다.
-                continue
-            obj = dict(row)
-            obj['speed_kmh'] = row['speed_mps'] * 3.6
-            objects.append(obj)
-        with self._lock:
-            # A repeated timestamp does not refresh an old frame. A backwards timestamp
-            # invalidates the old observation and becomes the baseline for a sensor reboot.
-            if self._last_timestamp is not None and stamp <= self._last_timestamp:
-                if stamp < self._last_timestamp:
-                    self._latest = None
-                    self._history.clear()
-                    self._last_timestamp = stamp
-                return
-            self._last_timestamp = stamp
-            self._latest = {'timestamp_us': stamp, 'arrival': time.monotonic(), 'objects': objects,
-                            'dropped': dropped, 'client_id': self.client_id}
-            self._history.append(self._latest)
-            self._replay_frames.append(self._latest)
-            while self._replay_frames[0]['arrival'] < self._latest['arrival'] - self.REPLAY_KEEP_SEC:
-                self._replay_frames.popleft()
-            latest, listeners = self._latest, list(self._frame_listeners)
-        for listener in listeners:
-            try:
-                listener(latest)
-            except Exception as error:
-                MSE_LOGGER.error('[Radar] frame listener failed: %s', error)
-
-    REPLAY_KEEP_SEC = 180.0  # 재현 묶음용 보관 시간(초): 판정 앞 구간 + 따라가기 최대 30초 + 원본 추출·번호판 읽기 대기보다 길게
-
-    def frames_between(self, t0, t1):
-        """도착 시각이 t0~t1인 레이더 프레임 목록(오래된 것부터, 최근 REPLAY_KEEP_SEC 안)."""
-        with self._lock:
-            return [f for f in self._replay_frames if t0 <= f['arrival'] <= t1]
-
-    def frame_at(self, t_arrival, max_gap=0.3, max_age=1.0):
-        """도착 시각 t_arrival에 가장 가까운 레이더 프레임 {'timestamp_us','arrival','objects'} (없으면 None).
-        t_arrival이 최신 프레임보다 미래면(지연값이 음수라 맞는 레이더 값이 아직 안 온 경우) 최신 프레임을 돌려줍니다.
-        t_arrival=None이면 최신 프레임."""
-        if self.hub.error():
-            return None
-        with self._lock:
-            latest = self._latest
-            if latest is None or time.monotonic() - latest['arrival'] > max_age:
-                return None
-            if t_arrival is None or t_arrival >= latest['arrival']:
-                return latest
-            best = min(self._history, key=lambda f: abs(f['arrival'] - t_arrival))
-            return best if abs(best['arrival'] - t_arrival) <= max_gap else None
-
-    def get_status_lines(self):
-        """GUI 레이더 상태 줄: 상태(live·stale·waiting·error·closed), 최근 프레임 물체 수와 앞 3개의 속도."""
-        error = self.hub.error()
-        with self._lock:
-            latest = self._latest
-            age = time.monotonic() - latest['arrival'] if latest else None
-            if error == 'closed':
-                state = 'closed'
-            elif error:
-                state = 'error'
-            elif latest and 0 <= age <= 1.0:
-                state = 'live'
-            elif latest:
-                state = 'stale'
-            else:
-                state = 'waiting'
-            rows = [dict(row) for row in latest['objects']] if state == 'live' else []
-        name = f" {self.client_id}" if len(self.hub.client_ids) > 1 else ""
-        lines = [f"RADAR{name} {state.upper()} | objects: {len(rows)}"]
-        if rows:
-            lines.append('Sensor: ' + ' / '.join(
-                f"R{row['id']} {row['speed_kmh']:.1f} km/h" for row in rows[:3]))
-        return lines
-
-
-RADAR_EVENT_TID_BASE = 1_000_000  # 레이더 트랙 이벤트 tid 공간(RGB 트랙 ID와 겹치지 않게)
-
-
-def speeding_lane_settings(cfg):
-    """과속 차로(카메라)별 판정 설정: 속도를 재는 구간 measure (가까운 끝, 먼 끝)(레이더 거리 m)."""
-    lo, hi = (float(v) for v in (cfg.get("measure_m") or (30.0, 80.0)))
-    return {"measure": (min(lo, hi), max(lo, hi))}
-
-
-class RadarSpeedJudge:
-    """레이더 트랙 기준 과속 판정기. 레이더(client_id)마다 하나씩 둡니다.
-
-    - ROI(단속 차로): 측정 구간(measure_m) 안에서, ROI를 레이더 좌표로 바꾼 다각형 안에 lane_min_samples 이상 찍힌
-      트랙만 그 카메라의 판정 대상입니다. 측정 구간 끝을 지날 때(또는 레이더가 놓칠 때)까지 모자라면 그 차로는 판정하지
-      않습니다(로그만 남김). 판정 순간(레이더가 놓쳤으면 마지막으로 본 위치)에도 차로 안이어야 합니다(차로를 벗어난 차는
-      이 차로의 차가 아님). 속도 샘플은 ROI와 상관없어서, 카메라에 안 보이는 먼 곳에서 잰 속도도 씁니다.
-    - 방향: 센서로 다가오는 차만 단속합니다(트랙을 처음 본 거리보다 2m 넘게 가까워진 것, _approaching).
-    - 속도: 측정 구간(레이더 거리, measure_m) 안 샘플의 중앙값.
-    - 판정 시점: 측정 구간 가까운 끝을 지날 때입니다. 그 전에 레이더가 놓치면 놓쳤을 때 판정합니다.
-    - 트랙당 이벤트 1회. 과속을 낸 점이 사라진 자리 근처에 곧 새로 잡힌 점은 재검출로 보고 판정하지 않습니다(_track_for).
-    - 차량 상자가 없는 과속(ghost·excluded)은 여기서 거르지 않고, 판정 구간에 어떤 상자가 붙었는지로 이벤트 뒤에 가립니다
-      (SpeedingDetector speeding_box_verdict, no_vehicle_kind).
-    """
-    _by_client = {}
-    _shared_lock = threading.Lock()
-
-    @classmethod
-    def for_radar(cls, radar):
-        with cls._shared_lock:
-            judge = cls._by_client.get(radar.client_id)
-            if judge is None or judge.radar is not radar:
-                judge = cls._by_client[radar.client_id] = cls(radar)
-                radar.add_frame_listener(judge.on_frame)
-            return judge
-
-    def __init__(self, radar=None, cfg=None):
-        self.radar = radar
-        self._cfg_override = cfg
-        self._lock = threading.Lock()
-        self._tracks = {}            # 레이더 id -> 트랙 상태
-        self._fired_lost = deque(maxlen=64)
-        self._seq = 0
-        self._consumers = {}         # camera_key -> 이벤트 deque
-        self._frame_hooks = []
-        self._camera_zones = {}      # camera_key -> 차로 {polygon, 측정 구간}(set_camera_zone)
-        # 레이더가 여러 대면 로그에 어느 레이더인지 붙입니다.
-        hub = getattr(radar, 'hub', None)
-        self.client_label = f"{radar.client_id}:" if hub is not None and len(hub.client_ids) > 1 else ""
-
-    def _cfg(self):
-        return self._cfg_override if self._cfg_override is not None else radar_speeding_cfg(getattr(self.radar, 'client_id', None))
-
-    def params(self):
-        cfg = self._cfg()
-        zone = cfg.get("zone", {}) or {}
-        limit = float(cfg.get("speed_limit_kmh", 30.0))
-        margin = float(cfg.get("margin_kmh", 5.0))
-        return {
-            "limit": limit, "margin": margin, "threshold": limit + margin,
-            "timeout": float(cfg.get("track_timeout_sec", 1.0)),
-            "redetect_sec": float(cfg.get("redetect_guard_sec", 3.0)),
-            "redetect_m": float(cfg.get("redetect_guard_m", 8.0)),
-            "min_range": float(zone.get("min_range_m", 0.0)), "max_range": float(zone.get("max_range_m", 200.0)),
-            "max_lat": float(zone.get("max_abs_lateral_m", 50.0)),
-            # 레이더 좌표 다각형 [[x, y], ...](선택). ROI 다각형이 없는 차로(보정값 없음)는 이것으로 고릅니다.
-            "polygon": zone.get("polygon") or None,
-            "lane_min_samples": int(cfg.get("lane_min_samples", 10)),
-            "keep_sec": float(cfg.get("track_keep_sec", 20.0)),
-            # 판정 차로: 카메라마다 {polygon, measure}. 카메라 차로가 없으면 설정만으로 하나(None).
-            "lanes": self._camera_zones or {None: dict(speeding_lane_settings(cfg), polygon=None)},
-        }
-
-    def register(self, camera_key):
-        with self._lock:
-            self._consumers.setdefault(camera_key, deque(maxlen=64))
-
-    def pop_events(self, camera_key):
-        with self._lock:
-            q = self._consumers.setdefault(camera_key, deque(maxlen=64))
-            events = list(q)
-            q.clear()
-            return events
-
-    def add_frame_hook(self, hook):
-        with self._lock:
-            if hook not in self._frame_hooks:
-                self._frame_hooks.append(hook)
-
-    def set_camera_zone(self, camera_key, polygon, settings=None):
-        """카메라 차로: ROI(단속 차로)를 레이더 좌표로 바꾼 다각형과 그 카메라의 측정 구간(speeding_lane_settings,
-        없으면 이 레이더 설정). polygon이 None이면(보정값 없음·망가짐) 설정 구역(zone)으로 차로를 고릅니다.
-        그 차로에서 난 이벤트는 그 카메라로만 갑니다."""
-        if settings is None:
-            settings = speeding_lane_settings(self._cfg())
-        zones = dict(self._camera_zones)        # 통째로 바꿔 끼웁니다(params()가 잠금 없이 읽음)
-        zones[camera_key] = dict(settings, polygon=polygon or None)
-        self._camera_zones = zones
-
-    @staticmethod
-    def _in_bounds(obj, p):
-        """설정 구역(zone)의 거리·좌우 범위 안인지(판정·보정 수집 공통)."""
-        x, y = float(obj['x_m']), float(obj['y_m'])
-        return p["min_range"] <= math.hypot(x, y) <= p["max_range"] and abs(y) <= p["max_lat"]
-
-    @staticmethod
-    def _in_lane(lane, x, y, p):
-        """차로 다각형(없으면 설정 polygon, 그것도 없으면 범위 전체) 안인지."""
-        poly = lane.get("polygon") or p.get("polygon")
-        return point_in_polygon(poly, x, y) if poly else True
-
-    def on_frame(self, frame):
-        p = self.params()
-        arrival = float(frame['arrival'])
-        events, near = [], []
-        with self._lock:
-            for obj in frame.get('objects', []):
-                if not self._in_bounds(obj, p):
-                    continue
-                x, y = float(obj['x_m']), float(obj['y_m'])
-                st = self._track_for(obj, arrival, p)
-                st['last_arrival'] = arrival
-                st['samples'].append((arrival, frame.get('timestamp_us'), float(obj['speed_kmh']), x, y))
-                while st['samples'] and st['samples'][0][0] < arrival - p["keep_sec"]:
-                    st['samples'].popleft()
-                rng = math.hypot(x, y)
-                for key, lane in p["lanes"].items():
-                    lo, hi = lane["measure"]
-                    if not self._in_lane(lane, x, y, p):
-                        continue
-                    if lo <= rng <= hi:
-                        st['lane_hits'][key] = st['lane_hits'].get(key, 0) + 1
-                    elif key in st.get('lane_late', ()):
-                        # 측정 구간에서는 차로 안에 한 번도 안 찍혔다가 구간을 지난 뒤에야 차로에 들어온 점(로그 한 번)
-                        st['lane_late'].discard(key)
-                        logger.info(f"[RADAR SPEEDING] {self.client_label}R{st['radar_id']} seq={st['seq']} 측정 구간"
-                                    f"({lo:.0f}~{hi:.0f}m)을 지난 뒤에 차로에 들어와(x={x:.1f} y={y:.1f}, "
-                                    f"{float(obj['speed_kmh']):.1f}km/h) 판정하지 않습니다.")
-                self._judge(st, p, events, near, lost=False)
-            for oid in [k for k, st in self._tracks.items() if arrival - st['last_arrival'] > p["timeout"]]:
-                st = self._tracks.pop(oid)
-                self._judge(st, p, events, near, lost=True)
-                if st['fired'] and st['samples'] and not st.get('released'):
-                    last = st['samples'][-1]
-                    self._fired_lost.append((st['last_arrival'], last[3], last[4], st.get('continues') or st['seq']))
-            for ev in events:
-                # 그 차로(카메라)로만 보냅니다. 카메라 차로가 없으면(설정 구역) 모든 카메라로.
-                keys = [ev['camera_key']] if ev.get('camera_key') is not None else list(self._consumers)
-                for key in keys:
-                    self._consumers.setdefault(key, deque(maxlen=64)).append(ev)
-            hooks = list(self._frame_hooks)
-        for ev in events:
-            logger.warning(
-                f"[RADAR SPEEDING] {self.client_label}R{ev['radar_id']} seq={ev['seq']} "
-                f"median={ev['median_kmh']:.1f}km/h (min {ev['min_kmh']:.1f} / max {ev['max_kmh']:.1f}, n={ev['samples']}, "
-                f"{ev['window_range_m'][0]:.0f}->{ev['window_range_m'][1]:.0f}m) > "
-                f"{ev['threshold_kmh']:.1f} (limit {ev['limit_kmh']:.1f} + margin {ev['margin_kmh']:.1f}) "
-                f"at x={ev['x_m']:.1f} y={ev['y_m']:.1f} {ev['decided_by']} first={ev['track_first_range_m']:.0f}m"
-            )
-        for ev in near:
-            # 분석용: 측정은 끝났고 기준(제한+여유) 아래지만 제한속도는 넘은 차(기준값이 맞는지 볼 때)
-            logger.info(
-                f"[RADAR SPEEDING] {self.client_label}R{ev['radar_id']} seq={ev['seq']} 과속 아님"
-                f"(제한 {ev['limit_kmh']:.0f} 넘음, 기준 {ev['threshold_kmh']:.0f} 이하) median={ev['median_kmh']:.1f}km/h "
-                f"(min {ev['min_kmh']:.1f} / max {ev['max_kmh']:.1f}, n={ev['samples']}, "
-                f"{ev['window_range_m'][0]:.0f}->{ev['window_range_m'][1]:.0f}m) cam={ev['camera_key']} "
-                f"at x={ev['x_m']:.1f} y={ev['y_m']:.1f} {ev['decided_by']} first={ev['track_first_range_m']:.0f}m"
-            )
-        if hooks:
-            # 보정 기록용: ROI 차로는 지금 보정값으로 만든 것이라 빼고, 설정 구역만 씁니다.
-            calib_objs = [obj for obj in frame.get('objects', [])
-                          if self._in_bounds(obj, p)
-                          and self._in_lane({}, float(obj['x_m']), float(obj['y_m']), p)]
-        for hook in hooks:
-            try:
-                hook(frame, calib_objs)
-            except Exception as e:
-                logger.error(f"[RADAR] frame hook failed: {e}")
-
-    def _track_for(self, obj, arrival, p):
-        """ID 재사용(timeout 초과 후 재등장)은 새 트랙. 이벤트를 낸 차량 근처에서 새로 잡힌 트랙은 이벤트 표시를 물려받고
-        (같은 차 재검출), 따라가기(position_at)가 이 트랙으로 이어집니다(continues = 처음 이벤트를 낸 트랙 seq)."""
-        oid = int(obj['id'])
-        st = self._tracks.get(oid)
-        if st is not None and arrival - st['last_arrival'] <= p["timeout"]:
-            return st
-        self._seq += 1
-        st = {'seq': self._seq, 'radar_id': oid, 'first_arrival': arrival, 'last_arrival': arrival,
-              'samples': deque(maxlen=1024), 'fired': False, 'lane_hits': {}, 'done': set()}
-        x, y = float(obj['x_m']), float(obj['y_m'])
-        candidates = list(self._fired_lost) + [
-            (other['last_arrival'], other['samples'][-1][3], other['samples'][-1][4], other.get('continues') or other['seq'])
-            for other in self._tracks.values() if other['fired'] and other['samples'] and other['last_arrival'] < arrival
-            and not other.get('released')]
-        for lost_at, lx, ly, root in candidates:
-            if arrival - lost_at <= p["redetect_sec"] and math.hypot(x - lx, y - ly) <= p["redetect_m"]:
-                st['fired'], st['continues'] = True, root
-                logger.info(f"[RADAR SPEEDING] {self.client_label}R{oid} seq={self._seq}는 직전 이벤트 차량의 재검출로 보고 이벤트 대상에서 뺍니다.")
-                break
-        self._tracks[oid] = st
-        return st
-
-    @staticmethod
-    def _approaching(st):
-        """트랙을 처음 본 거리보다 지금 2m 넘게 가까워졌는지(다가오는 차만 단속합니다)."""
-        first, last = st['samples'][0], st['samples'][-1]
-        return math.hypot(last[3], last[4]) - math.hypot(first[3], first[4]) < -2.0
-
-    def receding_at(self, t_arrival, max_dt=0.3, max_ahead=1.0):
-        """t_arrival(레이더 도착 시각 기준)에 레이더에서 멀어지고 있던 물체들의 위치 [(x, y), ...].
-        멀어짐 = 그 트랙을 처음 본 거리보다 2m 넘게 멀어짐. 번호판이 멀어지는 차 것인지 가리는 데 씁니다(plate_on_receding).
-        t_arrival이 최신 샘플보다 미래면(지연값이 음수라 이 영상 시각의 레이더 값이 아직 안 옴) position_at처럼
-        max_ahead초까지는 최근 0.5초 이동으로 앞으로 밀어 계산합니다."""
-        out = []
-        with self._lock:
-            for st in self._tracks.values():
-                if not st['samples']:
-                    continue
-                first, last = st['samples'][0], st['samples'][-1]
-                ahead = t_arrival - last[0]
-                if 0.0 < ahead <= max_ahead:
-                    ref = next((q for q in st['samples'] if q[0] >= last[0] - 0.5), first)
-                    span = last[0] - ref[0]
-                    k = ahead / span if span >= 0.05 else 0.0
-                    x, y = last[3] + (last[3] - ref[3]) * k, last[4] + (last[4] - ref[4]) * k
-                else:
-                    best = min(st['samples'], key=lambda q: abs(q[0] - t_arrival))
-                    if abs(best[0] - t_arrival) > max_dt:
-                        continue
-                    x, y = best[3], best[4]
-                if math.hypot(x, y) - math.hypot(first[3], first[4]) > 2.0:
-                    out.append((x, y))
-        return out
-
-    def _judge(self, st, p, events, near, lost):
-        """트랙 하나를 차로(카메라)마다 판정합니다(판정 시점은 클래스 설명). lost: 레이더가 이 트랙을 놓침.
-        판정한 차로는 측정이 모자라거나 과속이 아니어도 다시 보지 않습니다(done).
-        events: 과속을 모을 목록, near: 과속은 아니지만 제한속도를 넘은 차를 모을 목록(분석 로그)."""
-        if st['fired'] or len(st['samples']) < 2 or not self._approaching(st):
-            return
-        last = st['samples'][-1]
-        rng = math.hypot(last[3], last[4])
-        for key, lane in p["lanes"].items():
-            if key in st['done']:
-                continue
-            lo, hi = lane["measure"]
-            if not (lost or rng < lo):
-                continue
-            # 측정 구간 안에서 차로 안에 찍힌 횟수가 모자라면 이 차로의 차가 아닙니다. 한 번도 안 찍힌 점은 여기서는
-            # 로그를 남기지 않고, 뒤늦게 차로에 들어오면 그때 남깁니다(on_frame, lane_late).
-            hits = st['lane_hits'].get(key, 0)
-            if hits < p["lane_min_samples"]:
-                st['done'].add(key)
-                if not hits:
-                    st.setdefault('lane_late', set()).add(key)
-                else:
-                    logger.info(f"[RADAR SPEEDING] {self.client_label}R{st['radar_id']} seq={st['seq']} 측정 구간"
-                                f"({lo:.0f}~{hi:.0f}m)에서 차로 안에 찍힌 횟수가 모자라({hits}/{p['lane_min_samples']}, "
-                                f"x={last[3]:.1f} y={last[4]:.1f}, {last[2]:.1f}km/h, {'놓침' if lost else '측정 구간 끝'}) "
-                                f"판정하지 않습니다.")
-                continue
-            st['done'].add(key)
-            # 판정 위치가 차로 밖이면 이 차로의 차가 아닙니다(차로를 벗어난 차). 판정하지 않고 끝냅니다
-            # (나중에 다시 차로에 들어와도 보지 않음: 판정은 이 순간 한 번만).
-            if not self._in_lane(lane, last[3], last[4], p):
-                logger.info(f"[RADAR SPEEDING] {self.client_label}R{st['radar_id']} seq={st['seq']} 판정 위치가 차로 밖"
-                            f"(x={last[3]:.1f} y={last[4]:.1f}, {last[2]:.1f}km/h, {'놓침' if lost else '측정 구간 끝'})"
-                            f"이라 판정하지 않습니다.")
-                continue
-            ev = self._evaluate(st, p, lo, hi)
-            if ev is None:
-                continue
-            # 판정한 까닭: 레이더가 놓침 / 측정 구간 끝을 지나서
-            ev.update(camera_key=key, lane_hits=hits, decided_by="radar_lost" if lost else "passed_near_end")
-            if ev['median_kmh'] <= p["threshold"]:
-                if ev['median_kmh'] > p["limit"]:
-                    near.append(ev)
-                continue
-            st['fired'] = True        # 이 트랙은 더 판정하지 않습니다.
-            events.append(ev)
-            return
-
-    def release(self, seq):
-        """seq 트랙이 낸 과속이 관제로 안 가게 됐을 때(레이더 점에 차량 상자가 없음, 컨테이너·리치스태커에 붙음)
-        부릅니다(SpeedingDetector). 그 과속의 재검출로 보고 판정에서 뺐던 트랙을 다시 판정 대상으로 돌리고,
-        앞으로도 이 트랙 근처에 새로 잡힌 점을 재검출로 보지 않습니다. 그 트랙 자신은 다시 판정하지 않습니다."""
-        with self._lock:
-            self._fired_lost = deque((q for q in self._fired_lost if q[3] != seq), maxlen=64)
-            for st in self._tracks.values():
-                if st['seq'] == seq:
-                    st['released'] = True
-                elif st.get('continues') == seq:
-                    st['fired'] = False
-                    del st['continues']
-
-    def _evaluate(self, st, p, lo, hi):
-        """측정 구간(레이더 거리 lo~hi m) 안 샘플로 잰 결과(이벤트 dict 모양, 속도 중앙값 median_kmh).
-        과속인지는 부르는 쪽이 정합니다. 샘플 수는 부르는 쪽이 차로 안 횟수(lane_min_samples)로 이미 봤습니다.
-        구간 안 샘플이 하나도 안 남았으면(track_keep_sec보다 오래 걸려 지나간 느린 물체) None."""
-        win = [q for q in st['samples'] if lo <= math.hypot(q[3], q[4]) <= hi]
-        if not win:
-            return None
-        speeds = [q[2] for q in win]
-        median = float(np.median(speeds))
-        last, first = st['samples'][-1], st['samples'][0]
-        return {
-            'seq': st['seq'], 'radar_id': st['radar_id'], 'tid': RADAR_EVENT_TID_BASE + st['seq'],
-            'median_kmh': median, 'min_kmh': float(min(speeds)), 'max_kmh': float(max(speeds)),
-            'samples': len(win), 'window_arrival': [win[0][0], win[-1][0]], 'decision_arrival': last[0],
-            'measure_m': [lo, hi],
-            'window_range_m': [round(math.hypot(win[0][3], win[0][4]), 1), round(math.hypot(win[-1][3], win[-1][4]), 1)],
-            'sensor_ts': last[1], 'x_m': last[3], 'y_m': last[4],
-            'limit_kmh': p["limit"], 'margin_kmh': p["margin"], 'threshold_kmh': p["threshold"],
-            # 이 차가 지나온 레이더 경로 (도착 시각, x, y, 속도): 번호판 사진 구간 고르기
-            'path': [(q[0], q[3], q[4], q[2]) for q in st['samples']],
-            # 분석용: 측정 구간 레이더 값 하나하나 [판정 시각 기준 초, 거리 m, x, y, 속도 km/h]와 이 트랙을 처음 본 거리·시각
-            'window_samples': [[round(q[0] - last[0], 3), round(math.hypot(q[3], q[4]), 2), round(q[3], 2), round(q[4], 2),
-                                round(q[2], 2)] for q in win],
-            'track_first_range_m': round(math.hypot(first[3], first[4]), 1),
-            'track_first_sec': round(first[0] - last[0], 2),
-        }
-
-    def position_at(self, seq, t_arrival, max_dt=None, max_ahead=1.0):
-        """seq 트랙에서 t_arrival(레이더 도착 시각 기준)에 가장 가까운 샘플 (x, y, speed_kmh).
-        max_dt를 주면 그보다 시간이 먼 샘플뿐일 때(구역을 벗어났거나 트랙이 끊김) None.
-        t_arrival이 최신 샘플보다 미래면(지연값이 음수라 이 영상 시각의 레이더 값이 아직 안 옴) max_ahead초까지는
-        최근 0.5초 이동으로 앞으로 밀어 계산합니다."""
-        with self._lock:
-            # 그 트랙, 없으면 그 트랙을 이어받은 트랙(레이더 번호가 바뀐 같은 차, continues) 중 가장 최근 것
-            cands = [st for st in self._tracks.values() if st['samples'] and (st['seq'] == seq or st.get('continues') == seq)]
-            if not cands:
-                return None
-            st = max(cands, key=lambda c: c['last_arrival'])
-            last = st['samples'][-1]
-            ahead = t_arrival - last[0]
-            if 0.0 < ahead <= max_ahead:
-                ref = next((q for q in st['samples'] if q[0] >= last[0] - 0.5), st['samples'][0])
-                span = last[0] - ref[0]
-                if span < 0.05:
-                    return last[3], last[4], last[2]
-                return (last[3] + (last[3] - ref[3]) / span * ahead, last[4] + (last[4] - ref[4]) / span * ahead,
-                        last[2])
-            best = min(st['samples'], key=lambda q: abs(q[0] - t_arrival))
-            if max_dt is not None and abs(best[0] - t_arrival) > max_dt:
-                return None
-            return best[3], best[4], best[2]
-
-    def rows_for_frame(self, frame):
-        """레이더 프레임 한 장의 모든 객체를 화면 표시 행으로(어느 카메라 차로에도 없는 객체는 in_zone=False).
-        속도는 그 프레임 도착 시각 ±0.25초 트랙 속도 중앙값(구역 밖은 측정값 그대로)."""
-        if frame is None:
-            return []
-        p = self.params()
-        arrival = float(frame['arrival'])
-        rows = []
-        with self._lock:
-            for obj in frame.get('objects', []):
-                x, y = float(obj['x_m']), float(obj['y_m'])
-                in_zone = (self._in_bounds(obj, p)
-                           and any(self._in_lane(lane, x, y, p) for lane in p["lanes"].values()))
-                st = self._tracks.get(int(obj['id'])) if in_zone else None
-                around = [s[2] for s in st['samples'] if abs(s[0] - arrival) <= 0.25] if st else []
-                speed = float(np.median(around)) if around else float(obj['speed_kmh'])
-                rows.append({'radar_id': int(obj['id']), 'x_m': float(obj['x_m']), 'y_m': float(obj['y_m']),
-                             'speed_kmh': speed, 'over': in_zone and speed > p["threshold"], 'in_zone': in_zone})
-        return rows
-
-
 def point_in_polygon(poly, x, y):
     inside, n = False, len(poly)
     for i in range(n):
@@ -3788,640 +2616,6 @@ def point_in_polygon(poly, x, y):
         if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / ((y2 - y1) or 1e-12) + x1:
             inside = not inside
     return inside
-
-
-def roi_radar_polygon(roi_norm, rc):
-    """카메라 ROI(정규화 화면 좌표)를 레이더 지면 좌표 다각형 [[x, y], ...]으로 바꿉니다(호모그래피의 역변환).
-    호모그래피가 없거나 보정이 망가졌으면(거의 특이 행렬, 정상 보정은 조건수 1e4 안팎) None.
-    ROI 꼭짓점이 레이더 뒤쪽이나 수평선 너머로 가도(화면 전체 ROI 등) None입니다. rc: 그 레이더 보정값(radar_camera_cfg)."""
-    H, size = rc.get("homography"), rc.get("image_size")
-    if not H or not size or not roi_norm or len(roi_norm) < 3:
-        return None
-    H = np.asarray(H, dtype=np.float64).reshape(3, 3)
-    if not np.all(np.isfinite(H)) or np.linalg.cond(H) > 1e7:
-        return None
-    Hi = np.linalg.inv(H)
-    pts = [Hi @ np.array([float(px) * float(size[0]), float(py) * float(size[1]), 1.0]) for px, py in roi_norm]
-    if any(abs(p[2]) < 1e-12 for p in pts) or len({bool(p[2] > 0) for p in pts}) != 1:
-        return None
-    poly = [[round(float(p[0] / p[2]), 2), round(float(p[1] / p[2]), 2)] for p in pts]
-    return poly if all(x > 0 for x, _ in poly) else None
-
-
-def colocated_projector(col, shape, reflector_z=0.5):
-    """카메라·레이더가 위아래로 붙어 같은 정면을 볼 때의 기하 투영."""
-    size = col.get("image_size") or [shape[1], shape[0]]
-    s = shape[1] / float(size[0])
-    f = float(col["f_px"]) * s
-    cx, cy = shape[1] / 2.0, shape[0] / 2.0
-    yaw, pitch = math.radians(float(col.get("yaw_deg", 0.0))), math.radians(float(col.get("pitch_deg", 0.0)))
-    cam_h = float(col.get("cam_height_m", 1.7))
-
-    def project(x, y):
-        x, y = float(x), float(y)
-        if x <= 0.5:
-            return None
-        az = math.atan2(y, x) - yaw
-        el = math.atan2(cam_h - reflector_z, x) - pitch  # pitch: 카메라 광축 하향각(+)
-        if abs(az) >= math.radians(85) or abs(el) >= math.radians(85):
-            return None
-        return cx - f * math.tan(az), cy + f * math.tan(el)
-    return project
-
-
-def radar_camera_projector(shape, rc=None):
-    """레이더 지면 (x, y) → 지금 추론 프레임 픽셀 (u, v) 함수.
-    호모그래피가 있으면 그것을, 없으면 같은 정면 기하 모델(radar_camera.colocated)을 씁니다. 둘 다 없으면 None.
-    rc: 이 카메라 레이더의 보정값(radar_camera_cfg). 없으면 radar_camera."""
-    rc = SYS_CFG["radar_camera"] if rc is None else rc
-    H = rc.get("homography")
-    if not H or shape is None:
-        col = rc.get("colocated") or {}
-        if shape is not None and col.get("enabled") and col.get("f_px"):
-            return colocated_projector(col, shape)
-        return None
-    H = np.asarray(H, dtype=np.float64).reshape(3, 3)
-    size = rc.get("image_size") or [shape[1], shape[0]]
-    sx, sy = shape[1] / float(size[0]), shape[0] / float(size[1])
-
-    def project(x, y):
-        v = H @ np.array([float(x), float(y), 1.0])
-        if abs(v[2]) < 1e-9:
-            return None
-        return float(v[0] / v[2] * sx), float(v[1] / v[2] * sy)
-    return project
-
-
-def box_point_distance(t, u, v):
-    """레이더 점(u, v)과 차량 박스 '하단 띠'의 거리(px). 점이 띠 안이면 0.
-    띠 = 가로는 박스 폭, 세로는 박스 높이의 하단 35% ~ 박스 아래 30%까지.
-    레이더 대표점은 가까운 차일수록(특히 큰 트럭) 박스 하단보다 아래로 찍히고 좌우로도 흔들리므로,
-    하단 중앙 한 점까지의 거리 대신 이 띠까지의 거리로 비교합니다."""
-    x1, y1, x2, y2 = (float(c) for c in t[:4])
-    h = max(1.0, y2 - y1)
-    top, bottom = y2 - 0.35 * h, y2 + 0.30 * h
-    dx = 0.0 if x1 <= u <= x2 else min(abs(u - x1), abs(u - x2))
-    dy = 0.0 if top <= v <= bottom else min(abs(v - top), abs(v - bottom))
-    return math.hypot(dx, dy)
-
-
-def box_ground_range(box, shape, rc=None):
-    """차량 박스 아래 변 가운데를 호모그래피 역변환으로 레이더 지면 위치로 바꿔, 레이더에서 그 박스까지의 거리(m).
-    레이더 점의 거리와 비교해 허상을 거르는 데 씁니다(box_range_ratio). 호모그래피가 없거나, 박스가 화면 끝에 닿아
-    아래 변이 땅에 닿은 곳이 아니면 None. shape: 추론 프레임 크기, rc: 이 카메라 레이더의 보정값."""
-    rc = SYS_CFG["radar_camera"] if rc is None else rc
-    H = rc.get("homography")
-    if not H or shape is None:
-        return None
-    h, w = shape[:2]
-    x1, y1, x2, y2 = (float(c) for c in box[:4])
-    if y2 >= h - 7 or x1 <= 2 or x2 >= w - 3:
-        return None
-    size = rc.get("image_size") or [w, h]
-    g = np.linalg.inv(np.asarray(H, dtype=np.float64).reshape(3, 3)) @ np.array(
-        [(x1 + x2) / 2.0 * float(size[0]) / w, y2 * float(size[1]) / h, 1.0])
-    if abs(g[2]) < 1e-9:
-        return None
-    return float(math.hypot(g[0] / g[2], g[1] / g[2]))
-
-
-def projection_focal_px(frame_shape, rc=None):
-    """지금 투영의 초점거리(추론 프레임 px). 같은 정면 기하 모델일 때만 알 수 있고, 호모그래피면 None."""
-    rc = SYS_CFG["radar_camera"] if rc is None else rc
-    col = rc.get("colocated") or {}
-    if rc.get("homography") or not col.get("enabled") or not col.get("f_px") or frame_shape is None:
-        return None
-    size = col.get("image_size") or [frame_shape[1], frame_shape[0]]
-    return float(col["f_px"]) * frame_shape[1] / float(size[0])
-
-
-def size_consistent(t, row, focal_px):
-    """박스 폭이 레이더 거리에서 차 한 대(폭 1.8m의 0.4~4배)로 보일 만한 크기인지(focal_px가 None이면 검사 안 함)."""
-    if focal_px is None:
-        return True
-    rng = max(1.0, math.hypot(float(row['x_m']), float(row['y_m'])))
-    ratio = (float(t[2]) - float(t[0])) / (focal_px * 1.8 / rng)
-    return 0.4 <= ratio <= 4.0
-
-
-def box_band_in_roi(t, roi_poly):
-    """차량 박스 하단 띠(박스 높이 아래 35%)가 ROI(단속 차로, 추론 프레임 px 다각형)에 조금이라도 걸치는지.
-    ROI가 없으면(점 3개 미만) True. 가까이 와서 박스 아래가 ROI 밖으로 나간 차도 띠 위쪽이 걸치면 인정합니다."""
-    if roi_poly is None or len(roi_poly) < 3:
-        return True
-    poly = [(float(q[0]), float(q[1])) for q in roi_poly]
-    x1, y1, x2, y2 = (float(c) for c in t[:4])
-    h = max(1.0, y2 - y1)
-    return any(point_in_polygon(poly, x1 + fx * (x2 - x1), y2 - fy * h)
-               for fy in (0.0, 0.175, 0.35) for fx in (0.0, 0.25, 0.5, 0.75, 1.0))
-
-
-def associate_radar_tracks(tracks, track_map, radar_rows, project, gate_px, extra_tracks=None, frame_shape=None,
-                           focal_px=None, roi_poly=None, classes=TARGET_VEHICLES):
-    """투영한 레이더 점을 gate_px 이내에서 가장 가까운 차량 박스(하단 띠, box_point_distance) 하나에 붙입니다(박스 하나에 점 하나).
-    그 박스를 더 가까운 다른 점이 차지하면 다른 박스로 보내지 않고 짝 없이 둡니다(그 박스의 옆 점, shared_box_points).
-    옆 박스와 억지로 짝지으면 한 차에 찍힌 두 번째 점(레이더 허상)이 옆 컨테이너·옆 차에 붙습니다.
-    extra_tracks: tracks(움직이는 차량)와 짝이 안 된 점은, 정지로 보였던 박스라도 점이 하단 띠 안에 있으면 연결
-    (멀리서 천천히 다가오는 큰 차는 박스가 거의 안 움직여 정지로 오판되기 때문).
-    frame_shape: 주면 화면 밖으로 투영된 점(센서 옆을 지나가는 차 등)은 연결하지 않습니다.
-    focal_px: 주면 박스 크기가 레이더 거리와 맞지 않는 쌍은 연결하지 않습니다(size_consistent).
-    roi_poly: 주면(추론 프레임 px 다각형, 단속 차로) 하단 띠가 ROI에 걸친 박스만 연결합니다(box_band_in_roi).
-    classes: 연결할 박스 클래스(기본 과속 대상 차량). 과속 판정은 RADAR_BOX_CLASSES(대상이 아닌 물체 포함)를 넘겨,
-    레이더 점이 컨테이너 등에 더 가까우면 차량 대신 그 박스에 붙게 합니다.
-    반환: {rgb tid: (row, (u, v))}, 그리고 모든 행의 투영점 [(row, (u, v))]."""
-    projected = []
-    for row in radar_rows:
-        uv = project(row['x_m'], row['y_m'])
-        if uv is not None:
-            projected.append((row, uv))
-    if frame_shape is not None:
-        fh, fw = frame_shape[:2]
-        usable = [i for i, (_, uv) in enumerate(projected) if -0.02 * fw <= uv[0] <= 1.02 * fw and uv[1] <= 1.15 * fh]
-    else:
-        usable = list(range(len(projected)))
-
-    def pairs(cands, gate):
-        out = []
-        for t in cands:
-            tid = int(t[4])
-            if track_map.get(tid) not in classes:
-                continue
-            if roi_poly is not None and not box_band_in_roi(t, roi_poly):
-                continue
-            bx, by = (float(t[0]) + float(t[2])) / 2.0, float(t[3])
-            for i in usable:
-                uv = projected[i][1]
-                d = box_point_distance(t, uv[0], uv[1])
-                if d <= gate and size_consistent(t, projected[i][0], focal_px):
-                    # 띠가 겹치는 박스끼리는 하단 중앙에 더 가까운 쪽 우선
-                    out.append((d, math.hypot(uv[0] - bx, uv[1] - by), tid, i))
-        return out
-    matched, used_tids, used_rows = {}, set(), set()
-
-    def take(cands):
-        """점마다 가장 가까운 박스 하나만 후보로 두고, 박스마다 가장 가까운 점을 붙입니다. 후보가 있었던 점들을 돌려줍니다."""
-        nearest = {}
-        for c in sorted(cands):
-            nearest.setdefault(c[3], c)
-        for d, _, tid, i in sorted(nearest.values()):
-            if tid in used_tids or i in used_rows:
-                continue
-            used_tids.add(tid)
-            used_rows.add(i)
-            matched[tid] = projected[i]
-        return set(nearest)
-    # 가장 가까운 박스를 다른 점에 내준 점(bumped)은 정지로 보였던 박스(extra_tracks)에도 붙이지 않습니다.
-    bumped = take(pairs(tracks, gate_px)) - used_rows
-    if extra_tracks is not None and len(extra_tracks):
-        moving_ids = {int(t[4]) for t in tracks}
-        take([c for c in pairs([t for t in extra_tracks if int(t[4]) not in moving_ids], 0.0) if c[3] not in bumped])
-    return matched, projected
-
-
-def shared_box_points(tracks, matched, projected, gate_px):
-    """박스에 못 붙은 레이더 점 가운데, 다른 레이더 점이 붙은 박스의 하단 띠 gate_px 안에 있는 것
-    [(row, 그 박스 tid, 그 박스에 붙은 점 row)]. 박스는 1:1이라 가까운 점 하나만 붙고, 나머지 점이 여기에 나옵니다
-    (차 한 대를 레이더가 점 둘로 잡은 경우 등). tracks·matched·projected: associate_radar_tracks에 넘긴 박스와 그 결과."""
-    held = {id(row) for row, _ in matched.values()}
-    boxes = {int(t[4]): t for t in tracks if int(t[4]) in matched}
-    out = []
-    for row, uv in projected:
-        if id(row) in held:
-            continue
-        near = [(box_point_distance(t, uv[0], uv[1]), tid) for tid, t in boxes.items()]
-        near = [x for x in near if x[0] <= gate_px]
-        if near:
-            tid = min(near)[1]
-            out.append((row, tid, matched[tid][0]))
-    return out
-
-
-def shared_box_frames(ev, shared_votes, offset):
-    """판정 구간(vote_event_track과 같은 구간) 동안 이 레이더 점이 다른 레이더 점과 한 박스에 함께 걸려 있던 기록
-    (이 점이 박스에 붙었든 옆에 있었든) → (프레임 수, 가장 자주 함께 걸린 박스의 클래스,
-    그 박스의 가장 느린 점보다 빨랐던 정도 km/h 중앙값).
-    shared_votes: 프레임마다 적어 둔 [(카메라 시각, 레이더 id, 박스 tid, 박스 클래스, 가장 느린 점과의 속도 차 km/h), ...]
-    (Camera.assoc_shared). 기록이 없으면 (0, None, None)."""
-    t0 = float(ev['window_arrival'][0]) + offset - 0.5
-    t1 = float(ev['decision_arrival']) + offset + 0.2
-    rows = [v for v in list(shared_votes or []) if v[1] == ev['radar_id'] and t0 <= v[0] <= t1]
-    if not rows:
-        return 0, None, None
-    classes = [v[3] for v in rows]
-    diffs = sorted(v[4] for v in rows)
-    return len(rows), max(set(classes), key=classes.count), diffs[len(diffs) // 2]
-
-
-def box_range_ratio(ev, range_votes, offset):
-    """판정 구간(vote_event_track과 같은 구간) 동안 '이 레이더 점의 거리 ÷ 그 점이 붙은 박스의 지면 거리'
-    → (프레임 수, 중앙값). 진짜 차의 점이면 1에 가깝고(현장 기록 1.02~1.17), 허상은 같은 차보다 멀리 찍혀 큽니다(1.6).
-    range_votes: 프레임마다 적어 둔 [(카메라 시각, 레이더 id, 거리 비율), ...](Camera.assoc_range). 기록이 없으면 (0, None)."""
-    t0 = float(ev['window_arrival'][0]) + offset - 0.5
-    t1 = float(ev['decision_arrival']) + offset + 0.2
-    vals = sorted(v[2] for v in list(range_votes or []) if v[1] == ev['radar_id'] and t0 <= v[0] <= t1)
-    return (len(vals), vals[len(vals) // 2]) if vals else (0, None)
-
-
-def radar_approach_kmh(hist, rows, t):
-    """레이더 점마다 거리 변화로 잰 다가오는 속도(km/h, 멀어지면 음수) → {레이더 id: 속도 또는 None}.
-    hist: {레이더 id: deque[(레이더 프레임 도착 시각, 거리 m)]}(Camera.radar_range_hist, 여기서 갱신). 최근 GHOST_APPROACH_SEC초의
-    거리 변화로 재고, 기록이 그 절반도 안 되면 None(아직 모름). 같은 id가 1초 넘게 끊겼거나 거리가 5m 넘게 튀면 다른 물체로 보고
-    새로 잽니다. 레이더가 보고한 속도는 멈춘 점에도 4~20km/h로 찍히는 일이 있어(11/16 녹화) 거리 변화로 잽니다."""
-    out = {}
-    for r in rows:
-        rid, rng = int(r['radar_id']), math.hypot(r['x_m'], r['y_m'])
-        h = hist.get(rid)
-        if h is None or t < h[-1][0] or t - h[-1][0] > 1.0 or abs(rng - h[-1][1]) > 5.0:
-            h = hist[rid] = deque()
-        if not h or t > h[-1][0]:
-            h.append((t, rng))
-        while t - h[0][0] > GHOST_APPROACH_SEC:
-            h.popleft()
-        span = h[-1][0] - h[0][0]
-        out[rid] = (h[0][1] - h[-1][1]) / span * 3.6 if span >= GHOST_APPROACH_SEC / 2 else None
-    for rid in [k for k, h in hist.items() if t - h[-1][0] > 1.0]:
-        del hist[rid]
-    return out
-
-
-def nearer_slower_points(rows, approach):
-    """레이더 점마다, 같은 방향(레이더에서 본 방위 차 GHOST_SAME_DIR_DEG 이내)으로 더 가까운 곳(이 점의 거리가 그 점 거리의
-    GHOST_RANGE_RATIO배 초과)에 있는, 실제로 다가오는 점(approach: radar_approach_kmh, GHOST_SLOW_APPROACH_KMH 이상) 가운데
-    가장 느린 점을 찾습니다 → [(점 row, 그 점보다 빠른 정도 km/h, 그 느린 점 row), ...]. 그런 점이 없으면 빠집니다.
-    레이더 허상은 진짜 점과 같은 방향에 더 멀리·더 빠르게 찍힙니다(11/20~26 현장 기록: 거리 1.5~2.8배, 10~25km/h 빠름).
-    앞차를 바짝 따라온 진짜 차는 거리가 1.0~1.1배라 여기에 안 걸립니다. 멈춰 있거나 멀어지는 점은 진짜 차가 아니라서
-    기준으로 삼지 않습니다(11/16 녹화: 19m에 멈춘 점·천천히 멀어지는 점 때문에 진짜 과속 2건이 허상으로 걸러짐)."""
-    out = []
-    for r in rows:
-        rng, az = math.hypot(r['x_m'], r['y_m']), math.atan2(r['y_m'], r['x_m'])
-        near = [q for q in rows if q is not r and (approach.get(int(q['radar_id'])) or 0.0) >= GHOST_SLOW_APPROACH_KMH
-                and math.hypot(q['x_m'], q['y_m']) * GHOST_RANGE_RATIO < rng
-                and abs(math.degrees(az - math.atan2(q['y_m'], q['x_m']))) <= GHOST_SAME_DIR_DEG]
-        if near:
-            slow = min(near, key=lambda q: float(q['speed_kmh']))
-            out.append((r, float(r['speed_kmh']) - float(slow['speed_kmh']), slow))
-    return out
-
-
-def nearer_slower_frames(ev, nearer_votes, offset):
-    """판정 구간(vote_event_track과 같은 구간) 동안 이 레이더 점이, 같은 방향으로 더 가까운 곳의 점보다 GHOST_FASTER_KMH 넘게
-    빨랐던 기록 → (프레임 수, 빠른 정도 km/h 중앙값, 가장 자주 나온 그 느린 점 id, 그 점 속도 중앙값).
-    nearer_votes: 프레임마다 적어 둔 [(카메라 시각, 레이더 id, 빠른 정도, 느린 점 id, 느린 점 속도), ...](Camera.assoc_nearer).
-    기록이 없으면 (0, None, None, None)."""
-    t0 = float(ev['window_arrival'][0]) + offset - 0.5
-    t1 = float(ev['decision_arrival']) + offset + 0.2
-    rows = [v for v in list(nearer_votes or []) if v[1] == ev['radar_id'] and t0 <= v[0] <= t1 and v[2] > GHOST_FASTER_KMH]
-    if not rows:
-        return 0, None, None, None
-    diffs, ids = sorted(v[2] for v in rows), [v[3] for v in rows]
-    top = max(set(ids), key=ids.count)
-    speeds = sorted(v[4] for v in rows if v[3] == top)
-    return len(rows), diffs[len(diffs) // 2], top, speeds[len(speeds) // 2]
-
-
-class RadarCameraCalibrationRecorder:
-    """보정용 쌍 수집: 움직이는 차량 박스가 1개인 카메라 프레임과, 설정 구역 안 객체가 1개인 레이더 프레임을 각각 jsonl로
-    남깁니다(ROI 판정 구역은 지금 보정값으로 만든 것이라 레이더 쪽에 적용하지 않음).
-    시간 맞추기와 호모그래피 계산은 오프라인 보정 도구가 합니다."""
-    _instance = None
-    _lock = threading.Lock()
-
-    @classmethod
-    def get(cls):
-        with cls._lock:
-            if cls._instance is None:
-                cls._instance = cls()
-            return cls._instance
-
-    def __init__(self):
-        root = Path(SYS_CFG["radar_camera"]["calibration_dir"])
-        if not root.is_absolute():
-            root = Path(PROJECT_ROOT) / root
-        root.mkdir(parents=True, exist_ok=True)
-        self.path = root / f"calib_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{os.getpid()}.jsonl"
-        self._file = self.path.open('a', encoding='utf-8', buffering=1)
-        self._write_lock = threading.Lock()
-        logger.info(f"[RADAR CALIB] 보정 데이터 수집 시작: {self.path}")
-
-    def _write(self, record):
-        with self._write_lock:
-            self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
-
-    def radar_hook(self, frame, objs):
-        """objs: 설정 구역 안 레이더 객체(ROI 판정 구역 제한 없음). 한 개뿐인 프레임만 기록합니다."""
-        if len(objs) == 1:
-            obj = objs[0]
-            self._write({"type": "radar", "client_id": frame.get('client_id'), "t": frame['arrival'], "id": int(obj['id']),
-                         "x": float(obj['x_m']),
-                         "y": float(obj['y_m']), "speed_kmh": float(obj['speed_kmh'])})
-
-    def camera_obs(self, camera_key, t_cam, pts, track, shape):
-        x1, y1, x2, y2 = (float(v) for v in track[:4])
-        self._write({"type": "camera", "cam": str(camera_key), "t": t_cam, "pts": pts, "tid": int(track[4]),
-                     "box": [x1, y1, x2, y2], "uv": [(x1 + x2) / 2.0, y2], "shape": [int(shape[0]), int(shape[1])]})
-
-
-def radar_log_points(rows, project, matched):
-    """분석용(.infer.jsonl "radar") 레이더 점: 차로 안이거나 움직이는(3km/h 이상) 점만
-    [레이더 id, 거리 m, x, y, 속도 km/h, 차로 안, 화면 u, v, 붙은 박스 tid]. matched: associate_radar_tracks 결과."""
-    tid_of = {int(row['radar_id']): int(tid) for tid, (row, _) in matched.items()}
-    points = []
-    for r in rows:
-        if not r['in_zone'] and abs(float(r['speed_kmh'])) < 3.0:
-            continue
-        x, y = float(r['x_m']), float(r['y_m'])
-        uv = project(x, y) if project is not None else None
-        points.append([int(r['radar_id']), round(math.hypot(x, y), 1), round(x, 2), round(y, 2),
-                       round(float(r['speed_kmh']), 1), bool(r['in_zone'])]
-                      + ([round(float(uv[0]), 1), round(float(uv[1]), 1)] if uv is not None else [None, None])
-                      + [tid_of.get(int(r['radar_id']))])
-    return points
-
-
-def radar_log_dropped(frame):
-    """분석용(.infer.jsonl "radar") 레이더가 보냈지만 버린 물체(status 0이 아님, 업체 정의 2 = 가드레일).
-    dropped_n = 그 프레임에서 버린 개수, dropped = 그중 움직이는(3km/h 이상) 것만 [레이더 id, 거리 m, x, y, 속도 km/h, status].
-    진짜 가드레일은 멈춰 있어 움직이는 것만 적습니다. 판정·화면·관제 전송에는 쓰지 않습니다
-    (레이더가 차를 놓친 동안 그 차가 가드레일로 왔는지 확인용)."""
-    if frame is None:
-        return {}
-    rows = frame.get('dropped') or []
-    moving = []
-    for o in rows:
-        kmh = float(o['speed_mps']) * 3.6
-        if kmh >= 3.0:
-            x, y = float(o['x_m']), float(o['y_m'])
-            moving.append([int(o['id']), round(math.hypot(x, y), 1), round(x, 2), round(y, 2), round(kmh, 1), int(o['status'])])
-    return {"dropped_n": len(rows), "dropped": moving}
-
-
-def vote_event_track(ev, votes, offset):
-    """판정 구간(측정 구간 시작 0.5초 전 ~ 판정 0.2초 뒤) 동안 이 레이더 점이 붙었던 박스 tid 표
-    → (다수 tid 또는 None, {tid: 표}). 1등이 3표 이상이고 전체의 60% 이상이어야 다수 tid입니다.
-    votes: 프레임마다 적어 둔 연결 [(카메라 시각, 레이더 id, 박스 tid, 박스 클래스), ...](Camera.assoc_votes)."""
-    if not votes:
-        return None, {}
-    t0 = float(ev['window_arrival'][0]) + offset - 0.5
-    t1 = float(ev['decision_arrival']) + offset + 0.2
-    counts = {}
-    for ct, rid, tid, _ in list(votes):
-        if rid == ev['radar_id'] and t0 <= ct <= t1:
-            counts[tid] = counts.get(tid, 0) + 1
-    if not counts:
-        return None, {}
-    tid, n = max(counts.items(), key=lambda kv: kv[1])
-    if n >= 3 and n / float(sum(counts.values())) >= 0.6:
-        return tid, counts
-    return None, counts
-
-
-def pick_event_box(voted, counts, single, live):
-    """과속 이벤트의 레이더 점이 붙은 박스를 고릅니다 → (박스 tid 또는 None, 고른 방법).
-    voted·counts: 판정 구간 다수결(vote_event_track), single: 판정 순간 한 프레임 연결(박스 하단 띠 + 레이더 거리-박스
-    크기 검사, 없으면 None), live: 지금 화면의 박스 {tid: track}.
-    - "vote": 다수결 박스가 지금 화면에 있고, 한 프레임 연결도 있거나 그 박스 표가 6개 이상
-    - "frame": 위가 아니고, 한 프레임 연결이 있으며 표가 없거나 그 박스가 표 1등
-    - "conflict": 한 프레임 연결이 표 1등과 달라 고르지 않음(tid None)
-    - None: 한 프레임 연결도 믿을 다수결도 없음(tid None)"""
-    if voted is not None and voted in live and (single is not None or counts.get(voted, 0) >= 6):
-        return voted, "vote"
-    if single is not None and (not counts or single == max(counts, key=counts.get)):
-        return single, "frame"
-    return None, ("conflict" if single is not None else None)
-
-
-# 과속 판정에서 레이더 점을 붙여 보는 박스: 과속 대상 차량 + 대상이 아닌 물체
-RADAR_BOX_CLASSES = (*TARGET_VEHICLES, *SPEEDING_EXCLUDED_CLASSES)
-
-
-def speeding_box_verdict(assoc_tid, counts, class_of):
-    """레이더 과속 이벤트에 붙은 박스로 관제에 보낼지 정합니다.
-    assoc_tid: 다수결·한 프레임 연결로 고른 박스(없으면 None), counts: 판정 구간 {박스 tid: 붙은 프레임 수},
-    class_of(tid): 그 박스의 클래스 번호.
-    - 고른 박스가 승용차·트럭·야드트럭이면 그 차의 과속입니다(보냄).
-    - 고른 박스가 컨테이너·리치스태커면 과속으로 보지 않습니다(안 보냄, 그 이름을 돌려줌).
-    - 고른 박스가 없으면, 판정 구간에 차량 박스가 GHOST_MIN_BOX_FRAMES 프레임 이상 붙었을 때만 차가 있었던 것으로
-      봅니다. 그만큼 안 붙었으면 과속으로 보지 않습니다(안 보냄, ghost·excluded는 no_vehicle_kind가 가름).
-    반환 (과속 차량 박스 tid 또는 None, 대상이 아닌 물체 이름 또는 None, 차량 박스 프레임 수,
-          대상이 아닌 박스 프레임 수, 보낼 차가 있었는지)."""
-    target = max((n for tid, n in counts.items() if class_of(tid) in TARGET_VEHICLES), default=0)
-    others = {tid: n for tid, n in counts.items() if class_of(tid) in SPEEDING_EXCLUDED_CLASSES}
-    other = max(others.values(), default=0)
-    excluded = None
-    if assoc_tid is not None and class_of(assoc_tid) in SPEEDING_EXCLUDED_CLASSES:
-        excluded, assoc_tid = SPEEDING_CLASS_NAMES[class_of(assoc_tid)], None
-    elif assoc_tid is None and target < GHOST_MIN_BOX_FRAMES <= other:
-        excluded = SPEEDING_CLASS_NAMES[class_of(max(others, key=others.get))]
-    has_vehicle = excluded is None and (assoc_tid is not None or target >= GHOST_MIN_BOX_FRAMES)
-    return assoc_tid, excluded, target, other, has_vehicle
-
-
-def speeding_scene(tracks, track_map, radar_log, radar_id, box_tid):
-    """과속 판정 순간의 화면(추론 프레임 좌표). 안 보낸 과속의 증거 사진에 그립니다(make_unsent_evidence_image).
-    boxes: 레이더 점을 붙여 보는 박스 전부 [x1, y1, x2, y2, 종류 이름, tid], points: 레이더 점 전부 [레이더 id, 화면 u, v,
-    속도 km/h, 붙은 박스 tid], box_tid: 이 과속의 레이더 점이 붙은 박스(못 골랐으면 다른 점과 함께 걸린 박스, 그것도 없으면
-    None), same_box: 그 점과 한 박스에 걸린 다른 레이더 점 id. radar_log: 이 프레임 레이더 기록(Camera.radar_log)."""
-    boxes = [[int(t[0]), int(t[1]), int(t[2]), int(t[3]), SPEEDING_CLASS_NAMES[track_map[int(t[4])]], int(t[4])]
-             for t in tracks if track_map.get(int(t[4])) in RADAR_BOX_CLASSES]
-    points = [[p[0], p[6], p[7], p[4], p[8]] for p in (radar_log or {}).get("points") or [] if p[6] is not None]
-    shared_tid, same = next(((tid, ids) for tid, ids in (radar_log or {}).get("on_box") or [] if radar_id in ids), (None, []))
-    return {"boxes": boxes, "points": points, "box_tid": box_tid if box_tid is not None else shared_tid,
-            "same_box": [i for i in same if i != radar_id]}
-
-
-class SpeedingDetector(BaseEventDetector):
-    gui_name = "SPEEDING"
-    # 과속은 자기 수신기(SpeedFrameReader: 프레임별 PTS·원본 링버퍼)로 모든 프레임을 받습니다(레이더 시각 맞춤).
-    stream_reader = "SpeedFrameReader"
-    stream_all_frames = True
-
-    def process(self, tracks, track_map, frame, fid, **kwargs):
-        """판정은 레이더 판정기(RadarSpeedJudge)가 센서 속도로 합니다. 실제 MSE 레이더가 없으면 이벤트도 없습니다."""
-        if kwargs.get('radar_judge') is None:
-            return []
-        return self._process_radar_judge(tracks, track_map, frame, fid, **kwargs)
-
-    def _process_radar_judge(self, tracks, track_map, frame, fid, **kwargs):
-        """레이더 판정기가 낸 이벤트를 기존 dispatch 형식으로 바꿉니다. 판정 구역은 레이더 쪽(ROI를 바꾼 다각형)이고,
-        차량 박스 연결은 ROI(단속 차로)에 걸친 박스만 씁니다."""
-        judge = kwargs['radar_judge']
-        camera_key = kwargs.get('camera_key')
-        project = kwargs.get('radar_projector')
-        offset = float(kwargs.get('radar_latency_offset', 0.0))
-        camera_time = kwargs.get('camera_time')
-        pts_at = kwargs.get('pts_at')
-        gate = float(kwargs.get('radar_assoc_gate_px', 80))
-        privacy_tracks = kwargs.get('privacy_tracks', [])
-        h, w = (frame.shape[:2] if frame is not None else (0, 0))
-        triggered = []
-        moving = kwargs.get('radar_moving_tracks')
-        moving = moving if moving is not None else tracks
-        votes = kwargs.get('radar_votes')
-        for ev in judge.pop_events(camera_key):
-            # 이 레이더 점이 붙은 박스: 판정 구간 다수결과 판정 순간 한 프레임 연결로 고릅니다(pick_event_box).
-            assoc_track, single = None, None
-            if project is not None and camera_time is not None:
-                # 이 카메라 프레임과 같은 순간의 레이더 위치(카메라 시각 - 지연 차)로 박스를 찾습니다.
-                pos = judge.position_at(ev['seq'], camera_time - offset)
-                if pos is not None:
-                    row = {'radar_id': ev['radar_id'], 'x_m': pos[0], 'y_m': pos[1], 'speed_kmh': pos[2]}
-                    matched, _ = associate_radar_tracks(moving, track_map, [row], project, gate, frame_shape=frame.shape
-                                                        if frame is not None else None,
-                                                        focal_px=projection_focal_px(frame.shape if frame is not None else None,
-                                                                                     kwargs.get('radar_camera_cfg')),
-                                                        roi_poly=self.roi_poly if len(self.roi_poly) >= 3 else None,
-                                                        classes=RADAR_BOX_CLASSES)
-                    if matched:
-                        single = next(iter(matched))
-            voted, counts = vote_event_track(ev, votes, offset)
-            live = {int(t[4]): t for t in tracks}
-            assoc_tid, method = pick_event_box(voted, counts, single, live)
-            # 판정 순간 화면 기록: 이 점이 붙은 박스는 위에서 고른 박스, 못 골랐으면 판정 구간에 가장 많이 붙은 박스
-            scene = speeding_scene(tracks, track_map, kwargs.get('radar_log'), ev['radar_id'],
-                                   assoc_tid if assoc_tid is not None else (max(counts, key=counts.get) if counts else None))
-            # 붙은 박스가 과속 대상(승용차·트럭·야드트럭)인지 봅니다. 컨테이너·리치스태커면 과속으로 보지 않습니다.
-            # 박스 클래스는 지금 화면의 박스(track_map), 화면에서 사라진 박스는 표에 적어 둔 클래스로 압니다.
-            vote_class = {int(v[2]): int(v[3]) for v in list(votes or [])}
-            assoc_tid, excluded_class, box_frames, other_frames, has_vehicle = speeding_box_verdict(
-                assoc_tid, counts, lambda box_tid: track_map.get(box_tid, vote_class.get(box_tid)))
-            if excluded_class:
-                logger.info(f"[RADAR SPEEDING] R{ev['radar_id']} seq={ev['seq']} {ev['median_kmh']:.1f}km/h는 레이더 점이 "
-                            f"{excluded_class} 상자에 붙어({other_frames}프레임) 과속으로 보지 않습니다.")
-            # 다른 레이더 점이 붙은 박스 옆에 있던 기록(ghost·excluded를 가르는 데 씀, no_vehicle_kind)
-            shared_frames, shared_class, shared_faster = shared_box_frames(ev, kwargs.get('radar_shared_votes'), offset)
-            if (has_vehicle and shared_frames >= GHOST_MIN_BOX_FRAMES and shared_faster is not None
-                    and shared_faster > GHOST_FASTER_KMH):
-                # 한 박스에 레이더 점이 여럿이면 가장 느린 점이 그 차의 속도입니다. 그보다 GHOST_FASTER_KMH 넘게 빠른 점은
-                # 박스가 붙었어도 그 차의 과속이 아닙니다(레이더 허상: 같은 차가 더 멀리·더 빠르게 한 번 더 찍힌 점.
-                # 진짜 점이 판정 구역을 벗어나면 허상이 그 박스를 물려받아 박스 프레임 수로는 못 거릅니다). 안 보냅니다.
-                logger.info(f"[RADAR SPEEDING] R{ev['radar_id']} seq={ev['seq']} {ev['median_kmh']:.1f}km/h는 같은 박스의 "
-                            f"가장 느린 레이더 점보다 {shared_faster:.1f}km/h 빨라({shared_frames}프레임) 그 차의 과속으로 "
-                            f"보지 않습니다.")
-                assoc_tid, has_vehicle = None, False
-            range_frames, range_ratio = box_range_ratio(ev, kwargs.get('radar_range_votes'), offset)
-            if has_vehicle and range_frames >= GHOST_MIN_BOX_FRAMES and range_ratio > GHOST_RANGE_RATIO:
-                # 레이더 점이 붙은 박스보다 GHOST_RANGE_RATIO배 넘게 멀리 찍혔습니다. 그 박스의 차가 낸 점이 아닙니다
-                # (레이더 허상: 같은 차가 더 멀리·더 빠르게 한 번 더 찍힌 점. 진짜 점이 안 잡혀 속도 비교를 못 할 때도 거름). 안 보냅니다.
-                logger.info(f"[RADAR SPEEDING] R{ev['radar_id']} seq={ev['seq']} {ev['median_kmh']:.1f}km/h는 붙은 박스보다 "
-                            f"{range_ratio:.2f}배 멀리 찍혀({range_frames}프레임) 그 차의 과속으로 보지 않습니다.")
-                assoc_tid, has_vehicle = None, False
-            nearer_frames, nearer_faster, nearer_id, nearer_kmh = nearer_slower_frames(ev, kwargs.get('radar_nearer_votes'), offset)
-            if has_vehicle and nearer_frames >= GHOST_MIN_BOX_FRAMES:
-                # 같은 방향으로 더 가까운 곳에 GHOST_FASTER_KMH 넘게 느린 점이 있었습니다. 그 느린 점이 진짜 차이고 이 점은 그 차가
-                # 더 멀리·더 빠르게 한 번 더 찍힌 허상입니다(진짜 점이 화면 밖으로 나가 박스에 안 붙어 있어 위 두 규칙이
-                # 못 거르는 경우). 박스가 붙었어도 안 보냅니다.
-                logger.info(f"[RADAR SPEEDING] R{ev['radar_id']} seq={ev['seq']} {ev['median_kmh']:.1f}km/h는 같은 방향으로 더 "
-                            f"가까운 R{nearer_id}({nearer_kmh:.1f}km/h)보다 {nearer_faster:.1f}km/h 빨라({nearer_frames}프레임) "
-                            f"그 차의 허상으로 봅니다.")
-                assoc_tid, has_vehicle = None, False
-            if project is not None and not has_vehicle:
-                # 관제로 안 가는 과속(차량 상자 없음·대상 아닌 물체): 이 점의 재검출로 보고 뺐던 트랙을 다시 판정하게 합니다.
-                judge.release(ev['seq'])
-            if assoc_tid is not None:
-                # 같은 상자: same_box_guard_sec 안에 이 카메라에서 같은 차량 상자에 붙어 과속을 낸 레이더 점이 있으면
-                # 속도·간격이 달라도 같은 차(레이더가 차 한 대를 점 둘로 잡음). 차량 상자 하나가 차 한 대라는 전제.
-                now_m = time.monotonic()
-                guard = float(self.config.get("same_box_guard_sec", 3.0))
-                recent = self.__dict__.setdefault("_recent_box_events", deque(maxlen=32))
-                dup = next((r for r in recent if r[1] == assoc_tid and now_m - r[0] <= guard), None)
-                if dup is not None:
-                    logger.info(f"[RADAR SPEEDING] R{ev['radar_id']} seq={ev['seq']} {ev['median_kmh']:.1f}km/h는 "
-                                f"{now_m - dup[0]:.1f}초 전 과속을 낸 R{dup[2]}({dup[3]:.1f}km/h)와 같은 차 박스(tid {assoc_tid})에 "
-                                f"붙어 같은 차로 보고 이벤트를 내지 않습니다.")
-                    continue
-                recent.append((now_m, assoc_tid, ev['radar_id'], float(ev['median_kmh'])))
-                assoc_track = live[assoc_tid]
-            if assoc_track is not None:
-                bbox = assoc_track[:4]
-                class_id = track_map.get(assoc_tid)
-                objects = [{'label': 'car' if class_id == ID_G_CAR else 'truck', 'box': [int(x) for x in bbox],
-                            'score': float(assoc_track[5]), 'tid': assoc_tid, 'class_id': int(class_id),
-                            'speed_kmh': round(ev['median_kmh'], 1), 'radar_id': ev['radar_id']}]
-            else:
-                bbox = [0, 0, max(0, w - 1), max(0, h - 1)]
-                objects = [{'label': 'radar_vehicle', 'box': [int(x) for x in bbox], 'score': 1.0,
-                            'tid': ev['tid'], 'class_id': -1,
-                            'speed_kmh': round(ev['median_kmh'], 1), 'radar_id': ev['radar_id']}]
-            fullres_window, radar_path = None, []
-            if callable(pts_at):
-                event_pts, ring_dir = pts_at(ev['decision_arrival'] + offset)
-                # 측정 구간이 길어(먼 곳 수십 m) 기본 원본 구간은 판정 순간 앞 1.5초까지만(따라가며 고른 구간이 없을 때)
-                start_pts, start_ring = pts_at(max(ev['window_arrival'][0], ev['decision_arrival'] - 1.5) + offset)
-                if event_pts is not None and ring_dir and start_ring == ring_dir:
-                    fullres_window = {'event_pts': event_pts, 'start_pts': start_pts, 'ring_dir': ring_dir}
-                # 이 차가 판정 전에 지나온 레이더 경로 [pts, 거리, 속도, (화면 u, v)]. 번호판 원본은 이 경로와 판정 뒤 따라간
-                # 경로에서 레이더 점이 화면 안에 있던 동안 전부를 원본 링버퍼에서 꺼냅니다(screen_window).
-                for t_arr, x, y, kmh in ev.get('path') or []:
-                    q_pts, _ = pts_at(t_arr + offset)
-                    if q_pts is None:
-                        continue
-                    uv = project(x, y) if project is not None else None
-                    radar_path.append([round(float(q_pts), 4), round(math.hypot(x, y), 2), round(float(kmh), 1)]
-                                      + ([round(float(uv[0]), 1), round(float(uv[1]), 1)] if uv is not None else []))
-            triggered.append({
-                'tid': ev['tid'],
-                'bbox': bbox,
-                'frame': frame.copy() if frame is not None else None,
-                'fid': fid,
-                'privacy_tracks': privacy_tracks,
-                'privacy_fid': fid,
-                'objects': objects,
-                'fullres_window': fullres_window,
-                'radar_path': radar_path,
-                'decision_trace': {
-                    'detector': 'SpeedingDetector',
-                    'reason': 'radar_track_median_speed_exceeded',
-                    'radar_client_id': getattr(judge.radar, 'client_id', None),
-                    'radar_id': ev['radar_id'], 'radar_track_seq': ev['seq'],
-                    'speed_kmh': round(ev['median_kmh'], 2),
-                    'speed_min_kmh': round(ev['min_kmh'], 2), 'speed_max_kmh': round(ev['max_kmh'], 2),
-                    'samples': ev['samples'],
-                    'window_sec': round(ev['window_arrival'][1] - ev['window_arrival'][0], 2),
-                    'measure_m': ev.get('measure_m'), 'window_range_m': ev.get('window_range_m'),
-                    # 분석용: 판정한 까닭, ROI 차로 안 샘플 수, 이 트랙을 처음 본 거리·시각(판정 기준 초),
-                    # 측정 구간 레이더 값 하나하나 [판정 기준 초, 거리 m, x, y, 속도 km/h]
-                    'decided_by': ev.get('decided_by'), 'lane_hits': ev.get('lane_hits'),
-                    'track_first_range_m': ev.get('track_first_range_m'), 'track_first_sec': ev.get('track_first_sec'),
-                    'window_samples': ev.get('window_samples'),
-                    'speed_limit_kmh': ev['limit_kmh'], 'margin_kmh': ev['margin_kmh'],
-                    'threshold_kmh': ev['threshold_kmh'],
-                    'radar_sensor_ts': ev['sensor_ts'], 'radar_x_m': round(ev['x_m'], 2), 'radar_y_m': round(ev['y_m'], 2),
-                    'camera_association': 'matched' if assoc_track is not None else (
-                        'no_calibration' if project is None else (
-                            'excluded' if excluded_class else ('conflict' if method == 'conflict' else 'no_match'))),
-                    'camera_tid': assoc_tid,
-                    'assoc_method': method, 'assoc_votes': {str(k): v for k, v in counts.items()},
-                    'assoc_single_frame': single,
-                    # 판정 구간 동안 이 레이더 점에 차량 박스가 붙은 프레임 수와, 보낼 차가 있었는지(False면 관제로 안 보냄,
-                    # no_vehicle_kind). 보정값이 없으면(투영 불가) 알 수 없어 None.
-                    'vehicle_box_frames': box_frames,
-                    'vehicle_box': None if project is None else has_vehicle,
-                    # 레이더 점이 과속 대상이 아닌 물체에 붙었으면 그 이름(container·reachstacker)과 붙은 프레임 수
-                    'excluded_class': excluded_class, 'excluded_box_frames': other_frames,
-                    # 판정 구간 동안 이 레이더 점이 다른 레이더 점과 한 박스에 함께 걸린 프레임 수, 그 박스가 과속 대상 차량인지,
-                    # 그 박스의 가장 느린 점보다 빨랐던 정도(km/h 중앙값). GHOST_MIN_BOX_FRAMES 프레임 이상 GHOST_FASTER_KMH
-                    # 넘게 빨랐으면 박스가 붙었어도 안 보냅니다(vehicle_box False, excluded: no_vehicle_kind)
-                    'shared_box_frames': shared_frames,
-                    'shared_box_vehicle': shared_class in TARGET_VEHICLES if shared_class is not None else None,
-                    'shared_faster_kmh': round(shared_faster, 1) if shared_faster is not None else None,
-                    # 판정 구간 동안 이 점의 거리 ÷ 붙은 박스의 지면 거리(중앙값)와 그 프레임 수. GHOST_MIN_BOX_FRAMES 프레임 이상
-                    # GHOST_RANGE_RATIO 넘게 멀었으면 박스가 붙었어도 안 보냅니다(vehicle_box False, excluded: no_vehicle_kind)
-                    'box_range_frames': range_frames,
-                    'box_range_ratio': round(range_ratio, 2) if range_ratio is not None else None,
-                    # 판정 구간 동안 이 점이 같은 방향으로 더 가까운 곳의 점보다 GHOST_FASTER_KMH 넘게 빨랐던 프레임 수, 빠른 정도
-                    # (km/h 중앙값), 그 느린 점의 id와 속도. GHOST_MIN_BOX_FRAMES 프레임 이상이면 그 차의 허상으로 보고
-                    # 박스가 붙었어도 안 보냅니다(vehicle_box False, excluded: no_vehicle_kind)
-                    'nearer_slower_frames': nearer_frames,
-                    'nearer_faster_kmh': round(nearer_faster, 1) if nearer_faster is not None else None,
-                    'nearer_slower_id': nearer_id,
-                    'nearer_slower_kmh': round(nearer_kmh, 1) if nearer_kmh is not None else None,
-                    # 판정 순간의 박스·레이더 점(speeding_scene). 안 보낸 과속의 증거 사진에 그립니다
-                    'scene': scene,
-                    'latency_offset_sec': offset,
-                    'radar_source': 'umrr11_t132_mse_live',
-                }
-            })
-        return triggered
 
 
 # ==========================================
@@ -5333,7 +3527,7 @@ class ConeNgGroup:
 class ConeNgDetector(BaseEventDetector):
     """콘 미제거 출차(NG): 양하 후 착지한 컨테이너에 콘이 달린 채 YT가 출발하면 NG입니다(판정은 ConeNgFusion).
 
-    run_logic이 넘기는 값: camera_key, source_frame(수신기 원본 프레임, 가로 1920), camera_time(받은 시각, 과속 수신기면 PTS 기준).
+    run_logic이 넘기는 값: camera_key, source_frame(수신기 원본 프레임, 가로 1920), camera_time(받은 시각).
     원본 프레임이 없으면 추론 프레임으로 대신하지만 콘·번호가 작아 권장하지 않습니다."""
     gui_name = "CONE_NG"
     TID_BASE = 900000  # 이벤트 tid = TID_BASE + 그룹 세션 번호(차량 추적 ID와 겹치지 않게)
@@ -6367,12 +4561,10 @@ def topdown_privacy_tracks(t_topdown):
 
 def event_model_keys(events):
     """설정된 이벤트가 쓰는 메인·topdown 모델 키입니다(NPU에 올릴 모델).
-    과속: 메인 V2(speeding.dxnn: 승용차·트럭·컨테이너·리치스태커·야드트럭). YT: topdown(같은 엔진을 같이 씀).
+    YT: topdown(같은 엔진을 같이 씀).
     콘 NG의 side·cone 모델은 ConeObserver가 올립니다(NG 사진 블러용 사람도 side). 매 프레임 돌리는 것은
     main의 run_camera_inference입니다."""
     keys = []
-    if SPEEDING_EVENT in events:
-        keys.append("MAIN_V2")
     if any(name in events for name in PERSON_TOPDOWN_EVENTS if name not in HANJIN_PERSON_EVENTS):
         keys.append(TOPDOWN_MODEL)
     if SEASIDE_PERSON_EVENT in events and seaside_person_model() not in keys:
@@ -8541,7 +6733,6 @@ class NoVestDetector(NoHelmetDetector):
 
 
 EVENT_REGISTRY = {
-    SPEEDING_EVENT: SpeedingDetector,
     CONE_NG_EVENT: ConeNgDetector,
     YT_HEAD_CRUSH_EVENT: YTHeadCrushDetector,
     YT_ZONE_PERSON_EVENT: YTZonePersonDetector,
@@ -8768,14 +6959,13 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
                     url = batch[local_idx]
                     ip = extract_ip(url)
 
-                    print(f"[{ip}] 2.과속 3.콘 미제거 출차 4.YT 헤드압착 5.YT 위험구역 사람 진입 6.해측 추락 방지 "
+                    print(f"[{ip}] 3.콘 미제거 출차 4.YT 헤드압착 5.YT 위험구역 사람 진입 6.해측 추락 방지 "
                           f"7.작업중 트럭출발 감지")
                     evts = guarded_input(f"[{ip}] 이벤트 선택 (예: 1,3): ")
                     events = []
 
                     selected_events = {s.strip() for s in evts.split(',') if s.strip()}
 
-                    if '2' in selected_events: events.append(SPEEDING_EVENT)
                     if '3' in selected_events: events.append(CONE_NG_EVENT)
                     if '4' in selected_events: events.append(YT_HEAD_CRUSH_EVENT)
                     if '5' in selected_events: events.append(YT_ZONE_PERSON_EVENT)
@@ -8788,15 +6978,9 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
                         # YT 작업 차선 ROI(초록, 선택): 있으면 그 안의 YT만 감시하고, 없으면 화면 전체를 감시합니다.
                         if guarded_input("YT 작업 차선 ROI(초록)를 설정하시겠습니까? (없으면 화면 전체 감시) [y/N]: ").strip().lower() == 'y':
                             roi_p = get_roi_points_scaled(frames[local_idx], f"YT Work Lane (green) - CAM: {ip}")
-                    elif SPEEDING_EVENT in events:
-                        roi_p = get_roi_points_scaled(frames[local_idx], f"Polygon - CAM: {ip}")
                     # 콘 미제거 출차는 ROI 없이 화면 전체에서 컨테이너·콘을 찾습니다.
                     # YT 위험구역(5번, 노랑)은 그리지 않습니다. 감시가 시작되면 빈 샤시로 자동으로 만듭니다.
                     old_conf = configs.get(ip) or {}
-                    speeding_cfg = None
-                    if SPEEDING_EVENT in events:
-                        # 과속: 카메라별 설정(cameras.json event_config.speeding, 사람이 적은 값)은 다시 정해도 그대로 둡니다.
-                        speeding_cfg = (old_conf.get("event_config") or {}).get(SPEEDING_EVENT)
                     seaside_cfg = None
                     if SEASIDE_PERSON_EVENT in events:
                         # 해측: 안벽 끝선·바다 쪽 점·위험 구역을 그립니다(거리 측정 없음). 취소하면 기존 설정 유지.
@@ -8818,25 +7002,20 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
                     event_cfg = {}
                     if seaside_cfg is not None:
                         event_cfg[SEASIDE_PERSON_EVENT] = seaside_cfg
-                    if speeding_cfg:
-                        event_cfg[SPEEDING_EVENT] = speeding_cfg
                     old_early = (old_conf.get("event_config") or {}).get(EARLY_DEPART_EVENT)
                     if EARLY_DEPART_EVENT in events and old_early:
                         # 작업중 트럭출발 카메라별 설정(사람이 적은 값)은 다시 정해도 그대로 둡니다.
                         event_cfg[EARLY_DEPART_EVENT] = old_early
                     if event_cfg:
                         configs[ip]["event_config"] = event_cfg
-                    if SPEEDING_EVENT in events and old_conf.get("radar_client_id") is not None:
-                        # 과속 카메라의 레이더 번호(사람이 적은 값)는 다시 정해도 그대로 둡니다.
-                        configs[ip]["radar_client_id"] = old_conf["radar_client_id"]
                     if isinstance(old_status, dict):
                         kept_status = {name: on for name, on in old_status.items() if name in events}
                         if kept_status:
                             configs[ip]["receiver_event_status"] = kept_status
-                    # 관제 전송 꺼짐 시간대(receiver_event_off_hours): 과속을 고르면 기본값 17:30~08:00을 적고, 전에 적어 둔
+                    # 관제 전송 꺼짐 시간대(receiver_event_off_hours): 기본값이 있는 이벤트를 고르면 그 값을 적고, 전에 적어 둔
                     # 값은 그대로 둡니다.
                     off_hours = wizard_receiver_off_hours(events, old_conf.get("receiver_event_off_hours"))
-                    # 현장 스피커 방송(speaker_enable·ip_speaker·sound): 과속·콘 NG·해측·헤드압착 카메라에 묻지 않고
+                    # 현장 스피커 방송(speaker_enable·ip_speaker·sound): 방송하는 이벤트 카메라에 묻지 않고
                     # false·"none"·"none"으로 적어 둡니다(사람이 나중에 채움).
                     configs[ip].update(wizard_site_sound(events, old_conf))
                     if off_hours:
@@ -8947,1945 +7126,6 @@ def run_wizard_groups(rtsp_list, configs):
 # ==========================================
 
 
-class PacketRing:
-    """카메라 1대의 원본 HEVC 세그먼트 링버퍼.
-    상시 디코딩과 같은 ffmpeg 프로세스가 -c copy로 쓰므로 세그먼트 PTS가 frame_meta['pts']와 프레임 단위로 같습니다."""
-    LIST_NAME = "list.csv"
-
-    def __init__(self, cam_key, cfg):
-        self.ring_sec = max(4.0, float(cfg["ring_sec"]))
-        # -c copy는 키프레임에서만 잘리므로 세그먼트는 최소 1초(실제로는 GOP 길이)입니다.
-        # 개수를 ring_sec+2로 두면 보존 시간이 ring_sec 이상으로 보장됩니다.
-        self.wrap = int(math.ceil(self.ring_sec)) + 2
-        safe_key = re.sub(r"[^0-9A-Za-z_.-]", "_", str(cam_key))
-        self.root = Path(cfg["ring_dir"]) / safe_key
-        self.gen = 0
-
-    def new_generation(self):
-        """ffmpeg 재시작마다 PTS가 0부터 다시 시작하므로 실행마다 디렉터리를 새로 씁니다."""
-        self.gen += 1
-        self.root.mkdir(parents=True, exist_ok=True)
-        self._cleanup()
-        gen_dir = self.root / f"{os.getpid()}_{self.gen:04d}"
-        if gen_dir.exists():
-            shutil.rmtree(gen_dir, ignore_errors=True)
-        gen_dir.mkdir()
-        return gen_dir
-
-    def _cleanup(self):
-        """마지막 기록 후 ring_sec*3이 지난 이전 실행 디렉터리를 지웁니다(추출 대기 중인 요청 보호)."""
-        now = time.time()
-        for child in self.root.iterdir():
-            if not child.is_dir():
-                continue
-            try:
-                last = max([child.stat().st_mtime] + [f.stat().st_mtime for f in child.iterdir()])
-            except OSError:
-                continue
-            if now - last > self.ring_sec * 3:
-                shutil.rmtree(child, ignore_errors=True)
-
-    def segment_args(self, gen_dir):
-        # list_size를 wrap-1로 두어 지금 덮어쓰는 중인 파일이 목록에 남지 않게 합니다.
-        # muxdelay/muxpreload 0: mpegts 기본 지연(1.4초) 없이 라이브 showinfo PTS와 같은 값을 씁니다.
-        return ["-map", "0:v:0", "-an", "-c", "copy",
-                "-f", "segment", "-segment_time", "1", "-segment_format", "mpegts",
-                "-muxdelay", "0", "-muxpreload", "0", "-reset_timestamps", "0",
-                "-segment_wrap", str(self.wrap),
-                "-segment_list", str(gen_dir / self.LIST_NAME), "-segment_list_type", "csv",
-                "-segment_list_size", str(self.wrap - 1),
-                str(gen_dir / "seg_%03d.ts")]
-
-    @staticmethod
-    def read_list(gen_dir):
-        """[(파일명, 시작 PTS, 끝 PTS)] 시작 순. ffmpeg가 목록을 다시 쓰는 중이면 빈 목록일 수 있습니다."""
-        try:
-            text = (Path(gen_dir) / PacketRing.LIST_NAME).read_text(encoding="utf-8")
-        except OSError:
-            return []
-        entries = []
-        for line in text.splitlines():
-            parts = line.strip().split(",")
-            if len(parts) != 3:
-                continue
-            try:
-                entries.append((parts[0], float(parts[1]), float(parts[2])))
-            except ValueError:
-                continue
-        return sorted(entries, key=lambda e: e[1])
-
-    @staticmethod
-    def segments_for(gen_dir, t0, t1):
-        return [e for e in PacketRing.read_list(gen_dir) if e[2] > t0 and e[1] <= t1]
-
-
-MPEGTS_PTS_WRAP_SEC = 2 ** 33 / 90000.0  # mpegts 시각(33비트, 90kHz)이 한 바퀴 도는 시간: 약 95443.7초(26.5시간)
-
-
-class FullResExtractor:
-    """이벤트 구간 [t0, t1]의 원본 프레임을 링버퍼 세그먼트에서 디코딩해 이벤트 폴더에 저장합니다.
-    카메라마다 워커 1개로 직렬 처리합니다(카메라끼리는 동시에). 한 건에 약 10~13초라, 워커 하나를 모든 카메라가
-    나눠 쓰면 이벤트가 몰릴 때 대기 중 링버퍼가 덮어써져 번호판을 놓칩니다."""
-    _SHOWINFO_PTS_RE = re.compile(r"Parsed_showinfo.*?\bn:\s*\d+\s+pts:\s*(-?\d+)\s+pts_time:\s*(-?[\d.]+)")
-
-    def __init__(self, cfg):
-        self.cfg = cfg
-        self._workers = {}  # 카메라 ip -> (요청 큐, 워커 스레드)
-        self._lock = threading.Lock()
-
-    def request(self, job):
-        key = str(job.get("ip"))
-        with self._lock:
-            jobs, thread = self._workers.get(key) or (queue.Queue(maxsize=32), None)
-            if thread is None or not thread.is_alive():
-                thread = threading.Thread(target=self._worker, args=(jobs,), name=f"fullres-{job.get('cam_id')}",
-                                          daemon=True)
-                thread.start()
-            self._workers[key] = (jobs, thread)
-        try:
-            jobs.put_nowait(job)
-            return True
-        except queue.Full:
-            logger.warning(f"[FULLRES] 요청 큐가 가득 차 건너뜁니다. event_id={job.get('event_id')}")
-            return False
-
-    def _worker(self, jobs):
-        while True:
-            job = jobs.get()
-            try:
-                self._process(job)
-            except Exception as e:
-                logger.error(f"[FULLRES] 처리 실패 event_id={job.get('event_id')} | {e}\n{traceback.format_exc()}")
-
-    def _wait_segments(self, gen_dir, t0, t1, event_pts):
-        """t1까지 담긴 세그먼트가 닫힐 때까지 기다립니다. 재접속 등으로 끝내 안 오면 있는 것만 씁니다."""
-        deadline = time.monotonic() + max(0.0, t1 - event_pts) + 10.0
-        segs = []
-        while True:
-            segs = PacketRing.segments_for(gen_dir, t0, t1) or segs
-            if segs and segs[-1][2] >= t1:
-                return segs, True
-            if time.monotonic() > deadline:
-                return segs, False
-            time.sleep(0.5)
-
-    def _process(self, job):
-        started = time.monotonic()
-        gen_dir, t0, t1 = Path(job["ring_dir"]), job["t0"], job["t1"]
-        out_dir = Path(job["out_dir"])
-        meta = {k: job[k] for k in ("event_id", "event_name", "cam_id", "ip", "fid", "event_pts", "t0", "t1",
-                                    "every_n", "event_bbox", "inference_shape", "full_shape")}
-        if job.get("follow_boxes"):
-            meta["follow_boxes"] = job["follow_boxes"]
-        if job.get("evidence"):
-            meta["evidence"] = job["evidence"]
-        for key in ("radar_path", "search_box", "photo_source", "follow_end", "radar_away"):
-            if job.get(key):
-                meta[key] = job[key]
-        meta.update({"ring_dir": str(gen_dir), "created_at": now_kst().isoformat(), "frames": []})
-
-        segs, complete = self._wait_segments(gen_dir, t0, t1, job["event_pts"])
-        waited = time.monotonic() - started
-        out_dir.mkdir(parents=True, exist_ok=True)
-        if not segs:
-            meta["status"] = "no_segments"
-            self._write_meta(out_dir, meta)
-            logger.warning(f"[FULLRES] 링버퍼에 해당 구간이 없습니다. event_id={job['event_id']} window=[{t0:.3f},{t1:.3f}] ring={gen_dir}")
-            self._file_without_plate(out_dir, meta)
-            return
-
-        # 링이 덮어쓰기 전에 이벤트 폴더로 이어 붙여 고정합니다(mpegts는 바이트 연결로 이어집니다).
-        clip = out_dir / "clip.ts"
-        with open(clip, "wb") as dst:
-            for name, _, _ in segs:
-                with open(gen_dir / name, "rb") as src:
-                    shutil.copyfileobj(src, dst)
-        still_listed = {(e[0], e[1]) for e in PacketRing.read_list(gen_dir)}
-        overwritten = [name for name, start, _ in segs if (name, start) not in still_listed]
-        meta.update({"clip": clip.name, "segments": [list(e) for e in segs],
-                     "covered": [segs[0][1], segs[-1][2]], "complete": complete,
-                     "ring_overwrite_suspect": overwritten})
-
-        frames_dir = out_dir / "frames"
-        frames_dir.mkdir(exist_ok=True)
-        use_hw = bool(self.cfg["hwaccel"])
-        frames = self._decode(clip, job, frames_dir, use_hw)
-        if not frames and use_hw:
-            logger.warning(f"[FULLRES] VAAPI 디코딩 결과가 없어 CPU로 재시도합니다. event_id={job['event_id']}")
-            use_hw = False
-            frames = self._decode(clip, job, frames_dir, use_hw)
-
-        meta["frames"] = frames
-        meta["decode"] = {"hwaccel": use_hw, "wait_sec": round(waited, 3),
-                          "decode_sec": round(time.monotonic() - started - waited, 3),
-                          "elapsed_sec": round(time.monotonic() - started, 3)}
-        meta["status"] = "ok" if frames else "decode_failed"
-        self._write_meta(out_dir, meta)
-        if meta["status"] != "ok":
-            self._save_replay(job, gen_dir, out_dir, meta)
-            self._file_without_plate(out_dir, meta)
-        logger.info(
-            f"[FULLRES] event_id={job['event_id']} status={meta['status']} frames={len(frames)} "
-            f"window=[{t0:.3f},{t1:.3f}] covered=[{segs[0][1]:.3f},{segs[-1][2]:.3f}] complete={complete} "
-            f"wait={meta['decode']['wait_sec']}s decode={meta['decode']['decode_sec']}s dir={out_dir}"
-        )
-        if meta["status"] == "ok":
-            try:
-                # 번호판 인식기(검출 NPU·OCR CPU)와 결과 CSV는 하나라 카메라 워커끼리 한 건씩 씁니다(약 3초).
-                with PLR_LOCK:
-                    result = run_plr_on_fullres(out_dir, meta)
-                self._drop_unused_frames(out_dir, meta, result)
-            finally:
-                self._save_replay(job, gen_dir, out_dir, meta)
-                kind = NO_VEHICLE_EVENTS.get(str(meta.get("event_id")))
-                if kind:
-                    # 관제로 안 보내는 과속(excluded, 그 밖은 ghost): 안 쓴 원본을 지운 뒤 사진·원본을 그 폴더로 옮깁니다
-                    # (영상은 녹화가 끝나면 _queue_video_upload).
-                    try:
-                        gdir = move_no_vehicle_event(meta, out_dir, kind)
-                        logger.info(f"{NO_VEHICLE_LOG_TAG[kind]} 사진·원본을 옮겼습니다. event_id={meta.get('event_id')} dir={gdir}")
-                    except Exception as e:
-                        logger.error(f"{NO_VEHICLE_LOG_TAG[kind]} 사진·원본 옮기기 실패 event_id={meta.get('event_id')}: {e}")
-
-    def _file_without_plate(self, out_dir, meta):
-        """원본 추출이 실패해 번호판을 읽지 못한 과속: 차량번호가 없어 관제로 보내지 않으므로 기다리지 않고 바로 그렇게 알리고,
-        사진·원본을 ghost 폴더(규칙이 거른 과속이면 excluded)로 옮깁니다(영상은 녹화가 끝나면 _queue_video_upload)."""
-        if meta.get("event_name") != SPEEDING_EVENT:
-            return
-        kind = no_vehicle_kind(meta) or ("excluded" if speeding_in_off_hours(meta) else "ghost")
-        mark_unsent_speeding(meta.get("event_id"), kind)
-        logger.warning(f"{NO_VEHICLE_LOG_TAG[kind]} 원본 추출 실패({meta.get('status')})로 번호판을 읽지 못한 과속입니다. "
-                       f"관제로 보내지 않습니다. event_id={meta.get('event_id')}")
-        resolve_plate_future(meta.get("event_id"),
-                             {"text": "", "status": NO_VEHICLE_STATUS[kind] if kind == "excluded" else "원본 추출 실패"})
-        try:
-            gdir = move_no_vehicle_event(meta, out_dir, kind)
-            logger.info(f"{NO_VEHICLE_LOG_TAG[kind]} 사진·원본을 옮겼습니다. event_id={meta.get('event_id')} dir={gdir}")
-        except Exception as e:
-            logger.error(f"{NO_VEHICLE_LOG_TAG[kind]} 사진·원본 옮기기 실패 event_id={meta.get('event_id')}: {e}")
-
-    def _save_replay(self, job, gen_dir, out_dir, meta):
-        """과속 재현 묶음: clip.ts를 재현 구간(job["replay"]["window"])으로 다시 쓰고 레이더 값을 radar.jsonl로 남깁니다.
-        사진 뽑기·번호판 읽기가 끝난 뒤에 하므로 그쪽 동작과 시간은 그대로입니다. 실패해도 이벤트 처리는 이어집니다."""
-        replay = job.get("replay")
-        if not replay:
-            return
-        try:
-            c0, c1 = replay["window"]
-            segs = PacketRing.segments_for(gen_dir, c0, c1)
-            if segs:
-                tmp = out_dir / ".clip.tmp"
-                with open(tmp, "wb") as dst:
-                    for name, _, _ in segs:
-                        with open(gen_dir / name, "rb") as src:
-                            shutil.copyfileobj(src, dst)
-                # 쓰는 동안 링이 덮어쓴 세그먼트가 있으면(목록에서 빠짐) 길게 쓴 것을 버리고 처음 clip.ts를 둡니다.
-                listed = {(e[0], e[1]) for e in PacketRing.read_list(gen_dir)}
-                if all((name, start) in listed for name, start, _ in segs):
-                    tmp.replace(out_dir / "clip.ts")
-                    covered = [segs[0][1], segs[-1][2]]
-                else:
-                    tmp.unlink()
-                    covered = meta.get("covered")
-            else:
-                covered = meta.get("covered")
-            info = {"window": [c0, c1], "clip_covered": covered}
-            if replay.get("radar") is not None and covered:
-                info["radar"] = write_replay_radar(out_dir, replay, covered)
-            meta["replay"] = info
-            self._write_meta(out_dir, meta)
-            logger.info(f"[REPLAY] 재현 묶음 저장 event_id={job['event_id']} clip=[{covered[0]:.3f},{covered[1]:.3f}] "
-                        f"({covered[1] - covered[0]:.1f}초) radar={(info.get('radar') or {}).get('frames')}프레임")
-        except Exception as e:
-            logger.error(f"[REPLAY] 재현 묶음 저장 실패 event_id={job.get('event_id')}: {e}")
-
-    def _drop_unused_frames(self, out_dir, meta, result):
-        """번호판을 찾아보지 않은 원본 프레임 파일을 지웁니다. 초당 15장으로 뽑아 장수가 많은데(한 장 약 1.4MB),
-        PLR은 가까운 장부터 찾다가 번호판이 충분히 모이면 멈추므로 그보다 먼 장은 쓰이지 않습니다.
-        번호판 찾기가 돌지 않았으면(result 없음) 그대로 둡니다. 뽑았던 장수는 frames_extracted에 남깁니다."""
-        used = {r["frame"] for r in (result or {}).get("frames") or []}
-        if not used or len(used) >= len(meta["frames"]):
-            return
-        for f in meta["frames"]:
-            if f["file"] not in used:
-                try:
-                    os.remove(out_dir / f["file"])
-                except OSError:
-                    pass
-        meta["frames_extracted"] = len(meta["frames"])
-        meta["frames"] = [f for f in meta["frames"] if f["file"] in used]
-        self._write_meta(out_dir, meta)
-
-    @staticmethod
-    def _clip_wrap_offset(clip, t0):
-        """clip.ts의 첫 영상 시각과 t0를 견줘, 파일 시각이 몇 바퀴(26.5시간 단위) 돌았는지를 초로 돌려줍니다.
-        돌지 않았거나 첫 시각을 못 읽으면 0.0."""
-        try:
-            out = subprocess.run(
-                ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time",
-                 "-read_intervals", "%+#1", "-of", "csv=p=0", str(clip)],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10).stdout
-            first = float(out.strip().splitlines()[0].split(",")[0])
-        except Exception:
-            return 0.0
-        return round((float(t0) - first) / MPEGTS_PTS_WRAP_SEC) * MPEGTS_PTS_WRAP_SEC
-
-    def _decode(self, clip, job, frames_dir, use_hw):
-        full_w, full_h = job["full_shape"][1], job["full_shape"][0]
-        frame_size = full_w * full_h * 3 // 2
-        # clip.ts(mpegts) 안의 시각은 33비트라 약 26.5시간(MPEGTS_PTS_WRAP_SEC)마다 0으로 돌아갑니다. job의 t0·t1은
-        # 계속 늘어나는 시각이라, 카메라 연결이 26.5시간을 넘기면 둘이 한 바퀴(또는 여러 바퀴)만큼 어긋납니다.
-        # 파일 첫 시각으로 몇 바퀴 어긋났는지 구해, 고를 구간은 파일 시각으로 낮추고 결과 pts는 다시 올립니다.
-        wrap_offset = self._clip_wrap_offset(clip, job["t0"])
-        # 두 번째 select의 n은 첫 select를 통과한 프레임만 셉니다 → 구간 안에서 every_n장마다 1장.
-        vf = (f"select='between(t,{job['t0'] - wrap_offset:.6f},{job['t1'] - wrap_offset:.6f})',"
-              f"select='not(mod(n,{int(job['every_n'])}))'")
-        cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "info", "-copyts"]
-        if use_hw:
-            hw_device = str(SYS_CFG["video_decode"]["hw_device"]).strip()
-            cmd.extend(["-hwaccel", "vaapi", "-hwaccel_device", hw_device, "-hwaccel_output_format", "vaapi"])
-            vf += ",hwdownload,format=nv12"
-        cmd.extend(["-i", str(clip), "-an", "-vf", vf + "," + showinfo_filter(), "-vsync", "passthrough",
-                    "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1"])
-
-        pts_list = []
-        def drain(pipe):
-            time_base = None
-            for raw_line in iter(pipe.readline, b""):
-                line = raw_line.decode("utf-8", "replace")
-                time_base = showinfo_time_base(line) or time_base
-                m = self._SHOWINFO_PTS_RE.search(line)
-                if m:
-                    pts_list.append(showinfo_seconds(m.group(1), m.group(2), time_base) + wrap_offset)
-        quality = int(self.cfg["jpeg_quality"])
-        written = []
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        drain_thread = threading.Thread(target=drain, args=(proc.stderr,), daemon=True)
-        drain_thread.start()
-        try:
-            while True:
-                raw = proc.stdout.read(frame_size)
-                if len(raw) != frame_size:
-                    break
-                yuv = np.frombuffer(raw, dtype=np.uint8).reshape((full_h * 3 // 2, full_w))
-                bgr = cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_NV12)
-                name = f"frame_{len(written):03d}.jpg"
-                if cv2.imwrite(str(frames_dir / name), bgr, [cv2.IMWRITE_JPEG_QUALITY, quality]):
-                    written.append(name)
-        finally:
-            proc.stdout.close()
-            proc.wait(timeout=30)
-            drain_thread.join(timeout=2)
-        # showinfo는 출력 직전 필터라 n번째 출력 프레임과 n번째 pts 줄이 1:1입니다.
-        return [{"index": i, "file": f"frames/{name}",
-                 "pts": pts_list[i] if i < len(pts_list) else None,
-                 "dt_from_event": round(pts_list[i] - job["event_pts"], 4) if i < len(pts_list) else None}
-                for i, name in enumerate(written)]
-
-    @staticmethod
-    def _write_meta(out_dir, meta):
-        tmp = out_dir / ".fullres_meta.tmp"
-        tmp.write_text(json.dumps(to_json_safe(meta), ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(out_dir / "fullres_meta.json")
-
-
-FULLRES_EXTRACTOR = None
-PLR_LOCK = threading.Lock()
-REPLAY_RADAR_FILE = "radar.jsonl"
-
-
-def replay_request(cam, window, event_pts):
-    """과속 재현 묶음에 넣을 것(원본 추출 요청 때 잡아 둠): 재현 구간 window (시작 PTS, 끝 PTS), 레이더 입력,
-    영상 시각(PTS)↔PC 시각 맞춤값, 그때 설정. 레이더가 없거나 시각을 맞출 수 없으면 영상만 길게 저장합니다(radar None)."""
-    radar = cam.radar_provider if isinstance(cam.radar_provider, MseRadarInput) else None
-    cam_t0 = cam.reader.camera_time_of(window[0])
-    if radar is None or cam_t0 is None:
-        return {"window": window, "radar": None}
-    return {"window": window, "radar": radar,
-            "header": {"type": "header", "event_pts": event_pts, "client_id": radar.client_id,
-                       # 카메라 시각(PC monotonic) = PTS + pts_to_mono. 레이더 프레임의 arrival과 같은 시계입니다.
-                       "pts_to_mono": cam_t0 - window[0],
-                       "camera": {k: v for k, v in (cam.conf or {}).items() if k != "url"},
-                       "speeding": radar_speeding_cfg(radar.client_id),
-                       "radar_camera": radar_camera_cfg(radar.client_id),
-                       # 그때 설정 전체(모델·점수 기준 등). test_port.py가 이 설정으로 다시 돌립니다.
-                       "system_config": SYS_CFG}}
-
-
-def write_replay_radar(out_dir, replay, covered):
-    """clip.ts가 담은 구간 covered (시작 PTS, 끝 PTS)의 레이더 프레임을 radar.jsonl로 씁니다. 첫 줄은 header(시각 맞춤값·설정),
-    이어서 프레임마다 한 줄 {"type": "radar", "arrival", "timestamp_us", "objects", "dropped"}(받은 그대로).
-    돌려주는 값은 fullres_meta.json에 남길 요약."""
-    header = dict(replay["header"], clip_covered=list(covered))
-    # 영상 앞뒤 2초의 레이더 값까지(지연값만큼 어긋난 프레임과 트랙의 앞 기록)
-    shift = header["pts_to_mono"]
-    frames = replay["radar"].frames_between(covered[0] + shift - 2.0, covered[1] + shift + 2.0)
-    path = Path(out_dir) / REPLAY_RADAR_FILE
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(json.dumps(to_json_safe(header), ensure_ascii=False) + "\n")
-        for fr in frames:
-            f.write(json.dumps(to_json_safe({"type": "radar", "arrival": fr["arrival"], "timestamp_us": fr["timestamp_us"],
-                                             "objects": fr["objects"], "dropped": fr["dropped"]}),
-                               ensure_ascii=False) + "\n")
-    return {"file": path.name, "frames": len(frames),
-            "arrival": [frames[0]["arrival"], frames[-1]["arrival"]] if frames else None}
-
-
-def fullres_out_dir(cam, event_name, event_id):
-    return os.path.join(EVENT_ROOT_DIR, "events", cam.ip, "fullres", str(event_name), str(event_id))
-
-
-def fullres_enabled(event_name):
-    cfg = SYS_CFG["fullres_capture"]
-    return bool(cfg["enabled"]) and event_name in cfg["events"]
-
-
-def radar_seen_points(radar_path, frame_shape):
-    """레이더 경로 중 화면 안(가로 8~92%, 세로 115% 위)에 투영된 점. 가로는 화면 끝에 걸린 차를 뺍니다(번호판이 잘리기 쉬움).
-    세로는 화면 아래 끝을 조금 넘을 때까지 봅니다. 레이더 점(땅 위)이 화면 아래 끝에 닿아도 번호판은 조금 더 보입니다."""
-    if frame_shape is None:
-        return []
-    h, w = float(frame_shape[0]), float(frame_shape[1])
-    return [q for q in radar_path or [] if len(q) >= 5 and q[3] is not None and q[4] is not None
-            and 0.08 * w <= float(q[3]) <= 0.92 * w and float(q[4]) <= 1.15 * h]
-
-
-PLR_WINDOW_MAX_SEC = 30.0      # 원본 추출 구간 최대 길이(초). 넘으면 가까운 쪽을 남깁니다.
-PLR_LATE_TRACK_PRE_SEC = 2.0   # 레이더 기록이 화면 안에서 시작한 차(레이더가 늦게 잡음)는 구간을 이만큼(초) 앞에서 시작
-PLR_BOX_TAIL_SEC = 0.6         # 마지막 차량 박스 뒤로 더 뽑는 시간(초). 박스를 놓친 직후가 차가 가장 가까울 때입니다.
-PLR_EXTRACT_MAX_FRAMES = 150   # 원본 추출 상한 장수(초당 15장으로 10초). 구간이 더 길면(기어오는 차) every_n을 키워 맞춥니다.
-PLR_PHOTO_START_M = 30.0       # 레이더 거리가 이 안쪽(m)일 때만 원본을 뽑습니다(판정 구간이 끝난 30m부터 차가 사라질 때까지).
-PLR_SOURCE_FPS = 15.0          # 원본(링버퍼) 영상 fps. every_n 계산용.
-
-
-def screen_window(radar_path, frame_shape, max_sec=PLR_WINDOW_MAX_SEC, pad=0.2):
-    """번호판 원본 추출 구간 (t0, t1)(pts): 그 차의 레이더 점이 화면 안(radar_seen_points)에 있던 동안 전부.
-    radar_path: [[pts, 거리 m, 속도 km/h, 화면 투영 u, v], ...](판정 전 경로 + 판정 뒤 따라간 경로).
-    여기서는 거리로 자르지 않습니다. 30m 안쪽만 남기는 것은 near_range_window가 하고,
-    그중 번호판이 온전한 가장 가까운 장을 PLR이 고릅니다(_plr_on_fullres).
-    레이더 기록이 화면 안에서 시작했으면(레이더가 차를 늦게 잡음) 차는 그 전부터 화면에 있었으므로 PLR_LATE_TRACK_PRE_SEC
-    앞에서 시작합니다.
-    길이가 max_sec를 넘으면 가까운 쪽(뒤쪽)을 남깁니다.
-    화면 안 점이 없으면(투영 없음·화면에 안 들어옴) None."""
-    seen = radar_seen_points(radar_path, frame_shape)
-    if not seen:
-        return None
-    t0, t1 = min(float(q[0]) for q in seen), max(float(q[0]) for q in seen)
-    if t0 <= min(float(q[0]) for q in radar_path) + 1e-6:
-        t0 -= PLR_LATE_TRACK_PRE_SEC
-    if t1 - t0 > max_sec:
-        t0 = t1 - max_sec
-    return t0 - pad, t1 + pad
-
-
-def near_range_window(radar_path, window, start_m=PLR_PHOTO_START_M, pad=0.2):
-    """window (t0, t1) 중 그 차가 레이더 거리 start_m 안쪽에 있던 부분만 남깁니다(사진은 가까이 왔을 때부터):
-    start_m 안으로 처음 들어온 때부터 끝까지.
-    레이더 기록이 start_m 안쪽에서 시작했거나(늦게 잡힌 차) 한 번도 안쪽으로 안 들어왔으면(멀리서 놓친 차) 그대로 둡니다."""
-    path = sorted(([float(q[0]), float(q[1])] for q in radar_path or [] if len(q) >= 2 and q[1] is not None),
-                  key=lambda q: q[0])
-    inside = [t for t, rng in path if rng <= start_m]
-    if window is None or not inside:
-        return window
-    t0, t1 = window
-    if path[0][1] > start_m:
-        t0 = max(t0, min(inside) - pad)
-    return (t0, t1) if t1 > t0 else window
-
-
-def request_fullres_capture(cam, event_name, event_id, event_fid, bbox, inference_shape, pts_window=None, follow_boxes=None,
-                            evidence=None, radar_path=None, follow_end=None, radar_away=None):
-    """원본 프레임 추출을 예약하고 결과 폴더 경로를 돌려줍니다.
-    pts_window가 있으면(레이더 이벤트) [start_pts - pre, event_pts + post], 없으면 이벤트 프레임 PTS 기준 [pre, post].
-    과속은 한 가지 규칙으로 뽑습니다: 그 차가 레이더 30m(PLR_PHOTO_START_M) 안쪽으로 들어온 때부터 화면에서 사라질
-    때까지 매 장(초당 15장). 화면에 보인 동안 = 레이더 점이 화면 안에 있던 동안(radar_path: 판정 전후 그 차의 레이더 경로,
-    screen_window)과 그 차에 붙은 차량 박스가 보인 동안(follow_boxes [[pts, 박스], ...])을 합친 것이고, 그중 30m 안쪽만
-    남깁니다(near_range_window, 최대 PLR_WINDOW_MAX_SEC·PLR_EXTRACT_MAX_FRAMES장). 어느 장을 읽을지는 PLR이 가까운 장부터 찾아
-    잘림·선명도로 고릅니다(_plr_on_fullres). follow_end: 따라가기가 끝난 까닭, radar_away: 따라가는 동안 레이더에서
-    멀어지던 물체들의 화면 위치 [[pts, u, v], ...](그 자리의 번호판은 이 차 것이 아님, plate_on_receding)."""
-    global FULLRES_EXTRACTOR
-    if not fullres_enabled(event_name):
-        return None
-    cfg = SYS_CFG["fullres_capture"]
-    if not isinstance(cam.reader, SpeedFrameReader):
-        # 원본 링버퍼와 PTS는 과속 카메라 수신기(SpeedFrameReader)에만 있습니다.
-        logger.warning(f"[FULLRES] 이 카메라 수신기는 원본 추출을 지원하지 않아 건너뜁니다(과속 카메라 전용). event_id={event_id}")
-        return None
-    if pts_window:
-        frame_meta = {"pts": pts_window["event_pts"], "ring_dir": pts_window["ring_dir"]}
-    else:
-        frame_meta = cam.reader.get_frame_meta(event_fid)
-    if not frame_meta or frame_meta.get("pts") is None or not frame_meta.get("ring_dir") or not cam.reader.source_shape:
-        logger.warning(f"[FULLRES] 원본 구간을 특정할 수 없어 건너뜁니다. event_id={event_id} fid={event_fid} "
-                       f"pts={(frame_meta or {}).get('pts')} ring={(frame_meta or {}).get('ring_dir')}")
-        return None
-    event_pts = float(frame_meta["pts"])
-    start_pts = float(pts_window.get("start_pts", event_pts)) if pts_window else event_pts
-    out_dir = fullres_out_dir(cam, event_name, event_id)
-    full_w, full_h = cam.reader.source_shape
-    job = {
-        "event_id": event_id, "event_name": event_name, "cam_id": cam.cam_id, "ip": cam.ip,
-        "fid": int(event_fid), "event_pts": event_pts,
-        "t0": start_pts - float(cfg["pre_sec"]), "t1": event_pts + float(cfg["post_sec"]),
-        "every_n": max(1, int(cfg["every_n"])),
-        "ring_dir": frame_meta["ring_dir"], "out_dir": out_dir,
-        # bbox는 추론 프레임 좌표입니다. 원본 좌표 = bbox * (full_shape / inference_shape).
-        "event_bbox": int_box(bbox), "inference_shape": list(inference_shape[:2]) if inference_shape else None,
-        "full_shape": [int(full_h), int(full_w)],
-    }
-    if evidence:
-        job["evidence"] = evidence  # 증거 3장 묶음 글자(시각·레이더 속도·영상 재검증)
-    # 분석용: 레이더 경로와, 원본 구간을 어떻게 골랐는지(박스 따라가기 / 레이더 경로 / 판정 순간 기본 구간)
-    if radar_path:
-        job["radar_path"] = radar_path
-    if follow_end:
-        job["follow_end"] = follow_end
-    if radar_away:
-        job["radar_away"] = radar_away
-    job["photo_source"] = "event_window"
-    if follow_boxes:
-        job["follow_boxes"] = follow_boxes
-    # 원본 구간은 한 가지 규칙: 그 차가 화면에 보인 동안 = 레이더 점이 화면 안에 있던 동안(screen_window)과
-    # 그 차에 붙은 차량 박스가 보인 동안(레이더 점이 화면 끝을 벗어난 뒤에도 차 앞머리는 더 보임)을 합친 구간.
-    window = screen_window(radar_path, inference_shape)
-    if follow_boxes:
-        b0, b1 = float(follow_boxes[0][0]) - 0.2, float(follow_boxes[-1][0]) + PLR_BOX_TAIL_SEC
-        window = (min(window[0], b0), max(window[1], b1)) if window is not None else (b0, b1)
-    # 그중 레이더 30m(PLR_PHOTO_START_M) 안쪽에 있던 동안만 뽑습니다. 그보다 먼 장은 번호판이 작아 쓰지 않습니다.
-    window = near_range_window(radar_path, window)
-    if window is not None and window[1] - window[0] > PLR_WINDOW_MAX_SEC:
-        # 너무 길면 가까운 쪽(뒤쪽)을 남깁니다.
-        window = (window[1] - PLR_WINDOW_MAX_SEC, window[1])
-    if window is not None:
-        job["t0"], job["t1"] = window
-        # photo_source(분석용): 차 박스가 한 번이라도 붙었으면 follow_boxes, 끝내 안 붙었으면 radar_path
-        job["photo_source"] = "follow_boxes" if follow_boxes else "radar_path"
-        box = roi_search_box(cam, inference_shape)
-        if box:
-            job["search_box"] = box
-    # 과속 재현 묶음: 번호판 읽기가 끝난 뒤 clip.ts를 판정 replay_pre_sec 앞 ~ 구간 끝 replay_post_sec 뒤로 다시 쓰고
-    # 레이더 값을 같이 남깁니다(FullResExtractor._save_replay). 사진을 뽑는 구간(t0~t1)은 그대로입니다.
-    replay_pre = float(cfg["replay_pre_sec"])
-    if event_name == SPEEDING_EVENT and replay_pre > 0:
-        job["replay"] = replay_request(cam, (min(job["t0"], event_pts - replay_pre),
-                                             job["t1"] + float(cfg["replay_post_sec"])), event_pts)
-    # 구간이 길면 전체 장수가 PLR_EXTRACT_MAX_FRAMES를 넘지 않게 every_n을 키웁니다.
-    job["every_n"] = max(job["every_n"],
-                         int(math.ceil(max(0.0, job["t1"] - job["t0"]) * PLR_SOURCE_FPS / PLR_EXTRACT_MAX_FRAMES)))
-    if FULLRES_EXTRACTOR is None:
-        FULLRES_EXTRACTOR = FullResExtractor(cfg)
-    if not FULLRES_EXTRACTOR.request(job):
-        return None
-    logger.info(f"[FULLRES] 요청 event_id={event_id} pts={event_pts:.3f} window=[{job['t0']:.3f},{job['t1']:.3f}] dir={out_dir}")
-    return out_dir
-
-
-# ==========================================
-# 번호판 펴기: 번호판 모서리 4점(pose_plate.onnx, CPU) → 실제 번호판 비율의 반듯한 직사각형
-# ==========================================
-# 번호판 OCR(plate_ocr.onnx)은 편 번호판으로 학습했습니다. 그래서 읽기 전에 폅니다(_plr_on_fullres).
-# 173의 flatten.py(pctc/plate_ocr/ai는여기 폴더안에서 사용/shpark/flatten_pose_20261120, OCR 학습 사진을 편 코드)를
-# 옮긴 것입니다. 계산이 달라지면 학습 사진과 어긋나므로, 고칠 때는 173 test 사진으로 flatten.py와 결과가 같은지 다시 봅니다.
-PLATE_FLAT_RATIO = {"long": 520 / 110, "short": 2.0}   # 긴 번호판 520x110, 짧은·두 줄 번호판(335x155·335x170·440x220)은 2:1 하나로
-PLATE_FLAT_KIND_SPLIT = 2.6     # 보이는 가로/세로가 이 값 이상이면 긴 번호판
-PLATE_FLAT_CONTEXT = 0.35       # 모서리 모델에 넣는 크롭 = 번호판 상자 둘레를 이만큼 넓힌 것(모델 학습 크롭과 같음)
-PLATE_FLAT_PAD = 0.10           # 편 사진 둘레 여백(원본의 실제 둘레가 들어감)
-PLATE_FLAT_MIN_BOX = 0.25       # 모서리 모델이 번호판으로 본 점수가 이 값 이하면 못 찾은 것(no_plate)
-PLATE_FLAT_MIN_KPT = 0.5        # 4점 점수 중 가장 낮은 것이 이보다 낮으면 펴지 않음(low_kpt)
-PLATE_FLAT_MIN_PLATE_H = 10.0   # 번호판 세로(px)가 이보다 작으면 펴지 않음(small)
-PLATE_FLAT_MAX_W = 640          # 편 사진 가로 상한(px, 여백 제외)
-PLATE_FLAT_SIZE = 320           # 모서리 모델 입력(정사각 px)
-
-
-def plate_quad_sides(q):
-    """4점(왼위·오위·오아래·왼아래)의 (가로, 세로) = 마주 보는 변의 평균 길이."""
-    w = (np.linalg.norm(q[1] - q[0]) + np.linalg.norm(q[2] - q[3])) / 2
-    h = (np.linalg.norm(q[3] - q[0]) + np.linalg.norm(q[2] - q[1])) / 2
-    return float(w), float(h)
-
-
-def plate_quad_kind(q):
-    """긴 번호판 "long" / 짧은·두 줄 번호판 "short"."""
-    w, h = plate_quad_sides(q)
-    return "long" if w / max(h, 1e-6) >= PLATE_FLAT_KIND_SPLIT else "short"
-
-
-def check_plate_quad(q, shape, min_plate_h=PLATE_FLAT_MIN_PLATE_H):
-    """펼 수 있는 4점이면 "", 아니면 이유(small: 너무 작음, bad_quad: 사각형이 뒤틀림, out_of_image: 화면 밖으로 잘림).
-    shape: 4점 좌표가 놓인 사진(원본 프레임) 크기."""
-    w, h = plate_quad_sides(q)
-    if h < min_plate_h or w < 1.5 * min_plate_h:
-        return "small"
-    c = q.reshape(-1, 1, 2).astype(np.float32)
-    if not cv2.isContourConvex(c) or cv2.contourArea(c) < 0.5 * w * h:
-        return "bad_quad"
-    if q[1][0] - q[0][0] <= 0 or q[2][0] - q[3][0] <= 0 or q[3][1] - q[0][1] <= 0 or q[2][1] - q[1][1] <= 0:
-        return "bad_quad"                                     # 점 순서가 뒤집힘
-    for i in range(4):                                        # 모서리 각 40~140도
-        a, b = q[i - 1] - q[i], q[(i + 1) % 4] - q[i]
-        ang = math.degrees(math.acos(float(np.clip(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-6), -1, 1))))
-        if not 40 <= ang <= 140:
-            return "bad_quad"
-    top, bot = np.linalg.norm(q[1] - q[0]), np.linalg.norm(q[2] - q[3])
-    lef, rig = np.linalg.norm(q[3] - q[0]), np.linalg.norm(q[2] - q[1])
-    if min(top, bot) / max(top, bot) < 0.5 or min(lef, rig) / max(lef, rig) < 0.5 or not 1.0 <= w / h <= 8.0:
-        return "bad_quad"
-    H, W = shape[:2]
-    tol = 2 + 0.05 * h                                        # 화면 밖으로 이만큼 넘게 나가면 잘린 번호판
-    if q[:, 0].min() < -tol or q[:, 1].min() < -tol or q[:, 0].max() > W - 1 + tol or q[:, 1].max() > H - 1 + tol:
-        return "out_of_image"
-    return ""
-
-
-def warp_plate_quad(src, q, kind=None, pad=PLATE_FLAT_PAD, max_w=PLATE_FLAT_MAX_W):
-    """4점을 실제 번호판 비율로 폅니다(src에서 보간 1번). 해상도는 번호판이 가진 화소 수를 그대로 둡니다(줄이지 않음)."""
-    r = PLATE_FLAT_RATIO[kind or plate_quad_kind(q)]
-    top, bot = np.linalg.norm(q[1] - q[0]), np.linalg.norm(q[2] - q[3])
-    lef, rig = np.linalg.norm(q[3] - q[0]), np.linalg.norm(q[2] - q[1])
-    W = min(max(top, bot, max(lef, rig) * r), max_w)          # 가로·세로 중 화소가 더 많은 쪽 기준
-    Hh = W / r
-    mx, my = W * pad, Hh * pad
-    dst = np.float32([[mx, my], [mx + W, my], [mx + W, my + Hh], [mx, my + Hh]])
-    M = cv2.getPerspectiveTransform(q.astype(np.float32), dst)
-    return cv2.warpPerspective(src, M, (int(round(W + 2 * mx)), int(round(Hh + 2 * my))),
-                               flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-
-
-class PlateFlattener:
-    """번호판 모서리 4점 찾기(YOLO11s-pose, 입력 320x320, CPU ONNX)와 펴기.
-    모델 출력 [1, 17, 2100]: 후보마다 상자 cx·cy·w·h, 번호판 점수, 4점(왼위·오위·오아래·왼아래)의 x·y·점수."""
-
-    def __init__(self, model_path, threads=2):
-        import onnxruntime as ort
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = max(1, int(threads))
-        options.inter_op_num_threads = 1
-        self.session = ort.InferenceSession(model_path, options, providers=["CPUExecutionProvider"])
-        self._input = self.session.get_inputs()[0].name
-
-    def locate(self, crop):
-        """번호판 둘레 크롭에서 4점을 찾습니다 → (4점(크롭 좌표) 또는 None, 번호판 점수, 4점 점수 중 가장 낮은 것).
-        전처리·좌표 되돌리기는 ultralytics(flatten.py가 쓴 것)와 같습니다: 비율을 지켜 320에 맞추고 남는 곳은 회색 114,
-        되돌릴 때 여백은 반올림 전 값으로 빼고 크롭 밖으로 나간 점은 크롭 끝으로 당깁니다."""
-        h, w = crop.shape[:2]
-        size = PLATE_FLAT_SIZE
-        r = min(size / h, size / w)
-        nw, nh = int(round(w * r)), int(round(h * r))
-        dw, dh = (size - nw) / 2.0, (size - nh) / 2.0
-        img = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_LINEAR) if (w, h) != (nw, nh) else crop
-        img = cv2.copyMakeBorder(img, int(round(dh - 0.1)), int(round(dh + 0.1)), int(round(dw - 0.1)), int(round(dw + 0.1)),
-                                 cv2.BORDER_CONSTANT, value=(114, 114, 114))
-        x = np.ascontiguousarray(img[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32) / 255.0
-        out = self.session.run(None, {self._input: x})[0][0]
-        i = int(out[4].argmax())                              # 가장 확실한 후보 하나
-        box_conf = float(out[4, i])
-        if box_conf <= PLATE_FLAT_MIN_BOX:
-            return None, 0.0, 0.0
-        k = out[5:, i].reshape(4, 3)
-        q = np.empty((4, 2), np.float32)
-        q[:, 0] = np.clip((k[:, 0] - (size - w * r) / 2.0) / r, 0, w)
-        q[:, 1] = np.clip((k[:, 1] - (size - h * r) / 2.0) / r, 0, h)
-        return q, box_conf, float(k[:, 2].min())
-
-    def flatten(self, image, box, origin=(0, 0), full_shape=None):
-        """번호판 하나를 폅니다.
-        image: 번호판 둘레가 PLATE_FLAT_CONTEXT 넘게 들어 있는 사진(원본 프레임, 또는 원본에서 origin (x, y)부터 잘라 낸 크롭),
-        box: 번호판 상자 [x1, y1, x2, y2](원본 좌표), full_shape: 원본 프레임 크기(없으면 image 크기).
-        반환 {"ok", "image": 편 사진(못 폈으면 None), "quad": 4점(원본 좌표, 못 찾았으면 None), "kind": long·short,
-              "reason": 못 편 이유(no_plate·low_kpt·small·bad_quad·out_of_image), "box_conf", "kpt_conf"}.
-        못 폈으면 부르는 쪽이 크롭을 그대로 읽습니다(OCR 학습 사진도 못 편 것은 그대로 썼음)."""
-        ox, oy = int(origin[0]), int(origin[1])
-        H, W = (full_shape if full_shape is not None else image.shape)[:2]
-        x1, y1, x2, y2 = (float(v) for v in box[:4])
-        ex, ey = (x2 - x1) * PLATE_FLAT_CONTEXT, (y2 - y1) * PLATE_FLAT_CONTEXT
-        cx1, cy1 = max(ox, 0, int(x1 - ex)), max(oy, 0, int(y1 - ey))
-        cx2, cy2 = min(int(W), int(math.ceil(x2 + ex))), min(int(H), int(math.ceil(y2 + ey)))
-        crop = image[cy1 - oy:cy2 - oy, cx1 - ox:cx2 - ox]
-        res = {"ok": False, "image": None, "quad": None, "kind": "", "reason": "no_plate", "box_conf": 0.0, "kpt_conf": 0.0}
-        if crop.shape[0] < 2 or crop.shape[1] < 2:
-            return res
-        q, box_conf, kpt_conf = self.locate(crop)
-        if q is None:
-            return res
-        q = q + np.float32([cx1, cy1])                        # 원본 좌표
-        res.update(quad=q, kind=plate_quad_kind(q), box_conf=box_conf, kpt_conf=kpt_conf,
-                   reason="low_kpt" if kpt_conf < PLATE_FLAT_MIN_KPT else check_plate_quad(q, (H, W)))
-        if res["reason"]:
-            return res
-        # image가 크롭이면 4점을 크롭 좌표로 옮겨 폅니다(편 결과는 원본 프레임에서 편 것과 같음).
-        res["image"] = warp_plate_quad(image, q - np.float32([ox, oy]), res["kind"])
-        res["ok"] = True
-        return res
-
-
-# ==========================================
-# 번호판 인식(PLR): 원본 프레임 → 번호판 검출(plate.dxnn, NPU) → 번호판 펴기(pose_plate.onnx, CPU)
-#                   → OCR(plate_ocr.onnx, CPU)
-# ==========================================
-# 한국 번호판 형식: 신형 "12가3456"/"123가4567", 구형 지역 "서울12가3456"(지역 + 1~2자리)
-PLATE_REGIONS = ("서울", "부산", "대구", "인천", "광주", "대전", "울산", "세종", "경기", "강원",
-                 "충북", "충남", "전북", "전남", "경북", "경남", "제주")
-PLATE_HANGUL = set("가나다라마거너더러머버서어저고노도로모보소오조구누두루무부수우주아바사자배하허호육해공국합")
-PLATE_RE = re.compile(r"^(?:(" + "|".join(PLATE_REGIONS) + r")(\d{1,2})|(\d{2,3}))([가-힣])(\d{4})$")
-
-
-_PLATE_PREFIX_RES = [re.compile(p) for p in (
-    r"^\d{0,3}$", r"^\d{2,3}[가-힣]\d{0,4}$",
-    r"^(?:" + "|".join(PLATE_REGIONS) + r")\d{0,2}$", r"^(?:" + "|".join(PLATE_REGIONS) + r")\d{1,2}[가-힣]\d{0,4}$")]
-
-
-def plate_prefix_ok(text):
-    """text 뒤에 글자를 더 붙여 올바른 번호판이 될 수 있으면 True(형식 제한 디코딩용)."""
-    if len(text) <= 2 and not text[:1].isdigit() and any(r.startswith(text) for r in PLATE_REGIONS):
-        return True
-    if not any(p.match(text) for p in _PLATE_PREFIX_RES):
-        return False
-    m = re.search(r"\d([가-힣])\d*$", text)
-    return m is None or m.group(1) in PLATE_HANGUL
-
-
-def plate_shape(text):
-    """형식이 맞으면 자리 모양(지역/숫자/글자 구분 문자열), 아니면 None."""
-    m = PLATE_RE.match(text or "")
-    if not m or m.group(4) not in PLATE_HANGUL:
-        return None
-    head = (m.group(1) + "D" * len(m.group(2))) if m.group(1) else "D" * len(m.group(3))
-    return head + "H" + "DDDD"
-
-
-def plate_read_text(o, rule_min=0.5):
-    """OCR 결과 하나(o)에서 다수결에 쓰는 번호 (text, conf, source).
-    숫자·한글만 남기고, 형식이 깨졌으면 형식 제한 디코딩 결과(rule, 신뢰도 rule_min 이상)로 바꿉니다."""
-    text = re.sub(r"[^0-9가-힣]", "", o.get("text") or "")
-    conf, source = float(o.get("conf") or 0.0), "ocr"
-    rule = o.get("rule") or {}
-    if not plate_shape(text) and rule.get("text") and float(rule.get("conf") or 0.0) >= rule_min:
-        # 가장 확률 높은 글자만 이으면 형식이 깨졌지만, 2·3등 후보로 형식을 채운 결과가 충분히 그럴듯할 때
-        text, conf, source = rule["text"], float(rule["conf"]), "rule"
-    return text, conf, source
-
-
-def finalize_plate(rows):
-    """여러 프레임의 OCR 결과를 통째 다수결로 하나로 정합니다(가장 많이 읽힌 번호를 보냄).
-
-    1) 숫자·한글만 남깁니다. 형식(신형/구형 지역, 용도 글자)이 깨졌으면 형식 제한 디코딩 결과(rule, 신뢰도 0.5 이상)로 바꿔 봅니다.
-    2) 형식에 맞는 결과가 있으면 그중에서, 없으면 읽은 결과 전체에서 가장 많이 나온 번호를 고릅니다(같으면 신뢰도 합이 큰 쪽).
-       예: 5장 중 A 3장, B 2장 → A.
-    3) 상태(관제 plateStatus, 참고용): 형식에 맞는 결과의 60% 이상(2장 이상)이 같거나 1장뿐인데 신뢰도 0.9 이상이면 '확정',
-       형식은 맞는데 표가 갈리면 '불확실', 형식에 맞는 결과가 없으면 '형식 불일치', 번호판을 못 찾았으면 '미인식'.
-       상태와 상관없이 고른 번호를 보냅니다. 후보별 표는 plr_meta.json final.candidates에 남깁니다."""
-    reads = []
-    for r in rows:
-        for backend, o in ((r.get("plate") or {}).get("ocr") or {}).items():
-            text, conf, source = plate_read_text(o)
-            if text:
-                reads.append({"text": text, "conf": conf, "backend": backend, "source": source, "shape": plate_shape(text)})
-    if not reads:
-        return {"text": "", "status": "미인식", "support": 0, "valid_reads": 0, "reads": 0}
-    valid = [r for r in reads if r["shape"]]
-    votes = {}
-    for r in valid or reads:
-        n, conf_sum = votes.get(r["text"], (0, 0.0))
-        votes[r["text"]] = (n + 1, conf_sum + r["conf"])
-    text = max(votes, key=lambda t: votes[t])           # 표 수, 같으면 신뢰도 합
-    support = votes[text][0]
-    if not valid:
-        status = "형식 불일치"
-    else:
-        best_conf = max(r["conf"] for r in valid if r["text"] == text)
-        status = "확정" if ((support >= 2 and support / float(len(valid)) >= 0.6)
-                          or (len(valid) == 1 and best_conf >= 0.9)) else "불확실"
-    return {"text": text, "status": status, "support": support, "valid_reads": len(valid), "reads": len(reads),
-            "rule_reads": sum(1 for r in reads if r["source"] == "rule"),
-            "candidates": sorted(((t, v[0]) for t, v in votes.items()), key=lambda kv: -kv[1])[:5]}
-
-
-class PlateRecognizer:
-    """번호판 검출(plate.dxnn, 사진 번호판 가리기와 같은 엔진), 펴기(PlateFlattener), OCR(SVTR_LCNet CTC, CPU ONNX).
-    OCR 모델은 편 번호판으로 학습한 것이라 읽기 전에 폅니다(못 편 장만 크롭 그대로, _plr_on_fullres).
-
-    OCR 입력: BGR 64x320(높이 64 비율 유지, 폭 <= 320, 오른쪽 128 패딩 = 정규화 후 0)을 /255, (x-0.5)/0.5, CHW로 넣습니다.
-    """
-    OCR_H, OCR_W = 64, 320
-
-    def __init__(self, cfg, det):
-        self.cfg = cfg
-        self.det = det
-        with open(resolve_model_path(cfg["ocr_dict"]), encoding="utf-8") as f:
-            self.chars = ["blank"] + [line.rstrip("\n") for line in f]
-        cpu_path = resolve_model_path(cfg.get("ocr_cpu_model"))
-        if not cpu_path or not os.path.exists(cpu_path):
-            raise RuntimeError(f"번호판 OCR 모델(ocr_cpu_model)이 없습니다: {cpu_path}")
-        import onnxruntime as ort
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = max(1, int(cfg.get("ocr_cpu_threads", 2)))
-        options.inter_op_num_threads = 1
-        self.ocr_cpu = ort.InferenceSession(cpu_path, options, providers=["CPUExecutionProvider"])
-        self._cpu_input = self.ocr_cpu.get_inputs()[0].name
-        pose_path = resolve_model_path(cfg.get("pose_model"))
-        if not pose_path or not os.path.exists(pose_path):
-            raise RuntimeError(f"번호판 모서리 모델(pose_model)이 없습니다: {pose_path}")
-        self.flattener = PlateFlattener(pose_path, cfg.get("ocr_cpu_threads", 2))
-        logger.info(f"[PLR] 모델 로드: det={os.path.basename(det.engine_path)} pose={os.path.basename(pose_path)} "
-                    f"ocr_cpu={os.path.basename(cpu_path)}")
-
-    def detect(self, image):
-        t0 = time.perf_counter()
-        # 사진 가리기와 같은 엔진(model_confidences.PLATE)으로 찾고, 번호판 인식에는 plr.det_conf 이상만 씁니다.
-        dets = self.det.infer(image)
-        dets = dets[dets[:, 4] >= float(self.cfg.get("det_conf", 0.25))]
-        return dets, (time.perf_counter() - t0) * 1000.0
-
-    def ocr_input(self, plate):
-        h, w = plate.shape[:2]
-        resized_w = min(self.OCR_W, int(math.ceil(self.OCR_H * w / float(h))))
-        canvas = np.full((self.OCR_H, self.OCR_W, 3), 128, np.uint8)
-        canvas[:, :resized_w] = cv2.resize(plate, (resized_w, self.OCR_H))
-        return canvas
-
-    def _ctc_decode(self, prob):
-        prob = np.asarray(prob, np.float32).reshape(-1, len(self.chars))
-        idx, conf = prob.argmax(1), prob.max(1)
-        keep = [i for i in range(len(idx)) if idx[i] != 0 and (i == 0 or idx[i] != idx[i - 1])]
-        text = "".join(self.chars[idx[i]] for i in keep)
-        return text, float(np.mean(conf[keep])) if keep else 0.0
-
-    def _ctc_decode_plate(self, prob, beam=12, topk=8, min_p=1e-3):
-        """번호판 형식에 맞는 문자열 중 확률이 가장 높은 것(형식 제한 CTC 빔 탐색).
-        가장 확률 높은 글자만 이으면 형식이 깨질 때(자리 누락·용도 글자 오인식) 2·3등 후보로 형식을 채웁니다.
-        반환 (text, conf): conf는 그 문자열 전체 확률의 글자당 기하평균. 형식에 맞는 후보가 없으면 ("", 0.0)."""
-        prob = np.asarray(prob, np.float64).reshape(-1, len(self.chars))
-        beams = {"": (1.0, 0.0)}  # 접두어 -> (공백으로 끝난 확률, 글자로 끝난 확률)
-        for row in prob:
-            cand = [int(c) for c in np.argsort(row)[::-1][:topk] if c != 0 and row[c] >= min_p]
-            nxt = {}
-
-            def add(key, pb, pn):
-                ob, on = nxt.get(key, (0.0, 0.0))
-                nxt[key] = (ob + pb, on + pn)
-            for prefix, (pb, pn) in beams.items():
-                add(prefix, (pb + pn) * row[0], 0.0)  # 공백
-                last = prefix[-1] if prefix else None
-                for c in cand:
-                    ch, p = self.chars[c], row[c]
-                    if ch == last:
-                        add(prefix, 0.0, pn * p)          # 같은 글자 반복(합쳐짐)
-                        new_p = pb * p                     # 공백을 사이에 둔 같은 글자 = 새 글자
-                    else:
-                        new_p = (pb + pn) * p
-                    if new_p > 0 and plate_prefix_ok(prefix + ch):
-                        add(prefix + ch, 0.0, new_p)
-            beams = dict(sorted(nxt.items(), key=lambda kv: -(kv[1][0] + kv[1][1]))[:beam])
-        done = [(k, v[0] + v[1]) for k, v in beams.items() if plate_shape(k)]
-        if not done:
-            return "", 0.0
-        text, p = max(done, key=lambda kv: kv[1])
-        return text, float(p ** (1.0 / max(1, len(text))))
-
-    def read_plate(self, plate):
-        """번호판 사진(편 것, 못 폈으면 크롭) → {"cpu": {"text", "conf", "ms"[, "rule"]}}."""
-        x = np.ascontiguousarray(self.ocr_input(plate))
-        t0 = time.perf_counter()
-        xf = ((x.astype(np.float32) / 255.0 - 0.5) / 0.5).transpose(2, 0, 1)[None]
-        prob = self.ocr_cpu.run(None, {self._cpu_input: xf})[0]
-        text, conf = self._ctc_decode(prob)
-        r = {"text": text, "conf": round(conf, 4), "ms": round((time.perf_counter() - t0) * 1000.0, 2)}
-        if not plate_shape(re.sub(r"[^0-9가-힣]", "", text)):
-            fixed, fconf = self._ctc_decode_plate(prob)
-            r["rule"] = {"text": fixed, "conf": round(fconf, 4)}  # 형식 제한 디코딩 결과(형식이 깨졌을 때만)
-        return {"cpu": r}
-
-
-PLATE_RECOGNIZER = None
-PLATE_RECOGNIZER_ERROR = None
-PLATE_DETECTOR = None  # main이 올린 번호판 모델(models.PLATE). 사진 번호판 가리기와 PLR이 엔진 하나를 같이 씁니다.
-
-
-def get_plate_recognizer():
-    global PLATE_RECOGNIZER, PLATE_RECOGNIZER_ERROR
-    if PLATE_RECOGNIZER is None and PLATE_RECOGNIZER_ERROR is None:
-        try:
-            if PLATE_DETECTOR is None:
-                raise RuntimeError("번호판 모델(models.PLATE)이 올라가지 않았습니다.")
-            PLATE_RECOGNIZER = PlateRecognizer(SYS_CFG["plr"], PLATE_DETECTOR)
-        except Exception as e:
-            PLATE_RECOGNIZER_ERROR = str(e)
-            logger.error(f"[PLR] 초기화 실패 → 번호판 인식을 끕니다: {e}")
-    return PLATE_RECOGNIZER
-
-
-# ==========================================
-# 과속 증거 보강: 영상 속도 재검증 · 번호판 읽을 장 고르기 · 증거 3장 묶음
-# ==========================================
-def ground_from_box(box, shape, rc=None):
-    """차량 박스 하단 중앙 → 레이더 기준 지면 위치 (x 정면 m, y 왼쪽+ m).
-    같은 정면 기하 투영(radar_camera.colocated)의 역변환이며, 박스 하단은 지면(타이어 접지, 높이 0)으로 봅니다.
-    호모그래피를 쓰거나 투영값이 없으면, 또는 박스 하단이 수평선 근처면 None. rc: 레이더별 보정값(없으면 radar_camera)."""
-    rc = SYS_CFG["radar_camera"] if rc is None else rc
-    col = rc.get("colocated") or {}
-    if rc.get("homography") or not col.get("enabled") or not col.get("f_px") or shape is None:
-        return None
-    h, w = shape[:2]
-    size = col.get("image_size") or [w, h]
-    f = float(col["f_px"]) * w / float(size[0])
-    cx, cy = w / 2.0, h / 2.0
-    u, v = (float(box[0]) + float(box[2])) / 2.0, float(box[3])
-    el = math.atan2(v - cy, f) + math.radians(float(col.get("pitch_deg", 0.0)))
-    if el <= math.radians(0.5):
-        return None
-    x = float(col.get("cam_height_m", 4.0)) / math.tan(el)
-    az = math.radians(float(col.get("yaw_deg", 0.0))) + math.atan2(cx - u, f)
-    return x, x * math.tan(az)
-
-
-def video_speed_check(boxes, shape, event_pts, radar_kmh, rc=None):
-    """영상 기반 속도 재검증: 판정 시점 전 2초(span) 동안 그 차량 박스의 지면 위치를 시간에 대해 직선 맞춤.
-    boxes: [[pts, 박스], ...] (추론 프레임 좌표). 레이더 속도 대비 비율이 0.8~1.25 안이면 "ok",
-    밖이면 "mismatch"(다른 차 연결·추적 끊김·보정 오차 의심), 프레임이 모자라면 "unavailable"."""
-    span, lo, hi = 2.0, 0.8, 1.25
-    pts = []
-    for p, b in boxes or []:
-        if event_pts is not None and event_pts - span <= float(p) <= event_pts + 0.05:
-            g = ground_from_box(b, shape, rc)
-            if g is not None:
-                pts.append((float(p), g[0], g[1]))
-    res = {"status": "unavailable", "video_kmh": None, "radar_kmh": round(float(radar_kmh), 1), "ratio": None,
-           "frames": len(pts), "window_sec": span}
-    if len(pts) < 4 or pts[-1][0] - pts[0][0] < 0.5:
-        return res
-    t = np.array([q[0] for q in pts])
-    vx = np.polyfit(t, [q[1] for q in pts], 1)[0]
-    vy = np.polyfit(t, [q[2] for q in pts], 1)[0]
-    v = math.hypot(vx, vy) * 3.6
-    ratio = v / max(0.1, float(radar_kmh))
-    res.update(video_kmh=round(v, 1), ratio=round(ratio, 2), status="ok" if lo <= ratio <= hi else "mismatch")
-    return res
-
-
-# 번호판 읽을 장 고르기(번호판 기준): 뽑은 원본 프레임을 가까운 장부터 보며 번호판을 찾고, 화면 끝에 닿지 않은 번호판이
-# PLR_ENOUGH_PLATES장 모이면 멈춥니다. 그중 흐린 장(가장 또렷한 것의 PLR_SHARP_MIN_FRAC 미만)을 빼고 가장 가까운
-# PLR_OCR_TOP_K장만 OCR합니다.
-PLR_MAX_FRAMES = 60        # 번호판을 찾아볼 원본 프레임 수 상한(번호판이 없는 이벤트가 오래 걸리지 않게)
-PLR_ENOUGH_PLATES = 8      # 화면 끝에 닿지 않은 번호판이 이만큼 모이면 더 먼 장은 찾지 않음
-PLR_SKIP_STEP = 3          # 번호판이 처음 나올 때까지는 이 장수마다 1장만 봄(번호판이 화면 밖으로 나간 끝부분을 빨리 지나감)
-PLR_OCR_TOP_K = 5          # OCR할 장수(가까운 순)
-PLR_SHARP_MIN_FRAC = 0.35  # 가장 또렷한 번호판 선명도의 이 비율보다 흐린 장은 뺌
-PLR_EDGE_FRAC = 0.005      # 번호판이 원본 화면 끝에서 가로의 이 비율 안에 닿으면 잘린 것으로 봄
-PLR_REATTACH_MIN_AREA_FRAC = 0.5  # 놓친 뒤 다시 붙을 박스는 이미 따라가던 가장 큰 박스의 이 비율 이상이어야 함
-PLR_RADAR_NEAR_PLATES = 12.0  # 차 박스 없는 프레임: 레이더 점에서 번호판 크기(max(폭, 높이×3))의 이 배수 안 번호판만 그 차로 봄
-PLR_RADAR_MAX_DT = 0.25    # 그 프레임 시각과 이 안(초)의 레이더 점만 씀
-
-
-def box_area(box):
-    """박스 [x1, y1, x2, y2, ...] 넓이(px²)."""
-    return max(0.0, float(box[2]) - float(box[0])) * max(0.0, float(box[3]) - float(box[1]))
-
-
-PLR_TILE_PX = 800          # 번호판 찾기 조각 크기(px). 640 입력에서 번호판이 잘 찾히는 크기(100px 이상)가 되게
-PLR_TILE_STRIDE = 600      # 조각 간격(겹침 200px: 폭 200px 이하 번호판은 한 조각에 온전히 들어감)
-
-
-def _box_iou(a, b):
-    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0])); iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
-    inter = ix * iy
-    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
-    return inter / union if union > 0 else 0.0
-
-
-def tile_origins(length, tile=PLR_TILE_PX, stride=PLR_TILE_STRIDE):
-    """길이 length를 덮는 조각 시작점들(마지막 조각은 끝에 맞춤)."""
-    if length <= tile:
-        return [0]
-    starts = list(range(0, length - tile, stride))
-    return starts + [length - tile]
-
-
-def detect_plate_tiled(detect, crop, tile=PLR_TILE_PX, stride=PLR_TILE_STRIDE, edge=4, iou=0.5):
-    """crop 전체와 tile px 조각들에서 번호판을 찾아 합칩니다(crop 좌표). detect(img) -> (dets [x1,y1,x2,y2,score,...], ms).
-    조각 안쪽 경계(crop 끝이 아닌 곳)에서 edge px 안에 닿은 상자는 조각에 잘린 번호판이라 버립니다.
-    반환 (dets 배열, 걸린 ms 합)."""
-    h, w = crop.shape[:2]
-    found, total_ms = [], 0.0
-    dets, ms = detect(crop)
-    total_ms += ms
-    found += [list(map(float, d[:5])) for d in dets]
-    if max(w, h) > tile * 1.15:
-        for y0 in tile_origins(h, tile, stride):
-            for x0 in tile_origins(w, tile, stride):
-                x1e, y1e = min(w, x0 + tile), min(h, y0 + tile)
-                dets, ms = detect(crop[y0:y1e, x0:x1e])
-                total_ms += ms
-                for d in dets:
-                    bx1, by1, bx2, by2, sc = (float(v) for v in d[:5])
-                    if ((x0 > 0 and bx1 <= edge) or (y0 > 0 and by1 <= edge)
-                            or (x1e < w and bx2 >= (x1e - x0) - edge) or (y1e < h and by2 >= (y1e - y0) - edge)):
-                        continue
-                    found.append([bx1 + x0, by1 + y0, bx2 + x0, by2 + y0, sc])
-    found.sort(key=lambda d: -d[4])
-    keep = []
-    for d in found:
-        if all(_box_iou(d, k) < iou for k in keep):
-            keep.append(d)
-    return np.array(keep, dtype=float).reshape(-1, 5), total_ms
-
-
-def plate_sharpness(plate):
-    """번호판 크롭 선명도: 가로 160px로 맞춘 회색조의 라플라시안 분산(클수록 또렷)."""
-    if plate is None or not plate.size:
-        return 0.0
-    gray = cv2.cvtColor(plate, cv2.COLOR_BGR2GRAY) if plate.ndim == 3 else plate
-    gray = cv2.resize(gray, (160, max(1, int(round(160.0 * gray.shape[0] / max(1, gray.shape[1]))))))
-    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
-
-
-def plate_touches_edge(box_full, full_shape, frac=PLR_EDGE_FRAC):
-    """번호판 상자(원본 px)가 원본 화면 끝에 닿았는지(잘렸을 수 있음)."""
-    h, w = float(full_shape[0]), float(full_shape[1])
-    e = frac * w
-    x1, y1, x2, y2 = (float(v) for v in box_full[:4])
-    return x1 <= e or y1 <= e or x2 >= w - e or y2 >= h - e
-
-
-PLR_PLATE_MIN_WIDTH_FRAC = 0.6  # 가장 큰 번호판 폭의 이 비율보다 작으면 OCR하지 않습니다(pick_plates_for_ocr).
-
-
-def pick_plates_for_ocr(cands, k=PLR_OCR_TOP_K):
-    """cands: [{"key", "width", "edge", "sharp"}](key는 프레임 순서) → OCR할 key 목록(최신 순).
-    화면 끝에 닿지 않은 번호판만(모두 닿았으면 전부), 그중 가장 또렷한 것의 PLR_SHARP_MIN_FRAC보다 흐린 것과
-    가장 큰 번호판 폭의 PLR_PLATE_MIN_WIDTH_FRAC보다 작은 것(차가 나간 뒤 뒤차 번호판)은 빼고 최신 k장.
-    상자 크기 순으로 고르면 상자가 실제보다 크게 잡힌 먼 장이 끼어듭니다."""
-    pool = [c for c in cands if not c["edge"]] or list(cands)
-    if not pool:
-        return []
-    top = max(c["sharp"] for c in pool)
-    pool = [c for c in pool if c["sharp"] >= PLR_SHARP_MIN_FRAC * top] or pool
-    widest = max(c["width"] for c in pool)
-    pool = [c for c in pool if c["width"] >= PLR_PLATE_MIN_WIDTH_FRAC * widest] or pool
-    return [c["key"] for c in sorted(pool, key=lambda c: -c["key"])[:k]]
-
-
-def roi_search_box(cam, inference_shape):
-    """번호판을 찾을 ROI(단속 차로) 영역(추론 프레임 px, 아래는 화면 바닥까지). ROI가 없으면 None."""
-    roi = getattr(cam, "roi_poly", None)
-    if roi is None or len(roi) < 3 or not inference_shape:
-        return None
-    xs, ys = [float(q[0]) for q in roi], [float(q[1]) for q in roi]
-    return [int(min(xs)), int(min(ys)), int(max(xs)), int(inference_shape[0]) - 1]
-
-
-def tail_search_box(box, inference_shape, grow=0.25):
-    """따라가기가 끝난 뒤(차가 더 다가와 박스가 커지고 내려옴) 번호판을 찾을 영역(추론 프레임 px):
-    마지막 박스를 양옆으로 grow만큼 넓히고 아래는 화면 바닥까지."""
-    x1, y1, x2, y2 = (float(v) for v in box[:4])
-    h, w = float(inference_shape[0]), float(inference_shape[1])
-    bw = x2 - x1
-    return [max(0.0, x1 - grow * bw), y1, min(w - 1, x2 + grow * bw), h - 1]
-
-
-def write_api_scene(out_dir, full, inference_shape, plate_boxes, vehicle_box):
-    """관제로 보낼 과속 사진(api_scene.jpg): 증거 사진과 같은 원본 프레임을 관제 사진 크기(추론 프레임)로 줄인 것.
-    번호판(plate_boxes, 원본 좌표)은 event_config.speeding.blur_plate가 true일 때만 모자이크(apply_plate_blur와 같은
-    방식, 기본 false라 안 함), 차량(vehicle_box, 원본 좌표)은 빨간 상자와 이벤트 이름(_draw_event_api_image).
-    읽은 번호판(plate_boxes의 첫 번째)에는 노란 테두리를 그립니다(번호판을 찾았다는 표시, 증거 사진과 같은 색).
-    반환 {"path", "box": 차량 상자(관제 사진 좌표), "size": [가로, 세로]}."""
-    H, W = full.shape[:2]
-    img = full.copy()
-    blur_plate = bool(SYS_CFG["event_config"][SPEEDING_EVENT].get("blur_plate", False))
-    for x1, y1, x2, y2 in (plate_boxes if blur_plate else ()):
-        pw, ph = x2 - x1, y2 - y1
-        x1, y1 = max(0, int(x1 - pw * 0.1)), max(0, int(y1 - ph * 0.1))
-        x2, y2 = min(W, int(x2 + pw * 0.1)), min(H, int(y2 + ph * 0.1))
-        if x2 <= x1 or y2 <= y1:
-            continue
-        small = cv2.resize(img[y1:y2, x1:x2], (max(1, (x2 - x1) // 12), max(1, (y2 - y1) // 12)), interpolation=cv2.INTER_LINEAR)
-        img[y1:y2, x1:x2] = cv2.resize(small, (x2 - x1, y2 - y1), interpolation=cv2.INTER_NEAREST)
-    w, h = int(inference_shape[1]), int(inference_shape[0])
-    img = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
-    box = [max(0, int(vehicle_box[0] * w / W)), max(0, int(vehicle_box[1] * h / H)),
-           min(w - 1, int(vehicle_box[2] * w / W)), min(h - 1, int(vehicle_box[3] * h / H))]
-    img = _draw_event_api_image(img, SPEEDING_EVENT, box, 0, [{"box": box, "tid": 0}])
-    if len(plate_boxes):
-        # 줄인 사진에서는 번호판이 작아(가로 30px 안팎) 글자를 가리지 않게 2px 바깥에 1px 선으로 그립니다.
-        px1, py1, px2, py2 = plate_boxes[0]
-        cv2.rectangle(img, (int(px1 * w / W) - 2, int(py1 * h / H) - 2),
-                      (int(math.ceil(px2 * w / W)) + 2, int(math.ceil(py2 * h / H)) + 2), (0, 255, 255), 1)
-    path = str(Path(out_dir) / "api_scene.jpg")
-    if not cv2.imwrite(path, img):
-        raise OSError(f"cv2.imwrite 실패: {path}")
-    return {"path": path, "box": box, "size": [w, h]}
-
-
-def evidence_fit(img, w, h):
-    """증거 사진 칸(w x h, 어두운 바탕)에 비율을 지켜 맞춘 그림."""
-    c = np.full((h, w, 3), 30, np.uint8)
-    if img is None or not img.size:
-        return c
-    s = min(w / img.shape[1], h / img.shape[0])
-    r = cv2.resize(img, (max(1, int(img.shape[1] * s)), max(1, int(img.shape[0] * s))))
-    y, x = (h - r.shape[0]) // 2, (w - r.shape[1]) // 2
-    c[y:y + r.shape[0], x:x + r.shape[1]] = r
-    return c
-
-
-def evidence_text(canvas, lines):
-    """증거 사진에 한글 글자를 씁니다. lines: [((x, y), 글, 크기, 색 RGB), ...]. 글꼴을 못 쓰면 그림만 돌려줍니다."""
-    try:
-        from PIL import Image, ImageDraw, ImageFont
-        font_path = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"  # index 1 = 한국어
-        img = Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
-        d = ImageDraw.Draw(img)
-        for xy, text, size, color in lines:
-            try:
-                font = ImageFont.truetype(font_path, size, index=1)
-            except Exception:
-                font = ImageFont.load_default()
-            d.text(xy, text, font=font, fill=color)
-        return cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2BGR)
-    except Exception:
-        return canvas  # 글자 없이 이미지만 저장
-
-
-UNSENT_EVIDENCE_MAX_DT = 0.2        # 판정 순간과 이 안(초)의 원본 프레임이어야 판정 순간의 상자·레이더 점을 그 위에 그립니다
-
-
-def make_unsent_evidence_image(out_dir, meta, result, kind, reason):
-    """관제로 보내지 않은 과속(kind: ghost·excluded)의 증거 사진(evidence.jpg). 왜 안 보냈는지 사진으로 보려는 것입니다.
-    ① 판정 순간에 가장 가까운 원본 프레임에 과속을 낸 레이더 점(빨강)과 지나온 경로, 그 점이 붙은 상자(굵게)와 종류 이름,
-    같은 상자에 걸린 다른 레이더 점과 속도(노랑), 더 가까운 느린 점(하늘색, 허상 규칙), 그 밖의 상자·점(회색). 노랑·하늘색
-    점이 화면 밖이면 가장자리에 화살표로 그립니다. ② 그 점 둘레 확대 ③ 찾은 번호판(있으면),
-    안 보낸 까닭(reason: 로그에 찍는 문장)을 적습니다. 상자·점은 evidence.scene(speeding_scene)에서 옵니다.
-    번호판을 읽어 만든 evidence.jpg(make_evidence_image)가 있으면 이것으로 바뀝니다. 관제로 가는 사진과는 무관합니다.
-    만들면 파일 이름, 못 만들면 None."""
-    out_dir = Path(out_dir)
-    ev = meta.get("evidence") or {}
-    frames = [f for f in meta.get("frames") or [] if f.get("dt_from_event") is not None and (out_dir / f["file"]).exists()]
-    if not frames:
-        return None
-    frame = min(frames, key=lambda f: abs(float(f["dt_from_event"])))
-    full = cv2.imread(str(out_dir / frame["file"]))
-    if full is None:
-        return None
-    H, W = full.shape[:2]
-    inf = meta.get("inference_shape") or [H, W]
-    sx, sy = W / float(inf[1]), H / float(inf[0])
-    at_event = abs(float(frame["dt_from_event"])) <= UNSENT_EVIDENCE_MAX_DT
-    recorded = ev.get("scene") or {}
-    scene = recorded if at_event else {}        # 판정 순간 프레임이 아니면 상자·다른 점은 자리가 달라 그리지 않습니다
-    radar_id, box_tid, same_box = ev.get("radar_id"), recorded.get("box_tid"), set(scene.get("same_box") or [])
-    img = full.copy()
-
-    def label(text, x, y, color, scale=2.0):
-        cv2.putText(img, text, (int(x), int(y)), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 12, cv2.LINE_AA)
-        cv2.putText(img, text, (int(x), int(y)), cv2.FONT_HERSHEY_SIMPLEX, scale, color, 4, cv2.LINE_AA)
-
-    held = None
-    held_name = next((b[4] for b in recorded.get("boxes") or [] if box_tid is not None and b[5] == box_tid), None)
-    for x1, y1, x2, y2, name, tid in scene.get("boxes") or []:
-        box = [int(x1 * sx), int(y1 * sy), int(x2 * sx), int(y2 * sy)]
-        mine = box_tid is not None and tid == box_tid
-        if mine:
-            held = box
-        cv2.rectangle(img, (box[0], box[1]), (box[2], box[3]), (0, 140, 255) if mine else (200, 200, 200), 10 if mine else 4)
-        label(name, box[0] + 8, max(60, box[1] - 16), (0, 140, 255) if mine else (200, 200, 200))
-    path = [(int(float(q[3]) * sx), int(float(q[4]) * sy)) for q in meta.get("radar_path") or []
-            if len(q) >= 5 and q[3] is not None and q[4] is not None]
-    if len(path) >= 2:
-        cv2.polylines(img, [np.array(path, np.int32)], False, (0, 0, 255), 4, cv2.LINE_AA)
-    spot, others = None, []
-    for rid, u, v, kmh, _ in scene.get("points") or []:
-        x, y = int(float(u) * sx), int(float(v) * sy)
-        if rid == radar_id:
-            spot = (x, y, float(kmh))
-            continue
-        same, near = rid in same_box, rid == ev.get("nearer_slower_id")
-        if same:
-            others.append(f"R{rid} {float(kmh):.1f}km/h")
-        color = (0, 255, 255) if same else (255, 200, 0) if near else (200, 200, 200)
-        if not (0 <= x < W and 0 <= y < H):
-            # 화면 밖 점: 이 과속과 얽힌 점(같은 상자·더 가까운 느린 점)만 가장자리에 그쪽을 가리키는 화살표로 그립니다.
-            if not (same or near):
-                continue
-            cx, cy = min(max(x, 60), W - 60), min(max(y, 60), H - 60)
-            gap = max(1.0, math.hypot(x - cx, y - cy))
-            sx0, sy0 = int(cx - (x - cx) / gap * 160), int(cy - (y - cy) / gap * 160)
-            cv2.arrowedLine(img, (sx0, sy0), (cx, cy), (0, 0, 0), 20, cv2.LINE_AA, tipLength=0.45)
-            cv2.arrowedLine(img, (sx0, sy0), (cx, cy), color, 10, cv2.LINE_AA, tipLength=0.45)
-            label(f"R{rid} {float(kmh):.0f}km/h", min(max(cx + 40, 10), W - 520), min(max((sy0 + cy) // 2 + 20, 70), H - 20),
-                  color, 1.8)
-            continue
-        big = same or near
-        cv2.circle(img, (x, y), 22 if big else 14, color, -1, cv2.LINE_AA)
-        cv2.circle(img, (x, y), 22 if big else 14, (0, 0, 0), 3, cv2.LINE_AA)
-        label(f"R{rid} {float(kmh):.0f}", x + 30, y + 16, color, 1.6)
-    if spot is None:
-        # 판정 순간 기록에 이 점이 없거나 판정 순간 프레임이 아님: 이 프레임 시각의 레이더 경로 위치를 씁니다.
-        uv = radar_point_at(meta.get("radar_path"), frame.get("pts"), inf)
-        if uv:
-            spot = (int(uv[0] * sx), int(uv[1] * sy), float(ev.get("speed_kmh") or 0.0))
-    if spot is not None:
-        cv2.circle(img, spot[:2], 30, (0, 0, 255), -1, cv2.LINE_AA)
-        cv2.circle(img, spot[:2], 30, (255, 255, 255), 5, cv2.LINE_AA)
-        label(f"R{radar_id} {spot[2]:.0f}km/h", spot[0] + 40, spot[1] - 24, (0, 0, 255), 2.2)
-    # ② 확대: 붙은 상자와 레이더 점을 함께 담는 칸(둘레 10%, 너무 좁지 않게), 상자가 없으면 레이더 점 둘레
-    zoom = None
-    if held is not None:
-        xs, ys = [held[0], held[2]] + ([spot[0]] if spot else []), [held[1], held[3]] + ([spot[1]] if spot else [])
-        cx, cy = (min(xs) + max(xs)) // 2, (min(ys) + max(ys)) // 2
-        hw, hh = max(int((max(xs) - min(xs)) * 0.6), W // 8), max(int((max(ys) - min(ys)) * 0.6), H // 8)
-        zoom = img[max(0, cy - hh):min(H, cy + hh), max(0, cx - hw):min(W, cx + hw)]
-    elif spot is not None:
-        zoom = img[max(0, spot[1] - H // 4):min(H, spot[1] + H // 8), max(0, spot[0] - W // 6):min(W, spot[0] + W // 6)]
-    # ③ 찾은 번호판 가운데 검출 점수가 가장 높은 장
-    final = (result or {}).get("final") or {}
-    best = max((r for r in (result or {}).get("frames") or [] if r.get("plate")),
-               key=lambda r: r["plate"].get("det_conf") or 0.0, default=None)
-    plate = cv2.imread(str(out_dir / best["plate"]["file"])) if best is not None else None
-    canvas = np.full((900, 1600, 3), 30, np.uint8)
-    canvas[120:900, 0:1000] = evidence_fit(img, 1000, 780)
-    canvas[120:520, 1010:1600] = evidence_fit(zoom, 590, 400)
-    canvas[535:665, 1010:1600] = evidence_fit(plate, 590, 130)
-    plate_line = ("번호판  찾지 않음" if result is None and speeding_plate_skipped(meta) else
-                  f"번호판  {final.get('no_box_text') or final.get('away_text') or final.get('text') or '-'}  "
-                  f"[{final.get('status') or '없음'}]")
-    shared = int(ev.get("shared_box_frames") or 0)
-    lines = [
-        ((10, 12), f"안 보낸 과속 {NO_VEHICLE_LOG_TAG.get(kind, '')}  {str(ev.get('ts', ''))[:19].replace('T', ' ')}  "
-                   f"CAM{meta.get('cam_id', '')}", 30, (255, 200, 80)),
-        ((1010, 84), "① 판정 순간 장면   ② 레이더 점 둘레   ③ 번호판", 22, (180, 180, 180)),
-        ((1010, 680), f"레이더 R{radar_id}  {float(ev.get('speed_kmh') or 0):.1f} km/h  "
-                      f"(기준 {float(ev.get('threshold_kmh') or 0):.0f})", 26, (255, 120, 120)),
-        ((1010, 718), f"붙은 상자  {held_name or '없음'} · 판정 구간 차량 상자 {ev.get('vehicle_box_frames')}프레임",
-         22, (255, 170, 60)),
-        ((1010, 752), (f"더 가까운 느린 점 R{ev.get('nearer_slower_id')} {ev.get('nearer_slower_kmh')}km/h "
-                       f"({ev.get('nearer_slower_frames')}프레임, {ev.get('nearer_faster_kmh')}km/h 빠름)"
-                       if speeding_point_nearer_ghost(ev) else
-                       "같은 상자의 다른 점 " + (", ".join(others) if others else "없음")
-                       + (f" ({shared}프레임 함께, {ev.get('shared_faster_kmh')}km/h 빠름)" if shared else "")), 20, (240, 240, 100)),
-        ((1010, 786), plate_line, 22, (120, 240, 120)),
-        ((1010, 820), f"판정 {float(frame['dt_from_event']):+.2f}초 원본 프레임"
-                      + ("" if at_event else " (판정 순간이 아니라 상자는 안 그림)"), 20, (180, 180, 180)),
-    ]
-    reason = str(reason or "")
-    for i in range(0, min(len(reason), 124), 62):   # 까닭은 화면 폭에 맞춰 두 줄까지
-        lines.append(((10, 52 + (i // 62) * 32), reason[i:i + 62], 24, (230, 230, 230)))
-    canvas = evidence_text(canvas, lines)
-    name = "evidence.jpg"
-    cv2.imwrite(str(out_dir / name), canvas, [cv2.IMWRITE_JPEG_QUALITY, 90])
-    return name
-
-
-def make_evidence_image(out_dir, meta, rows, final, api_scene=None):
-    """증거 3장 묶음(evidence.jpg): ① 전체 장면(차량·번호판 표시) ② 차량 ③ 번호판 확대 + 시각·레이더 속도·영상 재검증·확정 번호.
-    확정 번호와 같은 번호로 읽힌 장 중 가장 늦은(차가 가장 가까운) 원본 프레임 하나로 만듭니다(카메라 1대로 영국식 3장 촬영을 대신). 만들면 파일 이름, 못 만들면 None.
-    api_scene(dict)을 주면 같은 프레임으로 관제 사진(write_api_scene)도 만들어 그 정보를 채웁니다."""
-    out_dir = Path(out_dir)
-    # OCR한 장 중 확정 번호와 같은 번호로 읽힌 장만 봅니다. 가장 늦은 장을 그냥 쓰면 번호판이 화면 밖으로 나간 뒤
-    # 번호판 모델이 다른 곳(유리창 등)을 잡은 장이 증거 사진이 됩니다. 그중 가장 늦은 장,
-    # 같은 번호로 읽힌 장이 없으면 검출 점수가 가장 높은 장.
-    read = [r for r in rows if r.get("plate") and r["plate"].get("ocr")]
-    want = (final or {}).get("text")
-    same = [r for r in read if want and any(plate_read_text(o)[0] == want for o in r["plate"]["ocr"].values())]
-    best = same[-1] if same else max(read, key=lambda r: r["plate"].get("det_conf") or 0.0, default=None)
-    if best is None:
-        return None
-    full = cv2.imread(str(out_dir / best["frame"]))
-    if full is None:
-        return None
-    H, W = full.shape[:2]
-    px1, py1, px2, py2 = best["plate"]["box_full"]
-    inf = meta.get("inference_shape") or [H, W]
-    sx, sy = W / float(inf[1]), H / float(inf[0])
-    fb = None
-    if best.get("pts") is not None:
-        near = min((b for b in meta.get("follow_boxes") or []), key=lambda b: abs(b[0] - best["pts"]), default=None)
-        fb = near[1] if near is not None and abs(near[0] - best["pts"]) <= 0.15 else None
-    # 따라간 박스가 없으면 이벤트 시점 박스는 그 프레임이 이벤트 시점 근처(0.3초 이내)일 때만 씀(그 뒤엔 차가 이동함)
-    # 차 박스 없이 레이더로 고른 장(mode radar)은 이벤트 박스가 화면 전체일 수 있어 번호판 둘레로 차량 칸을 만듭니다.
-    vb = fb or (meta.get("event_bbox") if abs(float(best.get("dt") or 0.0)) <= 0.3 and best.get("mode") != "radar" else None)
-    if vb:
-        vx1, vy1, vx2, vy2 = int(vb[0] * sx), int(vb[1] * sy), int(vb[2] * sx), int(vb[3] * sy)
-    else:
-        pw0, ph0 = px2 - px1, py2 - py1
-        vx1, vy1, vx2, vy2 = px1 - 2 * pw0, py1 - 6 * ph0, px2 + 2 * pw0, py2 + 2 * ph0
-    vx1, vy1, vx2, vy2 = max(0, vx1), max(0, vy1), min(W, vx2), min(H, vy2)
-    if api_scene is not None:
-        try:
-            api_scene.update(write_api_scene(out_dir, full, inf, [best["plate"]["box_full"]] + list(best.get("plates_all") or []),
-                                             (vx1, vy1, vx2, vy2)))
-        except Exception as e:
-            logger.warning(f"[PLR] 관제 사진(원본 장면) 생성 실패 event_id={meta.get('event_id')}: {e}")
-    scene = full.copy()
-    cv2.rectangle(scene, (vx1, vy1), (vx2, vy2), (0, 0, 255), 8)
-    cv2.rectangle(scene, (px1, py1), (px2, py2), (0, 255, 255), 6)
-    cw, ch = vx2 - vx1, vy2 - vy1
-    veh = full[max(0, int(vy1 - ch * 0.15)):min(H, int(vy2 + ch * 0.15)), max(0, int(vx1 - cw * 0.15)):min(W, int(vx2 + cw * 0.15))]
-    pw, ph = px2 - px1, py2 - py1
-    plate = full[max(0, py1 - ph // 2):min(H, py2 + ph // 2), max(0, px1 - pw // 4):min(W, px2 + pw // 4)]
-    canvas = np.full((900, 1600, 3), 30, np.uint8)
-    canvas[60:900, 0:1000] = evidence_fit(scene, 1000, 840)
-    canvas[60:520, 1010:1600] = evidence_fit(veh, 590, 460)
-    canvas[540:700, 1010:1600] = evidence_fit(plate, 590, 160)
-    ev = meta.get("evidence") or {}
-    vc = ev.get("video_check") or {}
-    vc_text = {"ok": "일치", "mismatch": "불일치", "unavailable": "확인 불가"}.get(vc.get("status"), "-")
-    lines = [
-        ((10, 12), f"과속 증거  {str(ev.get('ts', ''))[:19].replace('T', ' ')}  CAM{meta.get('cam_id', '')}", 30, (230, 230, 230)),
-        ((1010, 26), "① 전체 장면   ② 차량   ③ 번호판 확대", 24, (180, 180, 180)),
-        ((1010, 712), f"번호판  {final.get('text') or '-'}  [{final.get('status', '-')}]", 30, (120, 240, 120)),
-        ((1010, 760), f"레이더 속도 {float(ev.get('speed_kmh') or 0):.1f} km/h  (기준 {float(ev.get('threshold_kmh') or 0):.0f})",
-         24, (255, 120, 120)),
-        ((1010, 795), f"영상 재검증 {vc.get('video_kmh') if vc.get('video_kmh') is not None else '-'} km/h  "
-                      f"({vc_text}, 비율 {vc.get('ratio') if vc.get('ratio') is not None else '-'})", 24, (230, 230, 230)),
-        ((1010, 830), f"레이더 R{ev.get('radar_id', '-')} · 원본 {W}x{H} · 번호판 {pw}px", 24, (180, 180, 180)),
-    ]
-    canvas = evidence_text(canvas, lines)
-    name = "evidence.jpg"
-    cv2.imwrite(str(out_dir / name), canvas, [cv2.IMWRITE_JPEG_QUALITY, 90])
-    return name
-
-
-# 과속 관제 사진: 이벤트 → 번호판 결과(run_plr_on_fullres)를 이어 주는 Future. 사진 저장 일꾼이 결과를 받은 뒤 보냅니다.
-PLATE_FUTURES = {}
-PLATE_FUTURES_LOCK = threading.Lock()
-# 관제로 보내지 않기로 한 과속 이벤트(차량번호 없음, 같은 번호 중복). 녹화가 끝난 영상도 보내지 않습니다.
-# 과속 로직은 모델이 완벽하다는 전제라, 번호판을 못 찾은 차는 번호판이 안 보이는 차로 보고 로그만 남깁니다.
-RECEIVER_SKIPPED_EVENTS = deque(maxlen=2000)
-# 관제로 보낸 과속 차량번호: (cctv_id, 차량번호) -> 그 이벤트 시각(epoch 초). 같은 번호 중복 전송을 막는 데 씁니다.
-SENT_PLATES = {}
-SENT_PLATES_LOCK = threading.Lock()
-
-
-def duplicate_plate_event(cctv_id, text, event_ts, guard_sec):
-    """같은 카메라에서 같은 차량번호를 guard_sec 안(이벤트 시각 차이)에 이미 보냈으면 그 차이(초)를 돌려줍니다.
-    아니면 이번 이벤트를 보낸 것으로 적고 None. event_ts: 이벤트 시각(ISO 문자열)."""
-    t = datetime.datetime.fromisoformat(str(event_ts)).timestamp()
-    key = (str(cctv_id), str(text))
-    with SENT_PLATES_LOCK:
-        for old in [k for k, v in SENT_PLATES.items() if abs(t - v) > max(600.0, guard_sec)]:
-            del SENT_PLATES[old]
-        prev = SENT_PLATES.get(key)
-        if prev is not None and abs(t - prev) <= guard_sec:
-            return abs(t - prev)
-        SENT_PLATES[key] = t
-        return None
-
-
-def plate_number_missing_reason(final):
-    """관제로 보낼 차량번호가 없으면 그 까닭(미인식: 번호판 모델이 못 찾음, 멀어지는 차: 읽힌 번호판이 멀어지는 차 것,
-    차량 상자 없음: 차량 박스를 못 따라가 레이더 점 근처에서 고른 번호판(drop_boxless_plate),
-    확인 필요·과속 대상 아님: 차량 상자가 없는 과속(NO_VEHICLE_STATUS), 시간초과: 번호판 읽기가 api_wait_sec 안에 안 끝남),
-    있으면 None."""
-    if (final or {}).get("text"):
-        return None
-    return (final or {}).get("status") or "시간초과"
-
-
-def plate_future_for(event_id):
-    """과속 이벤트의 번호판 결과를 받을 Future(이미 있으면 그것)."""
-    with PLATE_FUTURES_LOCK:
-        return PLATE_FUTURES.setdefault(str(event_id), concurrent.futures.Future())
-
-
-def resolve_plate_future(event_id, final):
-    """번호판 결과(finalize_plate의 final, 못 읽었거나 기다리다 시간이 지나면 None)를 넘기고 목록에서 뺍니다."""
-    with PLATE_FUTURES_LOCK:
-        fut = PLATE_FUTURES.pop(str(event_id), None)
-    if fut is not None and not fut.done():
-        try:
-            fut.set_result(final)
-        except concurrent.futures.InvalidStateError:
-            pass
-
-
-def speeding_api_objects(objects, final):
-    """과속 관제 사진의 detectedObjects(관제 요청 형식):
-    [{"box", "label": "speedviolation", "score", "regNo", "plateStatus", "speed"}] (관제가 TOS로 넘김).
-    regNo: 차량번호. 여러 장 다수결 번호를 상태와 상관없이 넣습니다(못 읽었으면 "").
-    plateStatus: 확정 / 불확실 / 형식 불일치 / 미인식(finalize_plate), 번호판 없음(기다리다 시간이 지났거나 못 읽음).
-    speed: 레이더 판정 속도(측정 구간 중앙값, km/h)."""
-    text, status = str((final or {}).get("text") or ""), str((final or {}).get("status") or "번호판 없음")
-    return [{"box": o["box"], "label": "speedviolation", "score": o["score"], "regNo": text,
-             "plateStatus": status, "speed": o.get("speed_kmh")} for o in objects]
-
-
-# 관제로 보내지 않는 과속: event_id -> 종류(최근 NO_VEHICLE_EVENTS_MAX건). 보낸 과속만 일반 과속 폴더에 남고,
-# 안 보낸 과속은 사진·원본·영상을 events/<ip>/<종류>/<event_id>/로 옮깁니다(no_vehicle_event_dir).
-#   "excluded": 우리 규칙이 의도한 대로 걸러낸 것. 과속 대상이 아닌 물체(SPEEDING_EXCLUDED_CLASSES) 상자에 붙음,
-#               관제 전송 꺼짐 시간대(밤, 단속하지 않기로 함), 판정 구간에 차량 상자가 GHOST_MIN_BOX_FRAMES 이상 안 붙음
-#               (같은 차의 다른 레이더 점 = 차량 상자에 붙은 점과 속도가 같은 점, 대상 아닌 물체 옆의 점도 여기.
-#               어느 상자에도 안 걸린 점은 레이더 점 근처에서 번호판이 안 잡혔을 때만: 레이더 노이즈로 봄),
-#               다른 레이더 점과 한 차량 박스에 GHOST_MIN_BOX_FRAMES 프레임 이상 함께 걸렸고(붙었든 옆에 있었든)
-#               그 박스의 가장 느린 점보다 GHOST_FASTER_KMH 넘게 빨랐음, 붙은 박스보다 GHOST_RANGE_RATIO배 넘게 멀리 찍힘
-#               같은 방향으로 더 가까운 곳에 GHOST_FASTER_KMH 넘게 느린 레이더 점이 있었음(그 차의 허상, GHOST_SAME_DIR_DEG)
-#               (셋 다 이 점에 차량 박스가 붙었어도 안 보냅니다, SpeedingDetector),
-#               같은 차량번호를 방금 보냄(same_plate_guard_sec), 차량 상자가 있어도 관제 전송 꺼짐 시간대(밤)에 남.
-#   "ghost": 그 밖에 안 보낸 것 전부(살펴봐야 할 것, 11/25). 차량 상자는 있었는데 차량번호가 없음: 번호판을 못 찾음(미인식,
-#            번호판이 없는 야드트럭 포함)·멀어지는 차·차량 상자 없음(drop_boxless_plate)·읽기 실패나 시간초과·원본 추출 실패.
-#            판정 구간에 차량 상자가 안 붙었는데 레이더 점 근처에서 번호판이 잡힘(차량 모델이 차를 놓쳤을 수 있음, 11/26).
-NO_VEHICLE_EVENTS = {}
-NO_VEHICLE_EVENTS_MAX = 2000
-
-
-def mark_unsent_speeding(event_id, kind):
-    """관제로 보내지 않는 과속을 종류(ghost·excluded)와 함께 적어 둡니다(사진·원본·영상을 그 폴더로 옮길 때 봄)."""
-    NO_VEHICLE_EVENTS[str(event_id)] = kind
-    while len(NO_VEHICLE_EVENTS) > NO_VEHICLE_EVENTS_MAX:
-        NO_VEHICLE_EVENTS.pop(next(iter(NO_VEHICLE_EVENTS)), None)
-NO_VEHICLE_STATUS = {"ghost": "확인 필요", "excluded": "과속 대상 아님"}   # 번호판 결과 자리에 넣는 상태(안 보낸 까닭)
-NO_VEHICLE_LOG_TAG = {"ghost": "[GHOST]", "excluded": "[EXCLUDED]"}
-PLATE_SKIPPED_STATUS = "번호판 찾지 않음"                                # 번호판을 찾지 않은 과속의 번호판 상태(speeding_plate_skipped)
-GHOST_MIN_BOX_FRAMES = 5            # 판정 구간 동안 그 레이더 점에 차량 박스가 이만큼(프레임) 이상 붙어야 차가 있었던 것.
-                                    # 다른 점과 한 박스에 이만큼 함께 걸렸는지도 이 값으로 봅니다(no_vehicle_kind)
-GHOST_FASTER_KMH = 5.0              # 같은 박스의 가장 느린 점보다 이만큼(km/h) 넘게 빠른 점이면 안 보냄(같은 차의 다른 점은 속도가 같음)
-GHOST_RANGE_RATIO = 1.3             # 레이더 점 거리가 붙은 박스의 지면 거리의 이 배수를 넘으면 안 보냄
-                                    # (11/20~23 현장 기록: 진짜 차 94건 1.02~1.17, 허상 1.63)
-GHOST_SAME_DIR_DEG = 5.0            # 레이더에서 본 방위 차가 이 안(도)이면 같은 방향. 같은 방향으로 더 가까운 곳(거리
-                                    # GHOST_RANGE_RATIO배 초과 차이)에 GHOST_FASTER_KMH 넘게 느린 점이 GHOST_MIN_BOX_FRAMES
-                                    # 프레임 이상 있었으면 허상(안 보냄). 11/20~26 현장 기록: 보낸 121건 중 알려진 허상 2건만
-                                    # 18~22프레임이고 나머지는 0프레임
-GHOST_SLOW_APPROACH_KMH = 10.0      # 허상을 가를 때 '진짜 차'로 치는 느린 점: 거리 변화로 잰 다가오는 속도가 이 값(km/h) 이상.
-                                    # 거의 멈춘 점(도로 위 잡음)·멀어지는 점은 기준에서 뺍니다(11/30: 5km/h로 떠 있던 점 때문에
-                                    # 트럭을 추월하던 승합차의 진짜 과속이 허상으로 걸러짐). 허상은 진짜 차의 약 2배 속도라,
-                                    # 과속 기준을 넘는 허상을 만드는 진짜 차는 17km/h 이상입니다(11/16 녹화: 14~28km/h)
-GHOST_APPROACH_SEC = 1.0            # 다가오는 속도를 재는 구간(초). 기록이 이 절반도 안 되면 아직 모르는 것으로 보고 기준에서 뺍니다
-
-
-def plates_at_radar_point(result):
-    """번호판 읽기 결과(_plr_on_fullres)에서, 그 시각 레이더 점 근처(plate_near_radar)에서 번호판이 잡힌 프레임 수."""
-    return sum(1 for r in (result or {}).get("frames") or [] if r.get("plate") and r.get("radar_uv"))
-
-
-def no_vehicle_kind(meta, result=None):
-    """관제로 보내지 않을 과속이면 그 종류, 아니면 None. 판정 구간 동안 그 레이더 점에 과속 대상 차량(승용차·트럭·야드트럭) 박스가
-    붙지 않은 과속입니다(evidence.vehicle_box False, speeding_box_verdict). result: 번호판 읽기 결과(없으면 None).
-    - "excluded": 규칙이 의도한 대로 걸러낸 것. 컨테이너·리치스태커에 붙음(evidence.excluded_class에 이름),
-      관제 전송 꺼짐 시간대(cameras.json receiver_event_off_hours, 밤), 차량 박스가 모자람(같은 차의 다른 레이더 점,
-      대상 아닌 물체 옆의 점, 박스가 띄엄띄엄 잡힌 차 등), 이 레이더 점이 다른 레이더 점과 한 차량 박스에
-      GHOST_MIN_BOX_FRAMES 프레임 이상 함께 걸렸고(evidence.shared_box_frames·shared_box_vehicle) 그 박스의 가장 느린
-      점보다 GHOST_FASTER_KMH 넘게 빨랐음(evidence.shared_faster_kmh), 이 점이 붙은 박스보다 GHOST_RANGE_RATIO배 넘게
-      멀리 찍혔음(evidence.box_range_frames·box_range_ratio), 같은 방향으로 더 가까운 곳에 GHOST_FASTER_KMH 넘게 느린
-      점이 있었음(그 차의 허상, evidence.nearer_slower_frames). 뒤의 세 가지는 박스가 붙었어도 SpeedingDetector가
-      vehicle_box를 False로 둡니다.
-    - "ghost": 위 어디에도 안 걸리고(대상 아닌 물체·밤·다른 레이더 점과 한 박스에 걸림·박스보다 멀리 찍힘·허상이 아님)
-      레이더 점 근처에서 번호판이 잡힌 것(plates_at_radar_point). 차가 실제로 있었는데 차량 모델이 놓쳤을 수 있어
-      살펴봐야 합니다.
-      번호판도 안 잡혔으면 레이더 노이즈로 보고 excluded입니다.
-    차량 상자는 있었는데 차량번호가 없어 안 보내는 과속은 여기서 가르지 않습니다("ghost", run_plr_on_fullres)."""
-    evidence = meta.get("evidence") or {}
-    if meta.get("event_name") != SPEEDING_EVENT or evidence.get("vehicle_box") is not False:
-        return None
-    beside = int(evidence.get("shared_box_frames") or 0) >= GHOST_MIN_BOX_FRAMES
-    if (evidence.get("excluded_class") or beside or speeding_point_far(evidence) or speeding_point_nearer_ghost(evidence)
-            or speeding_in_off_hours(meta) or not plates_at_radar_point(result)):
-        return "excluded"
-    return "ghost"
-
-
-def speeding_plate_skipped(meta):
-    """번호판과 상관없이 판정 순간에 안 보내기로(excluded) 정해진 과속이면 True. 번호판을 찾지 않습니다(run_plr_on_fullres).
-    - 관제 전송 꺼짐 시간대(밤)에 난 과속(차량 상자가 있든 없든)
-    - 차량 상자가 안 붙은 과속(evidence.vehicle_box False) 가운데 대상 아닌 물체(컨테이너·리치스태커) 상자에 붙음,
-      다른 레이더 점과 한 박스에 걸림, 박스보다 멀리 찍힘, 가까운 느린 점의 허상
-    어느 상자에도 안 걸린 낮의 과속은 번호판 유무로 ghost·excluded를 가르므로 번호판을 찾습니다(no_vehicle_kind)."""
-    if meta.get("event_name") != SPEEDING_EVENT:
-        return False
-    if speeding_in_off_hours(meta):
-        return True
-    evidence = meta.get("evidence") or {}
-    if evidence.get("vehicle_box") is not False:
-        return False
-    beside = int(evidence.get("shared_box_frames") or 0) >= GHOST_MIN_BOX_FRAMES
-    return bool(evidence.get("excluded_class") or beside or speeding_point_far(evidence) or speeding_point_nearer_ghost(evidence))
-
-
-def speeding_point_nearer_ghost(evidence):
-    """과속을 낸 레이더 점이, 같은 방향으로 더 가까운 곳의 점보다 GHOST_FASTER_KMH 넘게 빨랐는지(GHOST_MIN_BOX_FRAMES 프레임
-    이상). 그러면 그 느린 점이 진짜 차이고 이 점은 그 차의 허상입니다."""
-    return int(evidence.get("nearer_slower_frames") or 0) >= GHOST_MIN_BOX_FRAMES
-
-
-def speeding_point_far(evidence):
-    """과속을 낸 레이더 점이 붙은 박스보다 GHOST_RANGE_RATIO배 넘게 멀리 찍혔는지(GHOST_MIN_BOX_FRAMES 프레임 이상)."""
-    return (int(evidence.get("box_range_frames") or 0) >= GHOST_MIN_BOX_FRAMES
-            and float(evidence.get("box_range_ratio") or 0.0) > GHOST_RANGE_RATIO)
-
-
-def speeding_in_off_hours(meta):
-    """과속 이벤트가 그 카메라의 관제 전송 꺼짐 시간대(밤)에 났으면 True. meta: cam_id와 evidence.ts(이벤트 시각)."""
-    ts = (meta.get("evidence") or {}).get("ts")
-    if not ts:
-        return False
-    try:
-        when = datetime.datetime.fromisoformat(str(ts))
-    except ValueError:
-        return False
-    return receiver_event_off_hours(meta.get("cam_id"), SPEEDING_EVENT, when)
-
-
-def no_vehicle_event_dir(ip, event_id, kind):
-    return os.path.join(EVENT_ROOT_DIR, "events", str(ip), kind, str(event_id))
-
-
-def move_no_vehicle_event(meta, out_dir, kind):
-    """관제로 보내지 않는 과속 이벤트의 사진(images·images_api)과 원본 추출 폴더를 events/<ip>/<종류>/<event_id>/로
-    옮깁니다(kind: "ghost" 또는 "excluded")."""
-    gdir = no_vehicle_event_dir(meta.get("ip"), meta.get("event_id"), kind)
-    os.makedirs(gdir, exist_ok=True)
-    for sub in ("images", "images_api"):
-        src = os.path.join(EVENT_ROOT_DIR, "events", str(meta.get("ip")), sub, SPEEDING_EVENT, f"{meta.get('event_id')}.jpg")
-        if os.path.exists(src):
-            shutil.move(src, os.path.join(gdir, f"{sub}.jpg"))
-    if out_dir and os.path.isdir(str(out_dir)):
-        shutil.move(str(out_dir), os.path.join(gdir, "fullres"))
-    return gdir
-
-
-def run_plr_on_fullres(out_dir, meta):
-    """원본 프레임에서 번호판을 읽습니다(_plr_on_fullres). 과속이면 관제 사진이 기다리는 번호판 결과를 넘깁니다
-    (못 읽었으면 None). 차량 상자가 안 붙은 과속(no_vehicle_kind: excluded, 레이더 점 근처에서 번호판이 잡혔으면 ghost)이면
-    결과를 NO_VEHICLE_STATUS로 넘겨 관제로 보내지 않습니다. 차량번호가 없어 안 보내는 과속은 ghost, 같은 차량번호를 방금
-    보내 안 보내는 과속은 excluded로 적습니다. 밤 시간대 과속과 판정 순간에 excluded로 정해진 과속(speeding_plate_skipped)은
-    번호판을 찾지 않고 바로 excluded로 적습니다(plr_meta.json 없음, 뽑은 원본 프레임은 모두 남음).
-    안 보내는 과속은 모두 까닭을 그린 증거 사진을 남깁니다(make_unsent_evidence_image)
-    (사진·원본은 FullResExtractor._process가 안 쓴 원본을 지운 뒤 ghost·excluded 폴더로 옮김)."""
-    result = None
-    try:
-        if speeding_plate_skipped(meta):
-            return None
-        result = _plr_on_fullres(out_dir, meta)
-        return result
-    finally:
-        if meta.get("event_name") == SPEEDING_EVENT:
-            final = (result or {}).get("final")
-            event_id = str(meta.get("event_id"))
-            reason = None       # 관제로 안 보내는 과속이면 그 까닭(로그 문장). 증거 사진에 적습니다
-            plate_note = (PLATE_SKIPPED_STATUS if speeding_plate_skipped(meta)
-                          else f"번호판 {(final or {}).get('text') or '-'} {(final or {}).get('status') or '-'}")
-            kind = no_vehicle_kind(meta, result)
-            if kind:
-                mark_unsent_speeding(event_id, kind)
-                excluded_class = (meta.get("evidence") or {}).get("excluded_class")
-                evidence = meta.get("evidence") or {}
-                beside = int(evidence.get("shared_box_frames") or 0) >= GHOST_MIN_BOX_FRAMES
-                faster_point = (beside and evidence.get("shared_box_vehicle") is True
-                                and float(evidence.get("shared_faster_kmh") or 0.0) > GHOST_FASTER_KMH)
-                why = (f"같은 차량 박스의 가장 느린 레이더 점보다 {evidence.get('shared_faster_kmh')}km/h 빠른 점입니다"
-                       f"({evidence.get('shared_box_frames')}프레임 동안 그 박스에 함께 걸림)"
-                       if faster_point and not excluded_class
-                       else f"레이더 점이 붙은 박스보다 {evidence.get('box_range_ratio')}배 멀리 찍혔습니다"
-                            f"({evidence.get('box_range_frames')}프레임)" if speeding_point_far(evidence) and not excluded_class
-                       else f"같은 방향으로 더 가까운 곳의 느린 레이더 점(R{evidence.get('nearer_slower_id')} "
-                            f"{evidence.get('nearer_slower_kmh')}km/h)보다 {evidence.get('nearer_faster_kmh')}km/h 빠른 점이라 "
-                            f"그 차의 허상으로 봅니다({evidence.get('nearer_slower_frames')}프레임)"
-                       if speeding_point_nearer_ghost(evidence) and not excluded_class
-                       else f"레이더 점이 과속 대상이 아닌 {excluded_class} 상자에 붙었습니다" if excluded_class
-                       else "관제 전송 꺼짐 시간대(밤)입니다" if speeding_in_off_hours(meta)
-                       else "과속 대상이 아닌 물체의 박스 옆에 있던 점입니다" if beside and not evidence.get("shared_box_vehicle")
-                       else f"차량 박스에 붙은 다른 레이더 점과 속도가 같아(차 {evidence.get('shared_faster_kmh')}km/h) "
-                            f"같은 차의 다른 점으로 봅니다" if beside
-                       else f"판정 구간에 차량 박스가 {GHOST_MIN_BOX_FRAMES}프레임 이상 붙지 않았습니다"
-                            f"({evidence.get('vehicle_box_frames')}프레임)")
-                if kind == "ghost":
-                    why += (f". 레이더 점 근처에서 번호판이 {plates_at_radar_point(result)}장 잡혔습니다. "
-                            f"차량 모델이 차를 놓쳤는지 확인이 필요합니다")
-                reason = why
-                logger.warning(f"{NO_VEHICLE_LOG_TAG[kind]} {why}({plate_note}). "
-                               f"관제로 보내지 않습니다. event_id={meta.get('event_id')}")
-                final = {"text": "", "status": NO_VEHICLE_STATUS[kind]}
-            elif speeding_in_off_hours(meta):
-                # 차량 상자가 있는 과속이 관제 전송 꺼짐 시간대(밤)에 남: 단속하지 않기로 한 시간이라 excluded 폴더로 갑니다
-                # (전송은 send_event_*_to_receiver가 event_off_hours로 건너뜀).
-                mark_unsent_speeding(event_id, "excluded")
-                reason = "관제 전송 꺼짐 시간대(밤)에 난 과속입니다"
-                logger.info(f"[EXCLUDED] {reason}({plate_note}). 관제로 보내지 않습니다. event_id={event_id}")
-                final = {"text": "", "status": PLATE_SKIPPED_STATUS}
-            elif not (final or {}).get("text") or event_id in RECEIVER_SKIPPED_EVENTS:
-                # 차량 상자는 있었는데 차량번호가 없어 안 보내는 과속(번호판 못 찾음·멀어지는 차·차량 상자 없음·읽기 실패, 또는
-                # 기다리다 시간이 지나 이미 안 보내기로 함): 규칙이 거른 것이 아니라 살펴봐야 할 것이라 ghost 폴더로 갑니다.
-                mark_unsent_speeding(event_id, "ghost")
-                reason = f"차량번호가 없어({plate_number_missing_reason(final) or '시간초과'}) 관제로 보내지 않는 과속입니다"
-                logger.warning(f"[GHOST] {reason}(번호판 {(final or {}).get('text') or '-'}). event_id={event_id}")
-            if final and final.get("text") and (result or {}).get("api_scene"):
-                final = dict(final, api_scene=result["api_scene"])     # 관제 사진을 원본 장면으로(_save_and_send_task)
-            resolve_plate_future(event_id, dict(final) if final else None)
-            if event_id not in NO_VEHICLE_EVENTS and event_id in RECEIVER_SKIPPED_EVENTS:
-                # 번호는 읽었는데 같은 차량번호를 방금 보내 안 보내는 과속(위 resolve에서 _save_and_send_task의 send가 정함):
-                # 규칙이 의도대로 거른 것이라 excluded 폴더로 갑니다.
-                mark_unsent_speeding(event_id, "excluded")
-                reason = f"같은 차량번호({(final or {}).get('text')})를 방금 보낸 과속입니다"
-                logger.info(f"[EXCLUDED] {reason}. event_id={event_id}")
-            if reason:
-                # 안 보낸 과속의 증거 사진: 레이더 점·붙은 상자·같은 상자의 다른 점·까닭을 그립니다(단말기에만 남음)
-                try:
-                    make_unsent_evidence_image(out_dir, meta, result, NO_VEHICLE_EVENTS.get(event_id), reason)
-                except Exception as e:
-                    logger.warning(f"[PLR] 안 보낸 과속 증거 사진 생성 실패 event_id={event_id}: {e}")
-
-
-def radar_point_at(radar_path, pts, frame_shape, max_dt=PLR_RADAR_MAX_DT):
-    """그 프레임 시각(max_dt 안) 레이더 점의 화면 투영 (u, v)(추론 프레임 px).
-    그 시각 점이 없거나 점이 화면에서 많이 벗어나면(가로 -15~115%, 세로 0~130% 밖) False(이 프레임은 찾지 않음),
-    경로에 투영이 아예 없으면 None(거르지 않음)."""
-    seen = [q for q in radar_path or [] if len(q) >= 5 and q[3] is not None and q[4] is not None]
-    if pts is None or not seen or frame_shape is None:
-        return None
-    first = min(float(q[0]) for q in seen)
-    if float(pts) < first - max_dt:
-        # 레이더 기록 시작 전 프레임: 처음 1초 경로를 직선으로 뒤로 이어 위치를 추정합니다.
-        head = [q for q in seen if float(q[0]) <= first + 1.0]
-        ts = [float(q[0]) - first for q in head]
-        if len(head) < 3 or max(ts) - min(ts) < 0.3:
-            return False
-        u = float(np.polyval(np.polyfit(ts, [float(q[3]) for q in head], 1), float(pts) - first))
-        v = float(np.polyval(np.polyfit(ts, [float(q[4]) for q in head], 1), float(pts) - first))
-    else:
-        q = min(seen, key=lambda r: abs(float(r[0]) - float(pts)))
-        if abs(float(q[0]) - float(pts)) > max_dt:
-            return False
-        u, v = float(q[3]), float(q[4])
-    h, w = float(frame_shape[0]), float(frame_shape[1])
-    if not (-0.15 * w <= u <= 1.15 * w and 0.0 <= v <= 1.3 * h):
-        return False
-    return u, v
-
-
-PLR_PLATE_ZONE_MIN_Y = 0.6  # 앞번호판은 차 아래쪽에 붙습니다. 번호판 가운데가 박스 높이의 이 비율보다 아래여야 그 차 번호판으로 봅니다.
-
-
-def vehicle_plate_zone(box, x_from=None):
-    """그 차 번호판이 있을 곳 (왼쪽, 오른쪽, 위쪽 한계)(추론 프레임 px). x_from: 가로 범위를 따로 쓸 영역(따라가기 끝난 뒤)."""
-    x1, y1, x2, y2 = (float(v) for v in box[:4])
-    xs = x_from if x_from is not None else box
-    return float(xs[0]), float(xs[2]), y1 + PLR_PLATE_ZONE_MIN_Y * (y2 - y1)
-
-
-def plate_in_zone(box, zone):
-    """번호판 상자(추론 프레임 px) 가운데가 zone 안인지."""
-    cx, cy = (float(box[0]) + float(box[2])) / 2.0, (float(box[1]) + float(box[3])) / 2.0
-    return zone[0] <= cx <= zone[1] and cy >= zone[2]
-
-
-def plate_near_radar(box, point, k=PLR_RADAR_NEAR_PLATES):
-    """번호판 상자(추론 프레임 px) 가운데가 레이더 점(point)에서 번호판 크기 max(폭, 높이×3)의 k배 안인지.
-    큰 트럭은 레이더 점이 컨테이너 쪽에 찍혀 번호판과 꽤 떨어지지만, 다른 차 번호판은 그보다 훨씬 멀리 있습니다."""
-    x1, y1, x2, y2 = (float(c) for c in box[:4])
-    size = max(x2 - x1, 3.0 * (y2 - y1), 1.0)
-    return math.hypot((x1 + x2) / 2.0 - point[0], (y1 + y2) / 2.0 - point[1]) <= k * size
-
-
-PLR_AWAY_NEAR_PLATES = 3.0    # 번호판이 멀어지는 레이더 물체 점에서 번호판 크기(max(폭, 높이×3))의 이 배수 안이고
-PLR_AWAY_CLOSER_RATIO = 3.0   # 단속 대상 차의 레이더 점보다 이 배수 이상 가까우면 멀어지는 차 번호판으로 봄
-
-
-def plate_on_receding(box, away_points, own_point, k=PLR_AWAY_NEAR_PLATES, ratio=PLR_AWAY_CLOSER_RATIO):
-    """번호판 상자(추론 프레임 px)가 레이더에서 멀어지는 물체 자리에 있는지(다가오는 차만 단속하므로 그 번호판은 다른 차 것).
-    가운데가 멀어지는 물체 점(away_points [(u, v), ...]) 중 가장 가까운 것에서 번호판 크기의 k배 안이고, 단속 대상 차의
-    레이더 점(own_point (u, v), 그 시각 점이 없으면 None)보다 ratio배 이상 가까우면 True.
-    같은 트럭을 레이더가 둘로 잡아 한쪽이 멀어지는 것으로 보일 때는 자기 점도 가까워 걸리지 않습니다."""
-    x1, y1, x2, y2 = (float(c) for c in box[:4])
-    size = max(x2 - x1, 3.0 * (y2 - y1), 1.0)
-    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-    d_away = min((math.hypot(cx - u, cy - v) for u, v in away_points), default=None)
-    if d_away is None or d_away > k * size:
-        return False
-    d_own = math.hypot(cx - own_point[0], cy - own_point[1]) if own_point is not None else float("inf")
-    return ratio * d_away <= d_own
-
-
-PLR_AWAY_UP_HEIGHTS = 0.3     # 고른 번호로 읽힌 장들에서 번호판이 화면 위로 번호판 높이의 이 배수 넘게 올라가면 멀어지는 차
-PLATE_AWAY_STATUS = "멀어지는 차"
-
-
-def plate_vertical_drift(rows, text):
-    """같은 번호판(text)으로 읽힌 장들에서 번호판 가운데가 시간에 따라 세로로 움직인 양(번호판 높이의 배수, +는 화면 아래로).
-    차로를 내려다보는 카메라에서 다가오는 차의 번호판은 아래로 내려가고 멀어지는 차는 위로 올라갑니다.
-    같은 번호판 = 읽힌 번호가 같거나 뒤 숫자 4자리가 같은 장(지역·용도 글자는 장마다 다르게 읽히기 쉬움).
-    그런 장이 3장 미만이거나 0.1초 미만이면(판단할 수 없음) None."""
-    def tail(t):
-        m = re.search(r"(\d{4})$", t or "")
-        return m.group(1) if m else None
-    pts = []
-    for r in rows:
-        pl = r.get("plate") or {}
-        if not text or r.get("pts") is None:
-            continue
-        reads = [plate_read_text(o)[0] for o in (pl.get("ocr") or {}).values()]
-        if any(t == text or (tail(text) and tail(t) == tail(text)) for t in reads):
-            box = pl["box_full"]
-            pts.append((float(r["pts"]), (float(box[1]) + float(box[3])) / 2.0, max(1.0, float(box[3]) - float(box[1]))))
-    pts.sort()
-    if len(pts) < 3 or pts[-1][0] - pts[0][0] < 0.1:
-        return None
-    slope = float(np.polyfit([p[0] for p in pts], [p[1] for p in pts], 1)[0])
-    return slope * (pts[-1][0] - pts[0][0]) / float(np.mean([p[2] for p in pts]))
-
-
-def drop_receding_plate(final, rows):
-    """고른 번호(final)가 멀어지는 차 번호판이면(plate_vertical_drift가 PLR_AWAY_UP_HEIGHTS 넘게 위로) 번호를 비웁니다.
-    상태는 PLATE_AWAY_STATUS, 읽힌 번호는 away_text에 남깁니다. 다가오는 차만 단속하므로 관제로 보내지 않습니다."""
-    drift = plate_vertical_drift(rows, final.get("text"))
-    if drift is None or drift > -PLR_AWAY_UP_HEIGHTS:
-        return final
-    return dict(final, text="", status=PLATE_AWAY_STATUS, away_text=final["text"], away_drift=round(drift, 2))
-
-
-PLATE_NO_BOX_STATUS = "차량 상자 없음"
-
-
-def drop_boxless_plate(final, rows, meta):
-    """과속에서 차량 박스를 한 번도 따라가지 못해(follow_boxes 없음) 레이더 점 근처(mode radar)에서만, 또는 이벤트 박스가
-    화면 전체여서 화면 전체(mode event)에서 고른 번호판이면 번호를 비웁니다. 그 차 번호판인지 알 수 없습니다
-    (레이더 점 근처 범위에 옆 차 번호판이 들어옴). 상태는 PLATE_NO_BOX_STATUS, 읽힌 번호는 no_box_text에 남깁니다.
-    관제로 보내지 않습니다(오탐보다 미탐)."""
-    if meta.get("event_name") != SPEEDING_EVENT or meta.get("follow_boxes") or not final.get("text"):
-        return final
-    shape, bbox = meta.get("inference_shape") or [0, 0], meta.get("event_bbox") or [0, 0, 0, 0]
-    whole = bbox[0] <= 0 and bbox[1] <= 0 and bbox[2] >= shape[1] - 1 and bbox[3] >= shape[0] - 1
-    modes = {r.get("mode") for r in rows if r.get("plate")}
-    if modes and modes <= ({"radar", "event"} if whole else {"radar"}):
-        return dict(final, text="", status=PLATE_NO_BOX_STATUS, no_box_text=final["text"])
-    return final
-
-
-def _plr_on_fullres(out_dir, meta):
-    """원본 프레임에서 그 차의 번호판을 찾고, 잘림·선명도·시각으로 고른 장(pick_plates_for_ocr)만 펴서(PlateFlattener)
-    OCR해 결과를 남깁니다."""
-    cfg = SYS_CFG["plr"]
-    if not cfg["enabled"]:
-        return None
-    bbox, inference_shape, full_shape = meta.get("event_bbox"), meta.get("inference_shape"), meta.get("full_shape")
-    if not bbox or not inference_shape or not full_shape:
-        logger.warning(f"[PLR] 차량 박스/크기 정보가 없어 건너뜁니다. event_id={meta.get('event_id')}")
-        return None
-    recognizer = get_plate_recognizer()
-    if recognizer is None:
-        return None
-
-    out_dir = Path(out_dir)
-    plate_dir = out_dir / "plr"
-    plate_dir.mkdir(exist_ok=True)
-    full_h, full_w = full_shape
-    sx, sy = full_w / float(inference_shape[1]), full_h / float(inference_shape[0])
-    margin = float(cfg["vehicle_margin"])
-
-    def crop_of(box):
-        vx1, vy1, vx2, vy2 = box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy
-        mw, mh = (vx2 - vx1) * margin, (vy2 - vy1) * margin
-        return (max(0, int(vx1 - mw)), max(0, int(vy1 - mh)), min(full_w, int(vx2 + mw)), min(full_h, int(vy2 + mh)))
-    cx1, cy1, cx2, cy2 = crop_of(bbox)
-    event_crop = (cx1, cy1, cx2, cy2)
-    pad = float(cfg["plate_padding"])
-    max_dt = float(cfg["max_dt_sec"])
-
-    # 번호판 찾을 영역(프레임마다): 그 시각(0.15초 안)에 따라간 차 박스가 있으면 그 박스(mode follow, 번호판은 박스
-    # 아래쪽 vehicle_plate_zone), 없으면 ROI(search_box)에서 그 시각 레이더 점 근처 번호판만(mode radar, plate_near_radar).
-    # ROI에서 가장 확실한 번호판을 그냥 고르면 다른 차 번호판을 읽습니다. 박스도 레이더 점도 없는
-    # 프레임은 마지막 박스 뒤일 때만 그 박스를 넓힌 영역(mode follow_tail, tail_search_box)에서 찾고, 그 밖에는 찾지 않습니다.
-    # 레이더 경로도 박스도 없는 이벤트는 이벤트 박스(이벤트 시점 ±max_dt).
-    frames = [f for f in meta.get("frames", []) if f.get("dt_from_event") is not None]
-    follow = sorted(meta.get("follow_boxes") or [], key=lambda b: b[0])
-    region, mode = {}, {}
-    radar_point = {}
-    plate_zone = {}  # 박스로 찾는 프레임: 그 차 번호판이 있을 곳. 뒤차·옆차 번호판을 거릅니다.
-    if follow or meta.get("search_box"):
-        for f in frames:
-            if f.get("pts") is None:
-                continue
-            near = min(follow, key=lambda b: abs(b[0] - f["pts"])) if follow else None
-            if near is not None and abs(near[0] - f["pts"]) <= 0.15:
-                region[f["file"]], mode[f["file"]] = near[1], "follow"
-                plate_zone[f["file"]] = vehicle_plate_zone(near[1])
-                continue
-            point = radar_point_at(meta.get("radar_path"), f.get("pts"), inference_shape) if meta.get("search_box") else False
-            if point is not False and (point is not None or not follow):
-                region[f["file"]], mode[f["file"]] = meta["search_box"], "radar"
-                if point is not None:
-                    radar_point[f["file"]] = point
-            elif follow and f["pts"] > follow[-1][0]:
-                region[f["file"]], mode[f["file"]] = tail_search_box(follow[-1][1], inference_shape), "follow_tail"
-                plate_zone[f["file"]] = vehicle_plate_zone(follow[-1][1], x_from=region[f["file"]])
-        frames = [f for f in frames if f["file"] in region]
-        if meta.get("search_box"):
-            event_crop = crop_of(meta["search_box"])
-    else:
-        frames = [f for f in frames if abs(f["dt_from_event"]) <= max_dt]
-        for f in frames:
-            region[f["file"]], mode[f["file"]] = bbox, "event"
-    frames = frames[::max(1, int(math.ceil(len(frames) / float(PLR_MAX_FRAMES))))]
-
-    # 그 프레임 시각(PLR_RADAR_MAX_DT 안)에 레이더에서 멀어지던 물체들의 화면 점과, 단속 대상 차의 레이더 점
-    away = meta.get("radar_away") or []
-    path_uv = [q for q in meta.get("radar_path") or [] if len(q) >= 5 and q[3] is not None and q[4] is not None]
-
-    def points_at(pts):
-        if pts is None or not away:
-            return [], None
-        t_away = min(away, key=lambda a: abs(float(a[0]) - float(pts)))[0]
-        if abs(float(t_away) - float(pts)) > PLR_RADAR_MAX_DT:
-            return [], None
-        q = min(path_uv, key=lambda r: abs(float(r[0]) - float(pts)), default=None)
-        own = (float(q[3]), float(q[4])) if q is not None and abs(float(q[0]) - float(pts)) <= PLR_RADAR_MAX_DT else None
-        return [(float(a[1]), float(a[2])) for a in away if a[0] == t_away], own
-
-    started = time.monotonic()
-    rows, plates = [], {}
-    found = 0
-
-    def examine(frame):
-        """원본 한 장에서 그 차의 번호판을 찾아 rows에 남기고 그 장의 기록을 돌려줍니다(읽지 못한 장은 None)."""
-        nonlocal found
-        cx1, cy1, cx2, cy2 = crop_of(region[frame["file"]])
-        image = cv2.imread(str(out_dir / frame["file"]))
-        if image is None or cx2 <= cx1 or cy2 <= cy1:
-            return None
-        # 크롭 전체 + 800px 조각에서 찾음(번호판 모델이 중간 크기를 놓치는 문제, detect_plate_tiled)
-        dets, det_ms = detect_plate_tiled(recognizer.detect, image[cy1:cy2, cx1:cx2])
-        row = {"frame": frame["file"], "pts": frame.get("pts"), "dt": frame.get("dt_from_event"),
-               "det_ms": round(det_ms, 2), "plate": None, "mode": mode[frame["file"]],
-               "vehicle_crop_full": [cx1, cy1, cx2, cy2],
-               # 이 프레임에서 찾은 번호판 전부(원본 좌표): blur_plate가 true면 관제 사진(api_scene)에서 다른 차 번호판도 모자이크합니다.
-               "plates_all": [[int(cx1 + d[0]), int(cy1 + d[1]), int(cx1 + d[2]), int(cy1 + d[3])] for d in dets]}
-        def in_view(d):
-            return [(cx1 + d[0]) / sx, (cy1 + d[1]) / sy, (cx1 + d[2]) / sx, (cy1 + d[3]) / sy]
-        away_points, own_point = points_at(frame.get("pts"))
-        if away_points and len(dets):
-            # 멀어지는 차 자리의 번호판은 뺍니다(plate_on_receding). 뺀 개수는 분석용으로 남깁니다.
-            kept = [d for d in dets if not plate_on_receding(in_view(d), away_points, own_point)]
-            if len(kept) != len(dets):
-                row["plates_on_receding"] = len(dets) - len(kept)
-                dets = kept
-        zone = plate_zone.get(frame["file"])
-        if zone is not None and len(dets):
-            on_vehicle = [d for d in dets if plate_in_zone(in_view(d), zone)]
-            row["plates_off_vehicle"] = len(dets) - len(on_vehicle)
-            dets = on_vehicle
-        point = radar_point.get(frame["file"])
-        if point is not None and len(dets):
-            # 레이더 점 근처 번호판만(plate_near_radar). 거른 개수는 분석용으로 남깁니다.
-            near = [d for d in dets if plate_near_radar(in_view(d), point)]
-            row["radar_uv"] = [round(float(point[0]), 1), round(float(point[1]), 1)]
-            row["plates_off_radar"] = len(dets) - len(near)
-            dets = near
-        if len(dets):
-            # 영역 안에서 가장 확실한 번호판 1개를 씁니다.
-            px1, py1, px2, py2, score = [float(v) for v in max(dets, key=lambda d: d[4])[:5]]
-            pw, ph = px2 - px1, py2 - py1
-            gx1, gy1 = max(0, int(cx1 + px1 - pw * pad)), max(0, int(cy1 + py1 - ph * pad))
-            gx2, gy2 = min(full_w, int(cx1 + px2 + pw * pad)), min(full_h, int(cy1 + py2 + ph * pad))
-            plate = image[gy1:gy2, gx1:gx2]
-            if plate.size:
-                name = f"plate_{Path(frame['file']).stem}.jpg"
-                cv2.imwrite(str(plate_dir / name), plate, [cv2.IMWRITE_JPEG_QUALITY, 95])
-                box_full = [int(cx1 + px1), int(cy1 + py1), int(cx1 + px2), int(cy1 + py2)]
-                row["plate"] = {"file": f"plr/{name}", "det_conf": round(score, 4), "box_full": box_full,
-                                "size": [int(pw), int(ph)], "sharp": round(plate_sharpness(plate), 1),
-                                "edge": plate_touches_edge(box_full, full_shape)}
-                plates[row["frame"]] = (plate, (gx1, gy1))     # 크롭과, 원본에서 그 크롭이 시작하는 곳
-                found += 0 if row["plate"]["edge"] else 1
-        rows.append(row)
-        return row
-
-    # 가까운 장(늦은 장)부터 찾습니다. 온전한 번호판이 충분히 모이면 멈춥니다.
-    # 가장 가까운 쪽은 번호판이 이미 화면 밖으로 나간 장이라, 번호판이 처음 나올 때까지는 PLR_SKIP_STEP장마다 1장만 봅니다.
-    # 처음 나오면 그 앞에서 건너뛴 장(더 가까운 쪽)으로 되돌아간 뒤 매 장을 봅니다. 끝까지 안 나오면 건너뛴 장도 전부 봅니다.
-    # (초당 15장이라 끝부분을 다 보면 한 건에 2~3초 더 걸려 판독이 밀립니다)
-    order = frames[::-1]
-    first = None
-    for i in range(0, len(order), PLR_SKIP_STEP):
-        row = examine(order[i])
-        if row is not None and row["plate"]:
-            first = i
-            break
-    if first is None:
-        rest = [i for i in range(len(order)) if i % PLR_SKIP_STEP]
-    else:
-        rest = list(range(max(0, first - PLR_SKIP_STEP + 1), first)) + list(range(first + 1, len(order)))
-    for i in rest:
-        if found >= PLR_ENOUGH_PLATES:
-            break
-        examine(order[i])
-    # 찾은 순서(가까운 장부터)를 시간순으로 되돌립니다(고르기·증거 사진은 시간순 기준).
-    rows.sort(key=lambda r: r["frame"])
-    plates = {i: plates[r["frame"]] for i, r in enumerate(rows) if r["frame"] in plates}
-    picked = pick_plates_for_ocr([{"key": i, "width": rows[i]["plate"]["size"][0], "edge": rows[i]["plate"]["edge"],
-                                   "sharp": rows[i]["plate"]["sharp"]} for i in plates])
-    flat_dir = out_dir / "plr_flat"
-    for i in picked:
-        # 번호판을 펴서 읽습니다(OCR은 편 번호판으로 학습). 못 편 장은 학습 사진과 같이 크롭을 그대로 읽습니다.
-        plate, origin = plates[i]
-        info = rows[i]["plate"]
-        t0 = time.perf_counter()
-        flat = recognizer.flattener.flatten(plate, info["box_full"], origin, full_shape)
-        # 분석용: 폈는지, 못 편 이유, 번호판 종류(long·short), 점수, 4점(원본 좌표), 걸린 시간, 편 사진 파일
-        info["flat"] = {"ok": flat["ok"], "reason": flat["reason"], "kind": flat["kind"],
-                        "box_conf": round(flat["box_conf"], 4), "kpt_conf": round(flat["kpt_conf"], 4),
-                        "quad": ([[round(float(x), 1), round(float(y), 1)] for x, y in flat["quad"]]
-                                 if flat["quad"] is not None else None),
-                        "ms": round((time.perf_counter() - t0) * 1000.0, 2)}
-        if flat["ok"]:
-            flat_dir.mkdir(exist_ok=True)
-            name = f"flat_{Path(rows[i]['frame']).stem}.jpg"
-            cv2.imwrite(str(flat_dir / name), flat["image"], [cv2.IMWRITE_JPEG_QUALITY, 95])
-            info["flat"]["file"] = f"plr_flat/{name}"
-        info["ocr"] = recognizer.read_plate(flat["image"] if flat["ok"] else plate)
-
-    summary = {}
-    reads = [r["plate"]["ocr"]["cpu"] for r in rows if r["plate"] and "cpu" in (r["plate"].get("ocr") or {})]
-    if reads:
-        best = max(reads, key=lambda r: r["conf"])
-        texts = [r["text"] for r in reads if r["text"]]
-        summary["cpu"] = {"text": best["text"], "conf": best["conf"],
-                          "vote": max(set(texts), key=texts.count) if texts else "",
-                          "ms_avg": round(float(np.mean([r["ms"] for r in reads])), 2), "reads": len(reads)}
-    det_ms = [r["det_ms"] for r in rows]
-    result = {
-        "event_id": meta.get("event_id"), "cam_id": meta.get("cam_id"), "ip": meta.get("ip"),
-        "event_name": meta.get("event_name"), "created_at": now_kst().isoformat(),
-        "models": {"det_model": os.path.basename(recognizer.det.engine_path), "pose_model": cfg["pose_model"],
-                   "ocr_cpu_model": cfg["ocr_cpu_model"]},
-        "vehicle_crop_full": list(event_crop), "frames_used": len(rows),
-        "final": drop_boxless_plate(drop_receding_plate(finalize_plate(rows), rows), rows, meta), "ocr_frames": len(picked),
-        "follow_boxes": meta.get("follow_boxes"),
-        "plates_found": sum(1 for r in rows if r["plate"]),
-        "det_ms_avg": round(float(np.mean(det_ms)), 2) if det_ms else None,
-        "summary": summary, "frames": rows,
-        "elapsed_sec": round(time.monotonic() - started, 3),
-    }
-    if meta.get("evidence") is not None:  # 과속(차량을 따라간 이벤트)만 증거 3장 묶음
-        try:
-            api_scene = {}
-            result["evidence_file"] = make_evidence_image(out_dir, meta, rows, result["final"], api_scene)
-            if api_scene:
-                result["api_scene"] = api_scene
-        except Exception as e:
-            logger.warning(f"[PLR] 증거 이미지 생성 실패 event_id={meta.get('event_id')}: {e}")
-    tmp = out_dir / ".plr_meta.tmp"
-    tmp.write_text(json.dumps(to_json_safe(result), ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(out_dir / "plr_meta.json")
-
-    # 이벤트 단위 누적표 (엑셀에서 바로 열도록 UTF-8 BOM)
-    csv_path = Path(LOG_DIR) / str(cfg["compare_csv"])
-    new_file = not csv_path.exists()
-    cpu = summary.get("cpu", {})
-    final = result["final"]
-    with open(csv_path, "a", encoding="utf-8-sig" if new_file else "utf-8", newline="") as f:
-        writer = csv.writer(f)
-        if new_file:
-            writer.writerow(["created_at", "event_id", "cam_id", "ip", "event_name", "frames_used", "plates_found",
-                             "det_ms_avg", "cpu_text", "cpu_conf", "cpu_vote", "cpu_ms_avg", "final_text", "final_status",
-                             "final_support", "dir"])
-        writer.writerow([result["created_at"], result["event_id"], result["cam_id"], result["ip"], result["event_name"],
-                         result["frames_used"], result["plates_found"], result["det_ms_avg"],
-                         cpu.get("text", ""), cpu.get("conf", ""), cpu.get("vote", ""), cpu.get("ms_avg", ""),
-                         final["text"], final["status"], final["support"], str(out_dir)])
-    logger.info(
-        f"[PLR] event_id={result['event_id']} frames={result['frames_used']} plates={result['plates_found']} "
-        f"ocr={result['ocr_frames']} "
-        f"OCR='{cpu.get('text', '')}'({cpu.get('conf', '-')}, {cpu.get('ms_avg', '-')}ms) "
-        f"det_avg={result['det_ms_avg']}ms elapsed={result['elapsed_sec']}s "
-        f"FINAL='{final['text']}'({final['status']}, {final['support']}/{final['valid_reads']}개 일치)"
-    )
-    return result
 
 
 class FrameReader:
@@ -10898,8 +7138,8 @@ class FrameReader:
       통째로 버려 디코더·네트워크 수신이 멈추지 않음) → 파이프 → 파이썬(1MB 파이프, 미리 잡아 둔 버퍼에 바로 읽기)
     - 대체 경로(GStreamer가 안 될 때): FFmpeg VAAPI 파이프 → OpenCV. 대체 경로도 초당 max_fps장만 넘깁니다.
     - 읽는 쪽: read(include_source)는 (추론용 프레임, fid, 연결 여부[, 원본 프레임]), get_frame_meta(fid)는 받은 시각 등입니다.
-    자기 수신 방식이 있는 이벤트는 이 클래스를 물려받은 수신기를 씁니다(과속: SpeedFrameReader, 프레임별 PTS)."""
-    # OpenCV 대체 경로에서 프레임 PTS(CAP_PROP_POS_MSEC)도 기록할지. 과속 수신기만 켭니다.
+    자기 수신 방식이 있는 이벤트는 이 클래스를 물려받은 수신기를 씁니다(지금은 없음)."""
+    # OpenCV 대체 경로에서 프레임 PTS(CAP_PROP_POS_MSEC)도 기록할지. 물려받은 수신기가 켜는 자리입니다.
     _OPENCV_PTS = False
 
     def __init__(self, url, ip, max_fps=None, source_max_width=720, inference_size=None, start=True):
@@ -10947,7 +7187,7 @@ class FrameReader:
 
     def _publish_frame(self, fr, source_fr, pts=None, is_key=None):
         """디코딩된 최신 프레임으로 바꿉니다. 이전 프레임을 아무도 읽지 않았다면 드롭으로 셉니다(read).
-        공통 수신기는 PTS 대신 받은 시각(recv_monotonic)을 남깁니다. 과속 수신기는 PTS를 더 기록합니다(_pts_meta)."""
+        공통 수신기는 PTS 대신 받은 시각(recv_monotonic)을 남깁니다(_pts_meta)."""
         recv_mono = time.monotonic()
         with self.lock:
             self._seq += 1
@@ -10974,7 +7214,7 @@ class FrameReader:
         self._maybe_log_stream_stats()
 
     def _pts_meta(self, pts, recv_mono):
-        """프레임 메타의 PTS 칸. 공통 수신기는 PTS를 남기지 않습니다(과속 수신기가 바꿈)."""
+        """프레임 메타의 PTS 칸. 공통 수신기는 PTS를 남기지 않습니다."""
         return {"pts": None, "pts_smoothed": None, "frame_interval": None, "pts_lag": None, "ring_dir": None}
 
     def _maybe_log_stream_stats(self):
@@ -11075,7 +7315,7 @@ class FrameReader:
                 pass
 
     def _set_decode_pipeline(self, mode):
-        """수신 경로가 (다시) 시작될 때: 경로 이름(통계 로그), 연결 횟수, 시작 시각(과속 PTS 변환 기준)."""
+        """수신 경로가 (다시) 시작될 때: 경로 이름(통계 로그), 연결 횟수, 시작 시각."""
         self._decode_mode = mode
         self._decode_restarts += 1
         self._pipeline_started_mono = time.monotonic()
@@ -11587,316 +7827,6 @@ class FrameReader:
             except Exception as e: logger.error(f"카메라 리소스 해제 중 예외: {e}")
 
 
-class SpeedFrameReader(FrameReader):
-    """과속 카메라 전용 수신기(SpeedingDetector.stream_reader). 공통 수신기 FrameReader를 물려받아 과속에 필요한 것만 더합니다.
-
-    - FFmpeg 파이프 수신(VAAPI 또는 CPU, TCP, 첫 키프레임부터, low_delay)으로 프레임마다 PTS를 받습니다.
-    - 프레임마다 PTS·드롭 정보(get_frame_meta), PTS↔PC 시각 변환(pts_at, camera_time_of): 레이더 시각 맞춤
-    - 원본 링버퍼(번호판용), PTS 지연이 커지면 재접속, 수신 통계 로그
-    FFmpeg가 안 되면 공통 수신기의 GStreamer → OpenCV 경로로 받습니다(이때는 PTS·링버퍼 없음).
-    """
-    _SHOWINFO_RE = re.compile(r"Parsed_showinfo.*?\bn:\s*(\d+)\s+pts:\s*(-?\d+)\s+pts_time:\s*(-?[\d.]+).*?\biskey:(\d)")
-    _HEVC_PARAM_SET_RE = re.compile(r"VPS \d+ does not exist|PPS id out of range|Error parsing NAL unit|Invalid data found when processing input")
-    _VAAPI_FAIL_RE = re.compile(r"(?i)vaapi|hwaccel|hardware device|Device creation failed|Failed to (initialise|create|map|transfer)|scale_vaapi|hwdownload")
-    _OPENCV_PTS = True
-
-    def __init__(self, url, ip, max_fps=None, source_max_width=720, inference_size=None):
-        # 과속은 레이더 연결에 모든 프레임의 PTS가 필요해 보통 max_fps=None입니다(SpeedingDetector.stream_all_frames).
-        super().__init__(url, ip, max_fps=max_fps, source_max_width=source_max_width,
-                         inference_size=inference_size or (640, 640), start=False)
-        fullres_cfg = SYS_CFG["fullres_capture"]
-        self.packet_ring = PacketRing(ip, fullres_cfg) if fullres_cfg["enabled"] else None
-        self._ring_gen_dir = None
-        self._pts_window = deque(maxlen=PTS_SMOOTH_WINDOW)
-        self._pts_offset_min = None
-        self._vaapi_disabled_reason = None
-
-        threading.Thread(target=self._run, daemon=True).start()
-    def _set_decode_pipeline(self, mode):
-        super()._set_decode_pipeline(mode)
-        with self.lock:
-            self._pts_window.clear()
-            self._pts_offset_min = None
-    def _smooth_pts(self, seq, pts):
-        """수 프레임 구간의 PTS로 등간격 직선을 맞춰 흔들림을 평균한 PTS와 프레임 간격을 돌려줍니다."""
-        window = self._pts_window
-        if window and (pts <= window[-1][1] or pts - window[-1][1] > 5.0):
-            # 카메라 PTS 역행/점프(재시작, 랩어라운드)는 새 구간으로 봅니다.
-            window.clear()
-            self._pts_offset_min = None
-        window.append((seq, pts))
-        if len(window) < 2:
-            return pts, None
-        (s0, p0), (s1, p1) = window[0], window[-1]
-        interval = (p1 - p0) / float(s1 - s0)
-        smoothed = sum(p + (seq - s) * interval for s, p in window) / len(window)
-        return smoothed, interval
-    def _pts_meta(self, pts, recv_mono):
-        """프레임 PTS·평활 PTS·간격·누적 지연과 이 프레임 원본이 든 링버퍼 디렉터리(같은 ffmpeg 실행 = 같은 PTS 기준).
-        _publish_frame이 잠금 안에서 부릅니다."""
-        pts_smoothed, interval, pts_lag = None, None, None
-        if pts is not None:
-            pts_smoothed, interval = self._smooth_pts(self._seq, pts)
-            # 수신 시각과 PTS의 차이가 처음보다 커지면 그만큼 지연이 누적된 것입니다.
-            offset = recv_mono - pts
-            if self._pts_offset_min is None or offset < self._pts_offset_min:
-                self._pts_offset_min = offset
-            pts_lag = offset - self._pts_offset_min
-        return {"pts": pts, "pts_smoothed": pts_smoothed, "frame_interval": interval, "pts_lag": pts_lag,
-                "ring_dir": str(self._ring_gen_dir) if self._ring_gen_dir else None}
-    def pts_at(self, t_mono):
-        """PC monotonic 시각에 촬영돼 도착했을 프레임의 PTS와 그 링버퍼 디렉터리. 변환할 수 없으면 (None, None).
-        _pts_offset_min = min(수신 시각 - PTS)는 지연이 가장 적었던 프레임 기준의 오프셋입니다."""
-        with self.lock:
-            if self._pts_offset_min is None or t_mono < self._pipeline_started_mono:
-                return None, None
-            return float(t_mono - self._pts_offset_min), (str(self._ring_gen_dir) if self._ring_gen_dir else None)
-    def camera_time_of(self, pts):
-        """프레임 PTS를 PC monotonic 기준 시각으로 바꿉니다(pts_at의 역변환)."""
-        with self.lock:
-            if pts is None or self._pts_offset_min is None:
-                return None
-            return float(pts + self._pts_offset_min)
-    def _should_use_ffmpeg_pipe(self):
-        # 과속 카메라는 PTS·원본 링버퍼가 FFmpeg 파이프에서만 나오므로 전역 backend와 상관없이 FFmpeg를 먼저 씁니다.
-        # 다른 카메라는 공통 수신기 FrameReader가 backend를 그대로 따릅니다.
-        return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
-    def _ffmpeg_vaapi_enabled(self):
-        if self._vaapi_disabled_reason is not None:
-            return False
-        mode = str(self.decode_cfg["hw_acceleration"]).strip().lower()
-        if mode not in ("auto", "vaapi") or not sys.platform.startswith("linux"):
-            return False
-        hw_device = str(self.decode_cfg["hw_device"]).strip()
-        return bool(hw_device) and os.path.exists(hw_device)
-    def _should_use_gstreamer_pipe(self):
-        backend = str(self.decode_cfg["backend"]).strip().lower()
-        if backend in ("opencv", "cv2", "ffmpeg_opencv"):
-            return False
-
-        if backend not in ("auto", "gstreamer", "gst", "gst_vaapi", "ffmpeg", "ffmpeg_vaapi", "vaapi"):
-            return False
-
-        if not sys.platform.startswith("linux"):
-            return False
-
-        gst_launch = shutil.which("gst-launch-1.0")
-        gst_inspect = shutil.which("gst-inspect-1.0")
-        if not gst_launch or not gst_inspect:
-            return False
-
-        return bool(shutil.which("ffprobe"))
-    def _build_ffmpeg_cmd(self, in_w, in_h, out_w, out_h, use_vaapi, ring_dir=None):
-        hw_device = str(self.decode_cfg["hw_device"]).strip()
-        # -nostdin: 서비스가 `yes n | python3 ...`으로 실행되므로 stdin을 ffmpeg가 가져가지 않게 합니다.
-        cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-loglevel", "info"]
-        if self.url.lower().startswith("rtsp://"):
-            cmd.extend([
-                "-rtsp_transport", "tcp",
-                "-allowed_media_types", "video",  # 카메라 메타데이터(Data) 트랙 제외
-                "-stimeout", "5000000",           # FFmpeg 4.4 기준. 5.x 이상은 -timeout
-                "-fflags", "nobuffer",
-            ])
-        if use_vaapi:
-            # low_delay는 SW 디코더의 프레임 스레딩을 꺼서 5MP H.265가 실시간을 못 따라가므로 VAAPI에만 씁니다.
-            cmd.extend(["-flags", "low_delay",
-                        "-hwaccel", "vaapi", "-hwaccel_device", hw_device, "-hwaccel_output_format", "vaapi"])
-        cmd.extend(["-i", self.url, "-an"])
-
-        # max_fps가 있으면 디코딩 직후 초당 max_fps장만 남깁니다(_ffmpeg_keep_filter, 버리기만 함).
-        # select는 원래 PTS를 그대로 두므로 아래 showinfo PTS와 출력 프레임의 1:1 대응이 유지됩니다.
-        keep = self._ffmpeg_keep_filter()
-        keep = keep + "," if keep else ""
-        if use_vaapi:
-            # GPU에서 추론 크기로 축소한 뒤 NV12로 내려받아 파이프 전송량과 CPU 사용을 줄입니다.
-            vf = keep + f"scale_vaapi=w={out_w}:h={out_h}:format=nv12,hwdownload,format=nv12"
-        elif (out_w, out_h) != (in_w, in_h):
-            vf = keep + f"scale={out_w}:{out_h},format=nv12"
-        else:
-            vf = keep + "format=nv12"
-        # showinfo가 프레임마다 PTS를 stderr에 남기므로 n번째 출력 프레임과 1:1로 맞춥니다.
-        # fps 필터/프레임 복제를 쓰지 않고(passthrough) 모든 프레임의 원래 PTS를 유지합니다.
-        cmd.extend(["-vf", vf + "," + showinfo_filter(), "-vsync", "passthrough",
-                    "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1"])
-        if ring_dir is not None:
-            # 같은 RTSP 입력의 원본 패킷을 재인코딩 없이 링버퍼로 씁니다(두 번째 출력).
-            cmd.extend(self.packet_ring.segment_args(ring_dir))
-        return cmd
-    def _drain_ffmpeg_stderr(self, pipe, frame_info, cond, state, error_lines):
-        """showinfo PTS를 프레임 순번별로 모으고, HEVC 파라미터셋 경고를 시작/운영 중으로 나눠 집계합니다."""
-        try:
-            for raw_line in iter(pipe.readline, b""):
-                line = raw_line.decode("utf-8", "replace").strip()
-                if not line:
-                    continue
-                m = self._SHOWINFO_RE.search(line)
-                if m:
-                    with cond:
-                        frame_info[int(m.group(1))] = (showinfo_seconds(m.group(2), m.group(3), state.get("time_base")),
-                                                       m.group(4) == "1")
-                        cond.notify_all()
-                    continue
-                if "Parsed_showinfo" in line:
-                    state["time_base"] = showinfo_time_base(line) or state.get("time_base")
-                    continue
-                if self._HEVC_PARAM_SET_RE.search(line):
-                    if state["frames"] == 0:
-                        # 첫 IDR 전 경고는 sprop-vps 누락에 따른 예상 동작입니다.
-                        self._stream_warn_startup += 1
-                    else:
-                        self._stream_warn_runtime += 1
-                        now = time.monotonic()
-                        if now - state["last_runtime_warn_log"] >= 10.0:
-                            state["last_runtime_warn_log"] = now
-                            logger.warning(
-                                f"[CAM:{self.ip}] 첫 키프레임 이후 HEVC 디코딩 경고 "
-                                f"(누적 {self._stream_warn_runtime}회): {self._short_external_output(line, 200)}"
-                            )
-                    continue
-                if state["use_vaapi"] and self._VAAPI_FAIL_RE.search(line) and re.search(r"(?i)error|fail|cannot|unable|invalid", line):
-                    # iHD 드라이버의 "Failed to query surface attributes"는 무해한 경고입니다.
-                    if "query surface attributes" not in line:
-                        state["vaapi_error"] = self._short_external_output(line, 300)
-                if re.search(r"(?i)error|fail|refused|timed out|unauthorized|not found", line):
-                    error_lines.append(self._short_external_output(line, 300))
-        except Exception:
-            pass
-        finally:
-            try:
-                pipe.close()
-            except Exception:
-                pass
-    def _run_ffmpeg_pipe(self):
-        shape = self._probe_stream_shape()
-        if shape is None:
-            return False
-
-        in_w, in_h = shape
-        out_w, out_h = self._scaled_output_shape(in_w, in_h)
-        frame_size = out_w * out_h * 3 // 2
-        use_vaapi = self._ffmpeg_vaapi_enabled()
-        self.source_shape = (in_w, in_h)
-        ring_dir = None
-        if self.packet_ring is not None:
-            try:
-                ring_dir = self.packet_ring.new_generation()
-            except Exception as e:
-                logger.warning(f"[CAM:{self.ip}] 원본 링버퍼 디렉터리 준비 실패 → 이번 연결은 링버퍼 없이 진행합니다: {e}")
-        cmd = self._build_ffmpeg_cmd(in_w, in_h, out_w, out_h, use_vaapi, ring_dir=ring_dir)
-        self._ring_gen_dir = ring_dir
-        max_lag_sec = max(1.0, float(self.decode_cfg["max_pts_lag_sec"]))
-        frame_info = {}
-        cond = threading.Condition()
-        state = {"frames": 0, "use_vaapi": use_vaapi, "vaapi_error": None, "last_runtime_warn_log": 0.0}
-        error_lines = deque(maxlen=20)
-        proc = None
-        stderr_thread = None
-        try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    bufsize=frame_size * 2)
-            stderr_thread = threading.Thread(
-                target=self._drain_ffmpeg_stderr, args=(proc.stderr, frame_info, cond, state, error_lines), daemon=True
-            )
-            stderr_thread.start()
-
-            self.connected = True
-            mode = "ffmpeg_vaapi_pipe" if use_vaapi else "ffmpeg_cpu_pipe"
-            self._set_decode_pipeline(mode)
-            self.last_t = time.time()
-
-            while self.running:
-                if time.time() - self.last_t > WATCHDOG_TIMEOUT:
-                    break
-
-                raw = proc.stdout.read(frame_size)
-                if len(raw) != frame_size:
-                    break
-
-                index = state["frames"]
-                with cond:
-                    cond.wait_for(lambda: index in frame_info or proc.poll() is not None, timeout=0.2)
-                    pts, is_key = frame_info.pop(index, (None, None))
-                    for stale in [k for k in frame_info if k < index]:
-                        del frame_info[stale]
-                state["frames"] += 1
-
-                yuv_img = np.frombuffer(raw, dtype=np.uint8).reshape((out_h * 3 // 2, out_w))
-                source_fr = cv2.cvtColor(yuv_img, cv2.COLOR_YUV2BGR_NV12)
-                self._publish_frame(self._inference_frame(source_fr), source_fr, pts=pts, is_key=is_key)
-
-                lag = (self.frame_meta or {}).get("pts_lag")
-                if lag is not None and lag > max_lag_sec:
-                    # 디코딩이 실시간을 못 따라가면(주로 SW 폴백) 재접속해 지연 누적을 끊습니다.
-                    logger.warning(f"[CAM:{self.ip}] 수신 지연 {lag:.1f}s 누적 ({mode}) → 재접속합니다.")
-                    break
-
-            if state["frames"] == 0 and use_vaapi and state["vaapi_error"] and self.running:
-                # VAAPI 초기화 실패: 같은 FFmpeg 경로의 SW 디코딩으로 전환합니다.
-                self._vaapi_disabled_reason = state["vaapi_error"]
-                logger.warning(
-                    f"[CAM:{self.ip}] VAAPI 디코딩 초기화 실패 → FFmpeg SW 디코딩으로 폴백합니다. "
-                    f"reason={self._vaapi_disabled_reason}"
-                )
-                return True
-            if state["frames"] == 0 and error_lines:
-                logger.warning(f"[CAM:{self.ip}] FFmpeg 수신 실패: {' | '.join(error_lines)}")
-            return state["frames"] > 0
-        except Exception as e:
-            logger.warning(f"[CAM:{self.ip}] FFmpeg pipe failed: {e}")
-            return False
-        finally:
-            self.connected = False
-            self._ring_gen_dir = None
-            if proc is not None:
-                # stdout을 먼저 닫아야 파이프 쓰기에 막힌 ffmpeg가 SIGTERM에 바로 종료됩니다.
-                try:
-                    proc.stdout.close()
-                except Exception:
-                    pass
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=2)
-                except Exception:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=2)
-                    except Exception:
-                        pass
-            if stderr_thread is not None:
-                stderr_thread.join(timeout=0.5)
-    def _run(self):
-        while self.running:
-            # FFmpeg VAAPI 파이프가 기본입니다. 실측: 2880x1620 H.265 30fps 실시간, 프레임별 PTS 제공.
-            if self._should_use_ffmpeg_pipe():
-                used_ffmpeg_pipe = self._run_ffmpeg_pipe()
-                if used_ffmpeg_pipe:
-                    continue
-                if self._stopping():
-                    time.sleep(0.2)
-                    continue
-                if not self.decode_cfg["fallback_to_cpu"]:
-                    time.sleep(5)
-                    continue
-                logger.warning(f"[CAM:{self.ip}] FFmpeg pipe unavailable; trying GStreamer/OpenCV fallback")
-
-            # 공통 수신기의 GStreamer 경로(PTS 없음)
-            if self._should_use_gstreamer_pipe():
-                used_gstreamer_pipe = self._run_gstreamer_pipe()
-                if used_gstreamer_pipe:
-                    continue
-                if self._stopping():
-                    time.sleep(0.2)
-                    continue
-                if not self.decode_cfg["fallback_to_cpu"]:
-                    time.sleep(5)
-                    continue
-                logger.warning(f"[CAM:{self.ip}] GStreamer pipe unavailable; trying FFmpeg/OpenCV fallback")
-
-            if self._stopping():
-                continue
-            self._run_opencv()
-
-
 class FramePacer:
     """AI 처리 간격 맞추기(초당 target_fps번 이하, CameraWorker).
 
@@ -11918,20 +7848,12 @@ class FramePacer:
 
 
 class Camera:
-    # 과속 차량을 판정 뒤 레이더로 따라갈 때: 레이더가 이만큼(초) 놓치면 놓친 것으로 봅니다(재검출 redetect_guard_sec
-    # 3초를 기다림).
-    PLR_FOLLOW_LOST_SEC = 3.5
-    PLR_FOLLOW_BOX_LOST_SEC = 0.7     # 레이더가 끝난 뒤, 그 차 박스가 이만큼(초) 안 보이면 따라가기 끝
-    PLR_FOLLOW_REATTACH_SEC = 0.3     # 따라가던 박스가 이만큼 안 보이면 레이더 위치로 다시 붙을 박스를 찾음
-    # 따라가는 최대 시간(초). 기어오는 차도 화면 밖으로 나갈 때까지 따라갑니다(원본 구간 상한 PLR_WINDOW_MAX_SEC와 같음).
-    # 판정 전 박스도 이만큼 앞까지 씁니다.
-    PLR_FOLLOW_MAX_SEC = 30.0
     # 알람 낸 객체 기록(alerted)은 이 시간(초) 동안 이벤트 후보가 되지 않은 객체만 지웁니다. 추적기 ID는 새 번호로만 주므로
     # 지운 ID가 다시 오지 않고, 화면에 남아 계속 후보인 객체는 지우지 않아 같은 객체에 알람이 두 번 나지 않습니다.
     ALERTED_KEEP_SEC = 600.0
 
     def __init__(self, ip, conf, det_main_v2, det_face, det_plate, cam_id,
-                 det_topdown=None, radar_provider=None, det_helmet=None):
+                 det_topdown=None, det_helmet=None):
         self.ip = ip
         self.camera_key = ip
         self.conf = conf
@@ -11944,24 +7866,15 @@ class Camera:
         RECEIVER_OFF_HOURS_BY_CAM[str(self.cam_id)] = parse_receiver_off_hours(conf, f"CAM:{cam_id}({ip})")
         SITE_SOUND_BY_CAM[str(self.cam_id)] = site_sound_conf(conf)
         SITE_SOUND_EVENT_BY_CAM[str(self.cam_id)] = site_sound_event_conf(conf)
-        # 과속 이벤트는 실제 레이더(MSE)를 수신합니다. 수신 워커는 모든 카메라가 함께 쓰고(MseRadarHub),
-        # 카메라마다 cameras.json의 radar_client_id 레이더를 씁니다(없으면 routing_table의 첫 레이더).
-        self.radar_provider = radar_provider
-        if self.radar_provider is None and SPEEDING_EVENT in self.events:
-            self.radar_provider = MseRadarHub.shared().input(conf.get('radar_client_id'))
-
-        # 과속은 메인 모델 V2(speeding.dxnn: 승용차·트럭·컨테이너·리치스태커·야드트럭), YT는 topdown, 콘 NG는 side.dxnn(ConeObserver)을 씁니다.
+        # YT·해측은 topdown(또는 한진 사람 모델), 콘 NG는 side.dxnn(ConeObserver)을 씁니다. det_main_v2는 예전 과속 모델 자리라 늘 None입니다.
         # 추론은 메인 루프(run_camera_inference)에서 하고, 여기서는 수신기 크기를 정하는 데만 씁니다.
         self.det_main_v2 = det_main_v2
         self.det_face = det_face
         self.det_plate = det_plate
 
         # 추적기는 이벤트가 아니라 카메라 한 대 × 모델(검출 묶음)마다 하나입니다. 같은 모델을 쓰는 이벤트는 추적기를 같이 써서
-        # 같은 물체가 이벤트마다 다른 번호를 받지 않습니다. 추적 방식이 달라야 하는 이벤트만 자기 추적기를 둡니다(과속 trk_speed).
+        # 같은 물체가 이벤트마다 다른 번호를 받지 않습니다. trk_main은 예전 과속 모델 자리라 지금은 늘 비어 있습니다.
         self.trk_main = SimpleTracker()
-        # 과속 탐지 전용 추적기(같은 검출을 받음). 과속은 레이더 점을 박스에 붙이고 판정 구간 동안 다수결하므로,
-        # ID가 바뀌지 않는 MotionTracker가 필요합니다.
-        self.trk_speed = MotionTracker()
         # topdown 추적기. topdown을 쓰는 이벤트(YT)가 같이 씁니다.
         self.trk_topdown = SimpleTracker()
         # 안전모 전용 모델(helmet·no_helmet) 추적기와 그 모델의 마지막 검출(run_camera_inference가 채움).
@@ -11996,23 +7909,7 @@ class Camera:
         if NO_HELMET_EVENT in self.events or NO_VEST_EVENT in self.events:
             PPE_GROUP_RECORDERS[self.camera_key] = (self.recorder, cam_id)
         self.current_frame_meta = None
-        self.speed_track_hist = {}                 # 과속: 움직이는 차량 판정 이력(moving_tracks)
-        self.assoc_votes = deque(maxlen=4000)      # 과속: (카메라 시각, 레이더 id, 박스 tid, 박스 클래스) 프레임별 연결 → 이벤트 차량 다수결
-        # 과속: (카메라 시각, 레이더 id, 박스 tid, 박스 클래스, 그 박스의 가장 느린 점보다 빠른 정도 km/h).
-        # 레이더 점이 둘 이상 걸린 박스(붙은 점 + 옆 점)의 점마다 적습니다.
-        self.assoc_shared = deque(maxlen=4000)
-        # 과속: (카메라 시각, 레이더 id, 레이더 점 거리 ÷ 그 점이 붙은 박스의 지면 거리). 허상 거르기(box_range_ratio)
-        self.assoc_range = deque(maxlen=4000)
-        # 과속: (카메라 시각, 레이더 id, 같은 방향으로 더 가까운 가장 느린 점보다 빠른 정도 km/h, 그 점 id, 그 점 속도).
-        # 허상 거르기(nearer_slower_frames)
-        self.assoc_nearer = deque(maxlen=4000)
-        self.radar_range_hist = {}                 # 과속: 레이더 id -> deque[(레이더 도착 시각, 거리 m)] 다가오는 속도(radar_approach_kmh)
-        self.track_boxes = {}                      # 과속: tid -> deque[[pts, 박스]] 번호판 촬영 시점 고르기용
-        self.plr_follow = {}                       # 과속: event_id -> 판정 후 차량 박스를 따라가며 원본 추출 대기
-        self._radar_zone_key = None                # 과속: 레이더 판정 구역으로 넘긴 (ROI, 보정값) — 바뀔 때만 다시 계산
         self._last_logic_seq = None
-        self.radar_display = None
-        self.radar_log = None                      # 과속: 이 프레임 레이더 점(분석용 .infer.jsonl "radar")
 
         self.alerted = {}           # tid -> 이 객체로 이미 알람을 낸 이벤트(같은 객체에 같은 이벤트를 다시 내지 않음,
                                     # alarm_once_per_object가 False인 이벤트는 쿨다운마다 다시 냄)
@@ -12073,19 +7970,11 @@ class Camera:
             if (type(self.reader) is not reader_cls or self.reader.max_fps != max_fps
                     or self.reader.source_max_width != max_width):
                 # 이벤트가 바뀌어 수신 방식(수신기 종류, 초당 장수, 원본 폭)이 달라지면 수신기를 다시 만듭니다.
-                # 예: 콘만 있던 카메라에 과속이 더해지면 과속 수신기(SpeedFrameReader)로 모든 프레임을 받습니다.
+                # 예: 해측만 있던 카메라에 YT가 더해지면 topdown용 가로 1280으로 받습니다.
                 self.reader.running = False
                 self.reader = self._make_reader()
                 logger.info(f"[CAM:{self.ip}] 수신기 교체 → {type(self.reader).__name__} "
                             f"max_fps={self.reader.max_fps or '-'} width={self.reader.source_max_width}")
-            # 핫 리로드된 이벤트와 이벤트 전용 기본 레이더의 수명을 함께 맞춥니다.
-            if SPEEDING_EVENT in self.events:
-                radar = MseRadarHub.shared().input(new_conf.get('radar_client_id'))
-                if self.radar_provider is None or (isinstance(self.radar_provider, MseRadarInput)
-                                                   and self.radar_provider is not radar):
-                    self.radar_provider = radar
-            else:
-                self.radar_provider = None
             self._load_roi_conf(new_conf)
             self._rebuild_handlers()
     
@@ -12127,7 +8016,7 @@ class Camera:
     def _reader_spec(self):
         """이 카메라 이벤트들의 수신 이름표(BaseEventDetector.stream_spec)를 합쳐 수신기 하나를 정합니다.
         반환 (수신기 클래스, 초당 장수 상한(None = 전부), 원본 가로 상한).
-        - 수신기: 자기 수신기를 적은 이벤트가 있으면 그것(과속: SpeedFrameReader), 없으면 공통 수신기 FrameReader
+        - 수신기: 자기 수신기를 적은 이벤트가 있으면 그것, 없으면 공통 수신기 FrameReader
         - 초당 장수: 하나라도 전부(None)를 원하면 전부, 아니면 가장 큰 값
         - 원본 가로: 가장 큰 값(콘 1920, topdown 1280, 그 밖 720)"""
         specs = [EVENT_REGISTRY[e].stream_spec() for e in self.events if e in EVENT_REGISTRY] or [BaseEventDetector.stream_spec()]
@@ -12172,7 +8061,7 @@ class Camera:
         reader_cls, max_fps, max_width = self._reader_spec()
         reader = reader_cls(url, self.ip, max_fps=max_fps, source_max_width=max_width,
                             inference_size=self._reader_inference_size)
-        if (CONE_NG_EVENT in self.events or EARLY_DEPART_EVENT in self.events) and SPEEDING_EVENT not in self.events:
+        if CONE_NG_EVENT in self.events or EARLY_DEPART_EVENT in self.events:
             # 1080p→640 INTER_AREA는 CPU를 많이 씁니다(4대 38ms). 콘 판정은 원본을 쓰므로 빠른 보간으로 충분합니다.
             reader.inference_interp = cv2.INTER_LINEAR
         return reader
@@ -12379,241 +8268,11 @@ class Camera:
             # t = 관측 시각)을 프레임마다 남겨 이벤트 앞뒤 1분을 숫자로 다시 볼 수 있게 합니다(그 이벤트가 없는 카메라는 없음).
             **({"yt": to_json_safe(self.yt_monitor.snapshot)} if self.yt_monitor is not None else {}),
             **({"cone": to_json_safe(cone_overlay)} if cone_overlay is not None else {}),
-            # 과속: 이 프레임에 맞춘 레이더 점 [id, 거리, x, y, 속도, 차로 안, 화면 u, v, 붙은 박스 tid](radar_log_points)
-            **({"radar": to_json_safe(self.radar_log)} if self.radar_log is not None else {}),
         }
 
-    def _radar_judge_kwargs(self, fr, t_main, track_map_main):
-        """실제 MSE 레이더면 트랙 기준 판정기를 연결하고, 화면 표시용 레이더↔박스 연결과 보정 데이터 수집을 합니다.
-
-        규칙:
-        - 투영: 호모그래피가 있으면 그것, 없으면 radar_camera.colocated(같은 정면 기하 모델)와 그 지연값
-        - 레이더 프레임: 카메라 시각 - 지연값에 맞는 프레임(MseRadarInput.frame_at), 표시·연결이 같은 프레임 사용
-        - 연결 후보: 움직이는 차량 박스 중 하단 띠가 ROI(단속 차로)에 걸친 것만(moving_tracks, box_band_in_roi),
-          박스 하단 띠 + 레이더 거리-박스 크기 검사, 화면 밖 점 제외
-        - 프레임마다 연결을 assoc_votes에 기록 → 과속 이벤트 차량은 판정 구간 다수결(SpeedingDetector)"""
-        self.radar_display = None
-        self.radar_log = None
-        if not isinstance(self.radar_provider, MseRadarInput):
-            return {}
-        # 레이더 프로세스가 죽었거나 시작에 실패했으면 다시 띄웁니다(실패 후 5초 간격).
-        self.radar_provider.start()
-        judge = RadarSpeedJudge.for_radar(self.radar_provider)
-        judge.register(self.camera_key)
-        rc = radar_camera_cfg(self.radar_provider.client_id)
-        col = rc.get("colocated") or {}
-        use_col = not rc.get("homography") and col.get("enabled")
-        offset = float(col.get("latency_offset_sec", 0.0)) if use_col else float(rc.get("latency_offset_sec", 0.0) or 0.0)
-        # 추정 보정값(colocated.estimated)이면 박스 하단 띠 검사 대신 거의 모든 점을 후보로 둡니다(5000px).
-        gate = 5000.0 if use_col and col.get("estimated") else float(rc.get("assoc_gate_px", 80))
-        project = radar_camera_projector(fr.shape if fr is not None else None, rc)
-        self._update_radar_zone(judge, rc)
-        meta = self.current_frame_meta or {}
-        camera_time = self.reader.camera_time_of(meta.get("pts"))
-        now_t = camera_time if camera_time is not None else time.monotonic()
-        moving = moving_tracks(self.speed_track_hist, t_main, now_t)
-        # 박스 연결은 ROI(단속 차로)에 걸친 차량만(옆 차로·방벽 너머 차에 붙지 않게)
-        roi = self.roi_poly if self.roi_poly is not None and len(self.roi_poly) >= 3 else None
-        self._update_plr_follow(t_main, meta, {
-            'judge': judge, 'project': project, 'offset': offset, 'camera_time': camera_time, 'moving': moving,
-            'track_map': track_map_main, 'gate': gate, 'frame_shape': fr.shape if fr is not None else None,
-            'focal_px': projection_focal_px(fr.shape if fr is not None else None, rc), 'roi_poly': roi})
-
-        if project is not None and fr is not None:
-            radar_t = camera_time - offset if camera_time is not None else None
-            radar_frame = self.radar_provider.frame_at(radar_t)
-            all_rows = judge.rows_for_frame(radar_frame) if radar_frame is not None else []
-            rows = [r for r in all_rows if r['in_zone']]
-            matched, projected = associate_radar_tracks(moving, track_map_main, rows, project, gate, frame_shape=fr.shape,
-                                                        focal_px=projection_focal_px(fr.shape, rc), roi_poly=roi,
-                                                        classes=RADAR_BOX_CLASSES)
-            self.radar_log = {"radar_arrival": round(float(radar_frame['arrival']), 3) if radar_frame is not None else None,
-                              "points": radar_log_points(all_rows, project, matched), **radar_log_dropped(radar_frame)}
-            if camera_time is not None:
-                boxes_now = {int(x[4]): x for x in moving}
-                for tid, (row, _) in matched.items():
-                    self.assoc_votes.append((camera_time, int(row['radar_id']), int(tid), int(track_map_main[int(tid)])))
-                    box_range = box_ground_range(boxes_now[int(tid)], fr.shape, rc) if int(tid) in boxes_now else None
-                    if box_range:
-                        self.assoc_range.append((camera_time, int(row['radar_id']),
-                                                 math.hypot(row['x_m'], row['y_m']) / max(1.0, box_range)))
-                # 한 박스에 걸린 점들(붙은 점 1개 + 옆 점들): 실제로 다가오는 점 가운데 가장 느린 점이 그 차의 속도입니다. 점마다 그보다 얼마나
-                # 빠른지 적습니다(SpeedingDetector가 판정 구간 기록으로 허상을 거름, shared_box_frames).
-                on_box = {}
-                for row, tid, holder in shared_box_points(moving, matched, projected, gate):
-                    on_box.setdefault(int(tid), [holder]).append(row)
-                # 한 박스에 걸린 레이더 점 id들 [[박스 tid, [레이더 id, ...]], ...](분석용, 안 보낸 과속의 증거 사진)
-                self.radar_log["on_box"] = [[tid, [int(r['radar_id']) for r in box_rows]] for tid, box_rows in on_box.items()]
-                # 같은 방향으로 더 가까운 곳에 더 느린 점이 있는 점: 허상은 진짜 점과 같은 방향에 더 멀리·더 빠르게 찍힙니다
-                # (진짜 점이 화면 밖으로 나가 박스에 안 붙어 있어도 레이더 점끼리 비교해 가릅니다).
-                # 느린 점이 진짜 차인지: 거리 변화로 잰 다가오는 속도(멈춘 점·멀어지는 점은 허상을 가르는 기준에서 뺌)
-                approach = (radar_approach_kmh(self.radar_range_hist, all_rows, float(radar_frame['arrival']))
-                            if radar_frame is not None else {})
-                # 레이더 점마다 다가오는 속도 [[레이더 id, km/h], ...](분석용)
-                self.radar_log["approach"] = [[rid, round(v, 1)] for rid, v in approach.items() if v is not None]
-                for row, faster, near in nearer_slower_points(all_rows, approach):
-                    self.assoc_nearer.append((camera_time, int(row['radar_id']), faster, int(near['radar_id']),
-                                              float(near['speed_kmh'])))
-                for tid, box_rows in on_box.items():
-                    # 그 박스의 차 속도 = 실제로 다가오는 점(GHOST_SLOW_APPROACH_KMH 이상) 가운데 가장 느린 점. 거의 멈춘 점
-                    # (도로 위 잡음 등)은 차가 아니라서 기준으로 삼지 않습니다. 다가오는 점이 없으면 빠른 정도는 0으로 적습니다.
-                    real = [float(r['speed_kmh']) for r in box_rows
-                            if (approach.get(int(r['radar_id'])) or 0.0) >= GHOST_SLOW_APPROACH_KMH]
-                    for r in box_rows:
-                        self.assoc_shared.append((camera_time, int(r['radar_id']), tid, int(track_map_main[tid]),
-                                                  float(r['speed_kmh']) - min(real) if real else 0.0))
-            if rc.get("display_speed", True):
-                speed_boxes = {int(x[4]): [float(c) for c in x[:4]] for x in moving}
-                # 컨테이너 등 과속 대상이 아닌 상자에 붙은 점도 그립니다(그런 과속은 excluded 폴더로 가고, 영상으로 살펴봄).
-                self.radar_display = {
-                    'by_tid': {tid: row for tid, (row, _) in matched.items()},   # 과속 추적기(trk_speed) tid 기준
-                    'by_box': [(speed_boxes[tid], row) for tid, (row, _) in matched.items() if tid in speed_boxes],
-                    'points': [(uv, row) for row, uv in projected],
-                }
-
-        if rc.get("calibration_collect", False):
-            recorder = RadarCameraCalibrationRecorder.get()
-            judge.add_frame_hook(recorder.radar_hook)
-            # 서 있는 차(주차 트럭 등)는 레이더에 잡히지 않아 엉뚱한 레이더 기록과 짝지어지므로, 움직이는 차량 박스만 기록합니다.
-            vehicles = [t for t in moving if track_map_main.get(int(t[4])) in TARGET_VEHICLES]
-            if len(vehicles) == 1 and camera_time is not None and fr is not None:
-                recorder.camera_obs(self.camera_key, camera_time, meta.get("pts"), vehicles[0], fr.shape)
-
-        return {
-            'radar_judge': judge,
-            'radar_camera_cfg': rc,
-            'radar_projector': project,
-            'radar_latency_offset': offset,
-            'radar_assoc_gate_px': gate,
-            'camera_time': camera_time,
-            'pts_at': self.reader.pts_at,
-            'radar_moving_tracks': moving,
-            'radar_votes': self.assoc_votes,
-            'radar_shared_votes': self.assoc_shared,
-            'radar_range_votes': self.assoc_range,
-            'radar_nearer_votes': self.assoc_nearer,
-            'radar_log': self.radar_log,
-        }
-
-    def _update_radar_zone(self, judge, rc):
-        """카메라 ROI(단속 차로)와 이 카메라의 과속 측정 구간(cameras.json event_config.speeding)을 레이더 판정기
-        차로로 넘깁니다. ROI·보정값·설정이 바뀔 때만 다시 계산합니다."""
-        settings = speeding_lane_settings(deep_merge_dict(radar_speeding_cfg(self.radar_provider.client_id),
-                                                          (self.conf.get("event_config") or {}).get(SPEEDING_EVENT) or {}))
-        key = json.dumps([self.roi_poly_norm, rc.get("homography"), rc.get("image_size"), settings])
-        if key == self._radar_zone_key:
-            return
-        self._radar_zone_key = key
-        poly = roi_radar_polygon(self.roi_poly_norm, rc)
-        judge.set_camera_zone(self.camera_key, poly, settings)
-        lo, hi = settings["measure"]
-        logger.info(f"[RADAR ZONE] CAM:{self.cam_id}({self.camera_key}) 레이더 {self.radar_provider.client_id} 과속: "
-                    f"다가오는 차, 측정 {lo:g}~{hi:g}m")
-        if poly:
-            logger.info(f"[RADAR ZONE] CAM:{self.cam_id}({self.camera_key}) ROI를 지나간 차만 판정합니다"
-                        f"(ROI 레이더 좌표, x 앞 m, y 왼쪽+ m): {poly}")
-        elif self.roi_poly_norm:
-            logger.warning(f"[RADAR ZONE] CAM:{self.cam_id}({self.camera_key}) 보정값(호모그래피)이 없거나 망가졌거나 ROI가 "
-                           f"수평선 너머까지 있어 ROI를 레이더 구역으로 못 바꿉니다. 설정 구역(event_config.speeding.zone)으로 판정합니다.")
-
-    @staticmethod
-    def _radar_follow_tid(fl, radar):
-        """판정 순간 박스를 못 찾은 과속 차량: 지금 레이더 위치를 화면에 투영해 붙는 차량 박스를 찾습니다.
-        반환 (지금 레이더 위치 (x, y, speed_kmh), 붙은 박스 tid 또는 None). 레이더가 그 차를 더 못 보면 (None, None)."""
-        if not radar or radar.get('project') is None or radar.get('camera_time') is None or fl.get("radar_seq") is None:
-            return None, None
-        pos = radar['judge'].position_at(fl["radar_seq"], radar['camera_time'] - radar['offset'], max_dt=0.3)
-        if pos is None:
-            return None, None
-        row = {'radar_id': fl.get("radar_id"), 'x_m': pos[0], 'y_m': pos[1], 'speed_kmh': pos[2]}
-        matched, _ = associate_radar_tracks(radar['moving'], radar['track_map'], [row], radar['project'], radar['gate'],
-                                            frame_shape=radar['frame_shape'], focal_px=radar['focal_px'],
-                                            roi_poly=radar.get('roi_poly'))
-        return pos, next(iter(matched), None)
-
-    def _update_plr_follow(self, t_main, meta, radar=None):
-        """차량 박스 이력을 남기고, 과속 차량을 레이더로 따라가다 끝나면 원본 추출을 요청합니다.
-        따라가는 동안 레이더 위치를 계속 남기고(radar_path), 그 위치에 차량 박스가 붙으면 박스도 남깁니다(boxes: 번호판이
-        그 차 것인지 가리고, 레이더 점이 화면 끝을 벗어난 뒤에도 차가 보이는 동안을 아는 데 씀).
-        끝나는 때는 한 가지 규칙입니다: 그 차가 화면에서 사라졌을 때 = 레이더 점이 화면 밖으로 나갔거나(left_screen)
-        레이더가 PLR_FOLLOW_LOST_SEC 넘게 놓쳤고(radar_lost), 그 차 박스도 PLR_FOLLOW_BOX_LOST_SEC 넘게 안 보일 때.
-        그 전에 PLR_FOLLOW_MAX_SEC가 지나면 거기서 끝냅니다(max_sec).
-        원본은 그 차가 화면에 보인 동안 전부를 뽑습니다(request_fullres_capture).
-        radar: _radar_judge_kwargs가 넘기는 판정기·투영·지연·움직이는 박스·ROI."""
-        now_m, pts = time.monotonic(), meta.get("pts")
-        by_tid = {int(t[4]): t for t in t_main}
-        if pts is not None:
-            for tid, t in by_tid.items():
-                self.track_boxes.setdefault(tid, deque(maxlen=160)).append([round(float(pts), 4), int_box(t[:4])])
-            for tid in [k for k in self.track_boxes if k not in by_tid and pts - self.track_boxes[k][-1][0] > 2.0]:
-                del self.track_boxes[tid]
-        # 이 프레임에 레이더에서 멀어지던 물체들의 화면 위치. 그 자리의 번호판은 다가오는 단속 대상 차 것이 아닙니다
-        # (원본에서 번호판을 찾을 때 뺌, plate_on_receding).
-        away_uv = []
-        if (self.plr_follow and pts is not None and radar and radar.get('project') is not None
-                and radar.get('camera_time') is not None):
-            for x, y in radar['judge'].receding_at(radar['camera_time'] - radar['offset']):
-                uv = radar['project'](x, y)
-                if uv is not None:
-                    away_uv.append([round(float(pts), 4), round(float(uv[0]), 1), round(float(uv[1]), 1)])
-        for event_id in list(self.plr_follow):
-            fl = self.plr_follow[event_id]
-            if away_uv:
-                fl.setdefault("radar_away", []).extend(away_uv)
-            # 레이더가 그 차를 보는 동안 위치를 계속 남깁니다(박스가 붙었든 아니든). [pts, 거리 m, 속도 km/h, (화면 투영 u, v)]
-            pos, radar_tid = self._radar_follow_tid(fl, radar)
-            on_screen = None
-            if pos is not None:
-                fl["radar_seen"] = now_m
-                uv = radar['project'](pos[0], pos[1]) if radar.get('project') is not None else None
-                if pts is not None:
-                    fl.setdefault("radar_path", []).append(
-                        [round(float(pts), 4), round(math.hypot(pos[0], pos[1]), 2), round(float(pos[2]), 1)]
-                        + ([round(float(uv[0]), 1), round(float(uv[1]), 1)] if uv is not None else []))
-                if uv is not None:
-                    on_screen = bool(radar_seen_points([[0.0, 0.0, 0.0, uv[0], uv[1]]], fl["inference_shape"]))
-                    fl["was_on_screen"] = bool(fl.get("was_on_screen")) or on_screen
-            if fl["tid"] is None:
-                tid = radar_tid
-                if (tid is not None and fl["boxes"] and int(tid) in by_tid and box_area(by_tid[int(tid)])
-                        < PLR_REATTACH_MIN_AREA_FRAC * max(box_area(b) for _, b in fl["boxes"])):
-                    # 따라가던 차보다 훨씬 작은 박스는 멀리 있거나 멀어지는 다른 차입니다(레이더가 차를 놓친 뒤 옮겨 붙는 것 방지).
-                    logger.info(f"[PLR FOLLOW] event_id={event_id} 레이더 위치의 박스 tid={tid}가 따라가던 차보다 훨씬 작아 붙지 않습니다.")
-                    tid = None
-                if tid is not None:
-                    fl["tid"] = int(tid)
-                    logger.info(f"[PLR FOLLOW] event_id={event_id} 레이더 위치에 차량 박스가 붙어 따라갑니다. tid={tid}")
-            t = by_tid.get(fl["tid"]) if fl["tid"] is not None else None
-            if t is not None and pts is not None:
-                fl["boxes"].append([round(float(pts), 4), int_box(t[:4])])
-            if t is not None:
-                fl["box_seen"] = now_m
-            elif (fl["tid"] is not None and fl.get("radar_seq") is not None
-                  and now_m - fl.get("box_seen", fl["started"]) > self.PLR_FOLLOW_REATTACH_SEC):
-                # 따라가던 차 박스를 놓침(추적기가 차를 잃거나 번호가 바뀜): 레이더 위치로 다시 붙을 박스를 찾습니다.
-                logger.info(f"[PLR FOLLOW] event_id={event_id} 따라가던 박스 tid={fl['tid']}를 놓쳐 레이더 위치로 다시 찾습니다.")
-                fl["tid"] = None
-            # 끝: 그 차가 화면에서 사라짐(레이더 점이 화면 밖으로 나갔거나 레이더가 놓쳤고, 박스도 안 보임) / 너무 오래 걸림
-            if on_screen is False and fl.get("was_on_screen"):
-                fl["radar_end"] = "left_screen"
-            elif pos is not None:
-                fl.pop("radar_end", None)            # 레이더가 다시 화면 안에서 봄
-            elif fl.get("radar_seq") is None or now_m - fl.get("radar_seen", fl["started"]) > self.PLR_FOLLOW_LOST_SEC:
-                fl.setdefault("radar_end", "radar_lost")
-            box_gone = now_m - fl.get("box_seen", fl["started"]) > self.PLR_FOLLOW_BOX_LOST_SEC
-            if fl.get("radar_end") and box_gone:
-                end = fl["radar_end"]
-            elif now_m - fl["started"] > self.PLR_FOLLOW_MAX_SEC:
-                end = "max_sec"
-            else:
-                continue
-            fl = self.plr_follow.pop(event_id)
-            request_fullres_capture(self, fl["event_name"], event_id, fl["event_fid"], fl["bbox"], fl["inference_shape"],
-                                    pts_window=fl["pts_window"], follow_boxes=fl["boxes"], evidence=fl.get("evidence"),
-                                    radar_path=fl.get("radar_path"), follow_end=end, radar_away=fl.get("radar_away"))
 
     def _frame_meta_for_logic(self, fid):
-        """과속 측정용 수신 PTS와 직전 처리 프레임 이후 건너뛴 프레임 수를 돌려줍니다."""
+        """수신 프레임 메타(받은 시각 등)와 직전 처리 프레임 이후 건너뛴 프레임 수를 돌려줍니다."""
         meta = self.reader.get_frame_meta(fid)
         if meta is None:
             return None
@@ -12646,8 +8305,6 @@ class Camera:
         d_main_res = d_main_res if d_main_res is not None and len(d_main_res) else np.empty((0, 6))
         t_main = self.trk_main.update(d_main_res)
         t_main = t_main if len(t_main) else np.empty((0, 7))
-        t_speed = self.trk_speed.update(d_main_res) if SPEEDING_EVENT in self.handlers else np.empty((0, 7))
-        t_speed = t_speed if len(t_speed) else np.empty((0, 7))
         # topdown 추적은 프레임마다 한 번만 하고, topdown을 쓰는 이벤트가 이 결과(t_topdown)를 같이 받습니다.
         t_topdown = None
         if d_topdown is not None:
@@ -12666,23 +8323,14 @@ class Camera:
         now = time.time()
         current_alarms = {}
         track_map_main = {int(t[4]): int(t[6]) for t in t_main}
-        track_map_speed = {int(t[4]): int(t[6]) for t in t_speed}
         newly_triggered_events = []
 
         for ename, handler in self.handlers.items():
             # 설정에서 관제 전송을 끈 이벤트(receiver_event_status false)도 판정·녹화·번호판 읽기는 그대로 합니다.
             # 관제 전송(사진·영상)만 _send_receiver_file이 막습니다.
-            # 1. 이벤트 핸들러에 전달할 인자 세팅(과속만 전용 추적기 trk_speed의 트랙을 받음)
+            # 1. 이벤트 핸들러에 전달할 인자 세팅
             handler_tracks, handler_track_map = t_main, track_map_main
-            if ename == SPEEDING_EVENT:
-                kwargs = {
-                    'privacy_tracks': t_main,
-                    'camera_key': self.camera_key,
-                }
-                # 과속은 전용 추적기(trk_speed) 박스로 레이더를 연결합니다. 개인정보 블러는 trk_main 기준 그대로.
-                kwargs.update(self._radar_judge_kwargs(fr, t_speed, track_map_speed))
-                handler_tracks, handler_track_map = t_speed, track_map_speed
-            elif ename == CONE_NG_EVENT:
+            if ename == CONE_NG_EVENT:
                 # 콘·컨테이너는 원본 프레임에서 찾고, 카메라 여러 대를 같은 시간축(수신 PTS 기준 시각)으로 묶습니다.
                 meta = self.current_frame_meta or {}
                 camera_time_of = getattr(self.reader, 'camera_time_of', None)
@@ -12839,8 +8487,6 @@ class Camera:
                         obj_tid = obj.get('tid')
                         if obj.get('raw_tid') in self.trk_topdown.tracks:  # topdown 객체(YT·해측)
                             event_trajectories[obj_tid] = list(self.trk_topdown.tracks[obj['raw_tid']]['history'])
-                        elif ename == SPEEDING_EVENT and obj_tid in self.trk_speed.tracks:
-                            event_trajectories[obj_tid] = list(self.trk_speed.tracks[obj_tid]['history'])
                         elif obj_tid in self.trk_main.tracks:
                             event_trajectories[obj_tid] = list(self.trk_main.tracks[obj_tid]['history'])
 
@@ -12880,8 +8526,6 @@ class Camera:
                         objects_meta=objects_meta,
                         event_id=event_id, event_ts=event_ts, api_event_type=api_event_type,
                         ocr_future=ocr_future,
-                        # 과속: 관제 사진은 번호판(원본 추출 뒤 PLR)을 읽은 뒤 regNo를 넣어 보냅니다.
-                        plate_future=plate_future_for(event_id) if ename == SPEEDING_EVENT and fullres_enabled(ename) else None,
                         # 보정(cameras.json rectify): 증거를 보정본으로 한 벌 더 남깁니다(판정·검출은 원본 그대로).
                         rectify=self.conf.get("rectify"),
                     )
@@ -12907,58 +8551,6 @@ class Camera:
                         if companions:
                             event_meta['group_companions'] = companions
 
-                    follow_obj = next((o for o in objects_meta if o.get('class_id', -1) != -1 and o.get('tid') is not None), None) \
-                        if ename == SPEEDING_EVENT else None
-                    evidence = None
-                    if ename == SPEEDING_EVENT:
-                        # 영상 속도 재검증: 판정 전 2초 동안 그 차량 박스(trk_speed)의 지면 위치로 속도를 다시 재서 레이더 값과 비교
-                        vc_boxes = list(self.track_boxes.get(int(follow_obj['tid']), [])) if follow_obj is not None else []
-                        vc_pts = float(ev['fullres_window']['event_pts']) if ev.get('fullres_window') else None
-                        radar_client_id = decision_trace.get('radar_client_id')
-                        video_check = video_speed_check(vc_boxes, ev_frame.shape, vc_pts, decision_trace.get('speed_kmh', 0.0),
-                                                        radar_camera_cfg(radar_client_id))
-                        decision_trace['video_check'] = video_check
-                        evidence = {"ts": event_ts, "speed_kmh": decision_trace.get('speed_kmh'),
-                                    "threshold_kmh": decision_trace.get('threshold_kmh'),
-                                    "radar_id": decision_trace.get('radar_id'), "radar_client_id": radar_client_id,
-                                    "video_check": video_check, "vehicle_box": decision_trace.get('vehicle_box'),
-                                    "excluded_class": decision_trace.get('excluded_class'),
-                                    "vehicle_box_frames": decision_trace.get('vehicle_box_frames'),
-                                    "shared_box_frames": decision_trace.get('shared_box_frames'),
-                                    "shared_box_vehicle": decision_trace.get('shared_box_vehicle'),
-                                    "shared_faster_kmh": decision_trace.get('shared_faster_kmh'),
-                                    "box_range_frames": decision_trace.get('box_range_frames'),
-                                    "box_range_ratio": decision_trace.get('box_range_ratio'),
-                                    "nearer_slower_frames": decision_trace.get('nearer_slower_frames'),
-                                    "nearer_faster_kmh": decision_trace.get('nearer_faster_kmh'),
-                                    "nearer_slower_id": decision_trace.get('nearer_slower_id'),
-                                    "nearer_slower_kmh": decision_trace.get('nearer_slower_kmh'),
-                                    "scene": decision_trace.get('scene')}
-                    if ename == SPEEDING_EVENT and ev.get('fullres_window') and fullres_enabled(ename):
-                        # 과속 판정은 레이더가 멀리서 먼저 내리므로, 그 차량을 레이더로 따라가 화면 안에 있던 동안의 원본으로
-                        # 번호판을 읽습니다(_update_plr_follow가 레이더 점이 화면 밖으로 나가거나 레이더가 놓치면 추출 요청).
-                        # 레이더 위치에 차량 박스가 붙으면 그 박스도 같이 남깁니다(ftid None이면 붙는 순간부터).
-                        ftid = int(follow_obj['tid']) if follow_obj is not None else None
-                        ev_pts = float(ev['fullres_window']['event_pts'])
-                        past = [b for b in self.track_boxes.get(ftid, []) if b[0] >= ev_pts - self.PLR_FOLLOW_MAX_SEC] \
-                            if ftid is not None else []
-                        now_m = time.monotonic()
-                        self.plr_follow[event_id] = {
-                            "tid": ftid, "boxes": past, "started": now_m,
-                            "radar_seq": decision_trace.get('radar_track_seq'), "radar_id": decision_trace.get('radar_id'),
-                            "event_name": ename, "event_fid": event_fid, "bbox": bbox,
-                            "inference_shape": ev_frame.shape, "pts_window": ev.get('fullres_window'), "evidence": evidence,
-                            # 판정 전 레이더 경로(원본 구간: 레이더 점이 화면 안에 있던 동안)
-                            "radar_path": list(ev.get('radar_path') or []),
-                            "was_on_screen": bool(radar_seen_points(ev.get('radar_path'), ev_frame.shape))}
-                        fullres_dir = fullres_out_dir(self, ename, event_id)
-                    else:
-                        fullres_dir = request_fullres_capture(
-                            self, ename, event_id, event_fid, bbox, ev_frame.shape,
-                            pts_window=ev.get('fullres_window'), evidence=evidence
-                        )
-                    if fullres_dir:
-                        event_meta['fullres_dir'] = fullres_dir
 
                     self.recorder.trigger(ename, event_meta=event_meta)
                     self.alerted.setdefault(tid, set()).add(ename)
@@ -13012,8 +8604,8 @@ class Camera:
     def draw(self, fr, t_main, t_topdown, alarms, connected=True, inference_shape=None, for_record=False):
         """카메라 한 대의 화면(박스·ROI·상태 글자)을 그립니다.
 
-        과속 카메라는 GUI에서 받은 원본(화면용) 프레임에 추론 좌표를 변환해 그리고 레이더 속도·투영점을 표시합니다.
-        그 외 카메라는 추론 프레임에 그대로 그립니다(inference_shape 없음 = 배율 1).
+        콘 카메라는 원본(화면용) 프레임에 추론 좌표를 변환해 그립니다(inference_shape). 그 외 카메라는 추론 프레임에
+        그대로 그립니다(inference_shape 없음 = 배율 1).
         for_record=True는 관제 영상용 녹화 그림입니다. 관제 요청으로 AI FPS와 객체 점수(conf)를 적지 않습니다."""
         if fr is None or not connected:
             blank = np.zeros((360, 640, 3), dtype=np.uint8)
@@ -13072,68 +8664,6 @@ class Camera:
                     cv2.polylines(fr, [poly], True, color, th(2))
         for p1, p2 in zip(self.roi_lines[0::2], self.roi_lines[1::2]):
             cv2.line(fr, display_point(*p1), display_point(*p2), (0, 0, 255), th(2))
-
-        radar_display = (self.radar_display or {}) if SPEEDING_EVENT in self.events else {}
-        radar_by_box = radar_display.get('by_box', [])
-        radar_points = radar_display.get('points', [])
-
-        def radar_row_for(box):
-            # 레이더 연결은 과속 전용 추적기 박스 기준이므로, 화면의 trk_main 박스와 가장 많이 겹치는 것을 씁니다.
-            best = max(((calculate_iou(box, b), row) for b, row in radar_by_box), key=lambda x: x[0], default=(0.0, None))
-            return best[1] if best[0] >= 0.5 else None
-
-        # 메인 모델 트랙은 과속 카메라에만 있고, 차량(승용차·트럭·야드트럭)과 과속 대상이 아닌 물체(컨테이너·리치스태커)를
-        # 표시합니다.
-        allowed_classes = set(RADAR_BOX_CLASSES)
-
-        for t in t_main:
-            tid = int(t[4])
-            cls_id = int(t[6])
-            is_alarmed = tid in alarms
-
-            if not is_alarmed and cls_id not in allowed_classes:
-                continue
-
-            color = (0, 0, 255) if is_alarmed else (0, 255, 0)
-            thickness = th(1)
-
-            if tid in self.trk_main.tracks:
-                hist = list(self.trk_main.tracks[tid]['history'])
-                if len(hist) > 1:
-                    cv2.polylines(fr, [(np.asarray(hist) * scale).astype(np.int32)], False, color, th(1), cv2.LINE_AA)
-
-            if cls_id == ID_G_PERSON: label = f"Person [{tid}]"
-            elif cls_id == ID_PERSON_LOW: label, color = f"LowBody [{tid}]", (0, 150, 0)
-            elif cls_id == ID_G_CAR: label, color = f"Car [{tid}]", (255, 100, 0)
-            elif cls_id == ID_G_TRUCK: label, color = f"LineTruck [{tid}]", (255, 100, 0)
-            elif cls_id == ID_CONTAINER: label, color = f"Container [{tid}]", (160, 160, 160)
-            elif cls_id == ID_REACHSTACKER: label, color = f"ReachStacker [{tid}]", (160, 160, 160)
-            elif cls_id == ID_YARDTRUCK: label, color = f"YardTruck [{tid}]", (255, 100, 0)
-            else: label = f"OBJ [{tid}]"
-            # 객체 점수(conf): 추적이 마지막으로 맞춘 검출의 점수입니다(관제 영상에는 적지 않음).
-            if not for_record:
-                label = f"{label} {float(t[5]):.2f}"
-
-            if is_alarmed:
-                color = (0, 0, 255)
-                label = f"ALARM: {label}"
-
-            p1, p2 = display_point(t[0], t[1]), display_point(t[2], t[3])
-            cv2.rectangle(fr, p1, p2, color, thickness)
-            cv2.putText(fr, label, (p1[0], p1[1] - px(5)), cv2.FONT_HERSHEY_SIMPLEX, fs(0.6), color, th(1))
-            radar_row = radar_row_for([float(c) for c in t[:4]]) if radar_by_box else None
-            if radar_row is not None:
-                # 레이더와 연결된 차량: 박스 위에 레이더 속도(최근 0.5초 중앙값). 기준 초과면 빨간색.
-                speed_color = (0, 0, 255) if radar_row['over'] else (0, 255, 255)
-                cv2.putText(fr, f"{radar_row['speed_kmh']:.0f} km/h", (p1[0], max(px(15), p1[1] - px(28))),
-                            cv2.FONT_HERSHEY_SIMPLEX, fs(0.8), speed_color, th(2))
-
-        for uv, row in radar_points:
-            # 투영된 레이더 점(보정 확인용). 연결되지 않은 점도 표시합니다.
-            pt = display_point(*uv)
-            cv2.circle(fr, pt, px(5), (255, 0, 255), -1)
-            cv2.putText(fr, f"R{row['radar_id']}", (pt[0] + px(6), pt[1] - px(4)), cv2.FONT_HERSHEY_SIMPLEX, fs(0.4),
-                        (255, 0, 255), th(1))
 
         # topdown의 모든 객체를 같은 형식(클래스 [ID] 점수)으로 표시합니다. 경고 객체는 빨간색.
         for t in (t_topdown if t_topdown is not None else []):
@@ -13245,13 +8775,6 @@ class Camera:
             hud_text(f"YT DISCHARGE: {armed} / {len(units)}", (px(10), hud_y),
                      (0, 255, 0) if armed else (0, 200, 255), 0.5)
             hud_y += px(24)
-
-        # 센서 객체 ID/속도는 별도 상태로 표시합니다. RGB 박스에 임의로 연결하지 않습니다.
-        radar_status_lines = getattr(self.radar_provider, 'get_status_lines', None) if SPEEDING_EVENT in self.events else None
-        if callable(radar_status_lines):
-            for text in radar_status_lines():
-                hud_text(text, (px(10), hud_y), (0, 215, 255), 0.45)
-                hud_y += px(20)
 
         if not for_record:
             # 이 카메라의 스피커(SIP)·캐빈실(CPS, 이 카메라 이벤트) 알람 상태: 요청(노랑) → 성공(초록)/실패(빨강), SPEAKER_HUD_SEC 동안
@@ -13944,8 +9467,7 @@ def main():
         run_wizard_groups(rtsp_list, camera_configs)
 
     models_cfg = SYS_CFG["models"]
-    # 설정된 이벤트가 쓰는 모델만 올립니다(event_model_keys). 과속: 메인 모델 V2(speeding.dxnn: 승용차·트럭·컨테이너·리치스태커·야드트럭),
-    # YT: topdown(같은 엔진을 같이 씀). 콘 NG의 side·cone은 첫 콘 프레임에서 ConeObserver가 올립니다.
+    # 설정된 이벤트가 쓰는 모델만 올립니다(event_model_keys). YT: topdown(같은 엔진을 같이 씀), 해측·안전모·조끼: 한진 사람 모델. 콘 NG의 side·cone은 첫 콘 프레임에서 ConeObserver가 올립니다.
     # 실행 중 cameras.json에 이벤트가 추가되면 load_event_models가 그때 모델을 올립니다.
     event_models = {}
 
@@ -13978,14 +9500,12 @@ def main():
         load_event_models(configured_events)
 
         # 얼굴(face.dxnn, PPU)과 번호판(plate.dxnn, raw YOLO: 앞 4칸이 중심 x·y·폭·높이) 모델.
-        # 번호판 엔진은 과속 번호판 인식(PLR)도 같이 씁니다(PLATE_DETECTOR).
-        global PLATE_DETECTOR
         d_face = YoLoDeepX(
             resolve_model_path(models_cfg["FACE"]),
             output_format=get_model_output_format("FACE"),
             pool_size=get_model_engine_pool_size("FACE")
         )
-        d_plate = PLATE_DETECTOR = YoLoDeepX(
+        d_plate = YoLoDeepX(
             resolve_model_path(models_cfg["PLATE"]),
             output_format=get_model_output_format("PLATE"),
             pool_size=get_model_engine_pool_size("PLATE")
@@ -14000,7 +9520,7 @@ def main():
         events = conf.get('events', [])
         return Camera(
             ip, conf,
-            event_models.get("MAIN_V2") if "MAIN_V2" in event_model_keys(events) else None,
+            None,
             d_face, d_plate, cam_id=cam_id,
             det_topdown=event_models.get(person_pass_model(events)) if person_pass_model(events) else None,
             det_helmet=event_models.get(HELMET_MODEL) if NO_HELMET_EVENT in events else None,
@@ -14025,10 +9545,6 @@ def main():
     if not cams:
         logger.error("[SYSTEM STARTUP] no active cameras loaded; check cameras.csv and cameras.json events.")
         return
-
-    if any(SPEEDING_EVENT in c.events for c in cams):
-        logger.info('[Radar] input=real MSE sensors=%s | %s', MseRadarHub.shared().client_ids, ', '.join(
-            f"CAM:{c.cam_id}→{c.radar_provider.client_id}" for c in cams if isinstance(c.radar_provider, MseRadarInput)))
 
     perf_cfg = SYS_CFG["system_performance"]
     sys_target_fps = float(perf_cfg["target_fps"])
@@ -14071,16 +9587,11 @@ def main():
 
 
     def run_camera_inference(cam, fr, source_fr=None):
-        """카메라에 설정된 이벤트가 쓰는 모델만 추론합니다. 과속: 메인 모델 V2, YT: topdown.
+        """카메라에 설정된 이벤트가 쓰는 모델만 추론합니다. YT: topdown, 해측·안전모·조끼: 한진 사람 모델.
         topdown 검출은 topdown 이벤트가 없는 카메라(또는 모델을 못 올렸을 때) None입니다."""
         d_main_res = np.empty((0, 6))
         d_topdown = None
         h, w = fr.shape[:2]
-        if SPEEDING_EVENT in cam.events and "MAIN_V2" in event_models:
-            # 과속은 메인 V2(speeding.dxnn) 하나에서 승용차·트럭·컨테이너·리치스태커·야드트럭을 모두 가져옵니다.
-            # 점수 기준은 model_confidences.MAIN_V2(클래스별)이고 infer가 클래스마다 거릅니다.
-            d_main_res = filter_speed_main_detections(event_models["MAIN_V2"].infer(fr),
-                                                      max_area_threshold=(h * w) * SPEEDING_MAX_BOX_AREA_FRAC)
         if any(name in cam.events for name in PERSON_TOPDOWN_EVENTS):
             # YT 양하 감시 중이 아닌 동안은 초당 idle_infer_fps장만 추론하고,
             # 그 사이 프레임은 직전 검출을 다시 씁니다(Camera.backreach_inference_due).
@@ -14175,7 +9686,7 @@ def main():
                     d_main_res, d_topdown = run_camera_inference(self.cam, fr, source_fr)
                     t_main, t_topdown, alarms, new_events = self.cam.run_logic(fr, fid, d_main_res, d_topdown)
                     infer_meta = self.cam.build_inference_log(fid, fr, d_main_res, d_topdown, t_main, t_topdown, alarms, new_events)
-                    # 수신기의 프레임 메타(받은 시각, 과속 수신기는 PTS)를 덧붙입니다.
+                    # 수신기의 프레임 메타(받은 시각)를 덧붙입니다.
                     infer_meta["frame_timing"] = to_json_safe(self.cam.current_frame_meta)
 
                     self.result_buffer.put((fr, fid, connected, t_main, t_topdown, alarms, new_events, infer_meta, source_fr))
@@ -14205,10 +9716,6 @@ def main():
     target_fps = sys_target_fps
     last_processed_fids = {}
     trigger_checked = 0.0   # 납작콘 신고 파일(flatcone)을 마지막으로 확인한 시각
-    if is_gui_mode and any(SPEEDING_EVENT in c.events for c in cams):
-        # 과속 카메라가 있을 때만 고해상도 표시용 창 크기 지정(그 외는 리모트와 같이 imshow 기본 창)
-        cv2.namedWindow("Monitor", cv2.WINDOW_NORMAL)
-        cv2.resizeWindow("Monitor", SCREEN_WIDTH, SCREEN_HEIGHT)
 
     try:
         psutil.cpu_percent(interval=None)
@@ -14226,14 +9733,12 @@ def main():
                     try:
                         with open(config_file, 'r', encoding='utf-8') as f:
                             new_configs = json.load(f)
-                        # 새로 추가된 이벤트(과속·콘 NG·YT)가 쓰는 모델을 먼저 올립니다.
+                        # 새로 추가된 이벤트(콘 NG·YT·해측·안전모·조끼)가 쓰는 모델을 먼저 올립니다.
                         load_event_models({evt for conf in new_configs.values() if isinstance(conf, dict)
                                            for evt in conf.get('events', [])})
                         for c in cams:
                             if c.ip in new_configs:
                                 c.update_config(new_configs[c.ip])
-                                if c.det_main_v2 is None and "MAIN_V2" in event_model_keys(c.events):
-                                    c.det_main_v2 = event_models.get("MAIN_V2")
                         last_config_mtime = current_mtime
                     except Exception as e:
                         logger.error(f"cameras.json 다시 읽기 실패: {e}")
@@ -14280,7 +9785,6 @@ def main():
             # Stage 2 (Consumer): 최신 결과 회수, 마스킹 스냅샷, 및 최적화 렌더링
             # ---------------------------------------------------------
             final_imgs = []
-            gui_updated = False
             now_time = time.time()
 
             roi_snapshot_refresh_cctv_ids = health_daemon.get_roi_snapshot_refresh_cctv_ids()
@@ -14330,7 +9834,7 @@ def main():
                 periodic_roi_snapshot_due = (now_time - last_roi_snapshot_times.get(c.ip, 0.0)) >= roi_snapshot_interval
 
                 if connected and fr is not None and (periodic_roi_snapshot_due or force_camera_snapshot):
-                    # 과속 카메라는 메인 모델 트랙, YT 카메라는 topdown 트랙(사람·차량 포함)으로 얼굴·번호판을 가립니다.
+                    # YT 카메라는 topdown 트랙(사람·차량 포함)으로 얼굴·번호판을 가립니다.
                     snapshot_tracks = np.concatenate([np.asarray(t_main, dtype=float).reshape(-1, 7),
                                                       topdown_privacy_tracks(t_topdown)])
                     blurred_snap, _ = c.apply_privacy_blur(fr.copy(), snapshot_tracks, blur_face=True, blur_plate=True)
@@ -14363,7 +9867,6 @@ def main():
                         display_fr = c.draw(None, [], None, {}, False)
                         last_rendered_frames[c.ip] = display_fr
                         final_imgs.append(display_fr)
-                        gui_updated = True
                     continue
 
                 # 켜자마자는 화면 1~2장으로 계산한 값(수천 또는 0)이라, 카메라마다 첫 로그는 한 간격 뒤에 남깁니다.
@@ -14378,11 +9881,7 @@ def main():
                 # GUI를 켜지 않고 돌려도 녹화할 화면(infer_meta 있음)은 같은 방법으로 그립니다.
                 if is_gui_mode or infer_meta:
                     inference_shape = None
-                    if SPEEDING_EVENT in c.events:
-                        # 과속 카메라: 고해상도 원본에 그림(번호판·레이더 점 확인용)
-                        display_source = source_fr if source_fr is not None else fr
-                        inference_shape = fr.shape
-                    elif CONE_NG_EVENT in c.events and source_fr is not None:
+                    if CONE_NG_EVENT in c.events and source_fr is not None:
                         # 콘 카메라: 원본을 가로 1280으로 줄여 그림(콘이 추론 프레임 640폭에서는 너무 작음)
                         sh, sw = source_fr.shape[:2]
                         dw = min(1280, sw)
@@ -14401,18 +9900,12 @@ def main():
                 if is_gui_mode:
                     last_rendered_frames[c.ip] = display_fr
                     final_imgs.append(display_fr)
-                    gui_updated = True
 
             if refreshed_cctv_ids:
                 health_daemon.clear_roi_snapshot_refresh(cctv_ids=refreshed_cctv_ids, reason="roi_snapshot_sent")
 
             if is_gui_mode:
-                if any(SPEEDING_EVENT in c.events for c in cams):
-                    # 과속 카메라가 있으면 새 프레임이 있을 때만 갱신하고, 1대면 원본 크기 그대로(모자이크 축소 없이) 표시
-                    if final_imgs and gui_updated:
-                        display_image = final_imgs[0] if len(final_imgs) == 1 else create_mosaic_image(final_imgs)
-                        cv2.imshow("Monitor", display_image)
-                elif final_imgs: cv2.imshow("Monitor", create_mosaic_image(final_imgs))
+                if final_imgs: cv2.imshow("Monitor", create_mosaic_image(final_imgs))
                 if cv2.waitKey(1) == ord('q'): break
 
             time.sleep(0.001)
@@ -14432,9 +9925,6 @@ def main():
 
         for w in camera_workers:
             w.running = False
-
-        if not MseRadarHub.close_shared():
-            logger.error('[Radar] MSE receiver shutdown did not finish')
 
         for model in [*event_models.values(), d_face, d_plate]:
             try:
