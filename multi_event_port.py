@@ -229,15 +229,15 @@ def load_system_config():
         # 같이 떠 있어(포트 24000) 자기 자신에게 묻습니다.
         # use_for_events: 받은 값을 판정에 씁니다(YT 헤드압착·위험구역 사람
         #   진입의 대상 YT = 트롤리 위치, 갠트리 이동 중(gantry_cmd)에는 콘 판정을 쉬고 처음부터). CPS 차선은 로그에만 남깁니다.
-        #   실제 값의 뜻을 확인할 때까지 꺼 둡니다(꺼지면 로그만, 판정은 영상만).
+        #   기본 켬(12/03, 2호기 시험 설정). PLC 보정 전인 단말은 단말 설정에 false를 적습니다(꺼지면 로그만, 판정은 영상만).
         # stale_sec: plc_update_at(차선은 lane_updated_at)이 이 시간(초) 넘게 안 바뀌면 끊긴 것으로 보고 영상만으로 판정합니다.
         #   PLC가 값이 그대로여도 주기적으로 보낸다고 보고 정한 값입니다(보내는 주기 확인 필요).
         "plc_cps": {"url": "http://localhost:24000/api/v1/edge/cpsPlc", "interval_sec": 1.0, "timeout_sec": 3.0,
-                    "use_for_events": False, "stale_sec": 5.0},
+                    "use_for_events": True, "stale_sec": 5.0},
         # PCTC 캐빈실 경고음: 이벤트가 나면 지팬스 CPS 단말(TCP 서버 host:port)에 재생할 음성 파일 이름을 보냅니다.
         # host가 비어 있으면(기본) 보내지 않습니다. cps_name·cps_ip는 그 크레인 CPS의 이름·IP(예 "RMQC#102", 비우면 host).
         # sounds: 이벤트 → CPS 단말에 있는 음성 파일 이름(지팬스에 보낸 4가지). 값을 ""로 두면 그 이벤트는 안 보냅니다.
-        # result_wait_sec: 결과 응답(성공)을 기다리는 시간, 지나면 연결을 끊습니다(현장 요구 2초, 11/30).
+        # result_wait_sec: 결과 응답(성공)을 기다리는 시간, 지나면 연결을 끊습니다(현장 요구 2초, 11/30. 12/03 다시 확인).
         "cps_alarm": {"host": "", "port": 4010, "cps_name": "", "cps_ip": "", "connect_timeout_sec": 3.0,
                       "result_wait_sec": 2.0,
                       "sounds": {"yt_zone_person": "01_hds_person_zone.wav", "yt_head_crush": "02_yt_head_crush.wav",
@@ -313,13 +313,14 @@ def load_system_config():
             # helmet_color_min_ratio 이상이면 쓴 것, 아니면 미착용으로 셉니다(맨머리를 본 것이 아니라 안전모를 못 본 것).
             # color_on_source: 색을 추론 프레임(640) 대신 수신 원본(1920)에서 봅니다(사람이 작은 화면용, 조끼도 같은 키).
             # shortcut: 색 범위·비율은 맨머리 표본 없이 정한 처음 값, 첫 운영 로그의 helmet_color_ratio 분포로 다시 정함
+            # 12/03 기본값을 2호기 시험 설정으로(판정 시간 1초/2초, 색 판정 높이 0.075, 원본에서 색 보기).
             NO_HELMET_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": 16, "blur_face": True,
-                              "blur_plate": True, "min_streak_sec": 2.0, "trigger_total_sec": 4.0, "max_gap_sec": 1.5,
+                              "blur_plate": True, "min_streak_sec": 1.0, "trigger_total_sec": 2.0, "max_gap_sec": 1.5,
                               "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55,
-                              "helmet_color_min_height_ratio": 0.0, "helmet_color_min_ratio": 0.25,
+                              "helmet_color_min_height_ratio": 0.075, "helmet_color_min_ratio": 0.25,
                               "helmet_color_hsv": [[0, 180, 0, 60, 170], [20, 35, 90, 255, 120],
                                                    [0, 20, 140, 255, 120], [95, 130, 90, 255, 70]],
-                              "color_on_source": False, "min_box_hw_ratio": 1.4, "groups": {}, "group_cooldown_sec": 30.0},
+                              "color_on_source": True, "min_box_hw_ratio": 1.4, "groups": {}, "group_cooldown_sec": 30.0},
             # 안전조끼 미착용(11/29): 안전모와 같은 시간 규칙. 사람 몸(위 10~80%) 안에 조끼 상자가 조끼 면적의 vest_min_ioa 넘게
             # 들어가면 입은 것. 조끼 모델은 vest_infer_interval_sec마다만 돌림(NPU 아낌). 관제 번호 없음 = 단말에만 저장
             # (관제 PPE_DETECT 16은 안전모와 같이 쓰도록 준비됐지만 조끼는 보내지 않음, 11/30 사용자 결정).
@@ -327,16 +328,19 @@ def load_system_config():
             # 가운데 60%)에서 형광 조끼 색(vest_color_hsv [H 최소, H 최대, S 최소, V 최소], OpenCV HSV)인 화소 비율을 보고,
             # vest_color_min_ratio 이상이면 입은 것으로 봅니다(조끼 모델 상자와 둘 중 하나만 맞아도 입음). 비율 0이면 색 판정 끔.
             # 기본값은 11/29~30 2호기 220·222 no_vest 140건(640x360)의 몸통 색 분포로 정한 처음 값입니다.
+            # 12/03 기본값을 2호기 시험 설정으로(판정 시간 1초/2초, 몸통 색 판정 높이 0.055, 원본에서 색 보기). 착용 기억 60초는 그대로.
             NO_VEST_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": None, "blur_face": True,
-                            "blur_plate": True, "min_streak_sec": 2.0, "trigger_total_sec": 4.0, "max_gap_sec": 1.5,
+                            "blur_plate": True, "min_streak_sec": 1.0, "trigger_total_sec": 2.0, "max_gap_sec": 1.5,
                             "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55,
                             "vest_min_ioa": 0.5, "vest_infer_interval_sec": 0.5,
-                            "vest_color_min_height_ratio": 0.2, "vest_color_min_ratio": 0.15,
-                            "vest_color_hsv": [[25, 60, 100, 80], [2, 16, 110, 60]], "color_on_source": False, "min_box_hw_ratio": 1.4,
+                            "vest_color_min_height_ratio": 0.055, "vest_color_min_ratio": 0.15,
+                            "vest_color_hsv": [[25, 60, 100, 80], [2, 16, 110, 60]], "color_on_source": True, "min_box_hw_ratio": 1.4,
                             "worn_confirm_sec": 1.0, "worn_memory_sec": 60.0, "groups": {}, "group_cooldown_sec": 30.0},
             # PPE 묶음(12/02): groups {"묶음 이름": [카메라 키, ...]}(콘 카메라 + PPE 카메라, 안전모·조끼 같은 묶음을 적음).
             # 묶음 안 한 대가 안전모(또는 조끼) 이벤트를 내면 group_cooldown_sec 동안 묶음의 다른 카메라는 같은 이벤트를 안 냄
-            # (같은 사람이 여러 화면에 잡혀 2~3건으로 나가지 않게, 같은 사람인지는 따지지 않음). 안전모·조끼는 서로 막지 않음(PpeGroup).
+            # (같은 사람이 여러 화면에 잡혀 2~3건으로 나가지 않게, 같은 사람인지는 따지지 않음).
+            # 12/03부터 안전모·조끼는 쿨다운 하나(cooldown_sec, 기본 600초)를 모든 카메라가 같이 씁니다(ppe_shared_claim, 사용자 결정).
+            # 그래서 묶음 쿨다운은 사실상 쓰이지 않고 묶음은 나머지 카메라 사진을 남기는 데만 씁니다.
             # 작업중 트럭출발 감지(관제 17 EARLY_DEPART). PLC가 꼭 있어야 하고(plc_cps.use_for_events, 값이 끊기면 판정 안 함),
             # 판정 기준값은 EARLY_DEPART_DEFAULTS이고 바꿀 것만 logic에 적습니다(감시 높이 hoist_min_pos, 트롤리 범위 등).
             # groups: 같은 크레인 차선을 보는 카메라 묶음 {"묶음 이름": [카메라 키, ...]}(마법사가 정함, 콘 NG 묶음과 따로).
@@ -383,8 +387,8 @@ def load_system_config():
             # 차량은 안전모 판정에서 운전석 안 사람을 빼는 데만 씁니다(11/29 PL64: 220 YT·트럭 점수 0.36~0.61).
             "HANJIN_V2": {"person": 0.5, "signalman": 0.5, "normalvehicle": 0.3, "trunklinetruck": 0.3},
             # 머리 크롭에서 점수 중앙값이 0.83이라 hai 값 0.85면 절반이 빠지고, 0.25면 모자 쓴 사람(0.28)이 들어옵니다(11/28 PL64 시험).
-            "HELMET": {"helmet": 0.5, "no_helmet": 0.5},
-            "VEST": {"vest": 0.4},
+            "HELMET": {"helmet": 0.2, "no_helmet": 0.5},   # helmet 0.2: 12/03 2호기 시험 설정
+            "VEST": {"vest": 0.2},   # 12/03 2호기 시험 설정(전 0.4)
             "SIDE": {"container": 0.25, "tank": 0.25, "spreader": 0.25, "person": 0.5, "YT_HEADER": 0.25},
             "CONE": {"cone": 0.01},
             "CONTAINER_OCR_DET": {"BIC": 0.25, "TYPE": 0.25}
@@ -2649,14 +2653,14 @@ CONE_NG_DEFAULTS = dict(
     cone_window_sec=2.0,   # ARMED banner: cones seen this recently ...
     cone_min_hits=3,       # ... on at least this many camera samples
     cone_min_strong=2,     # ... of which at least this many at cone_strong_conf or more
-    cone_strong_conf=0.3,  # real cones on a standing container score 0.4-0.8; stray boxes rarely reach 0.3 twice
+    cone_strong_conf=0.6,  # 12/03 0.3 → 0.6 (2호기 시험 설정); real cones on a standing container score 0.4-0.8
     cone_corner_dx=0.08,   # a cone sits at a bottom corner: centre within 8% of box width of x1 or x2 ...
     cone_dy=(-0.2, 0.085), # ... and near the bottom edge (fraction of box height, + = below the edge).
                            # The chassis rear bracket under the corner sits at +0.10..+0.15.
     cone_hold_sec=2.0,     # NG, per camera: dense cones (as above) in the 2 s before that camera saw the move ...
     carry_sec=3.0,         # ... and the cone seen again on that camera's corner within 3 s after it moved
     carry_min_hits=1,      #     (an attached cone travels with the container; one held by a lasher does not)
-    carry_min_conf=0.3,    #     at this score at least (chassis brackets on a moving truck score 0.03-0.55)
+    carry_min_conf=0.6,    # 12/03 0.3 → 0.6 (2호기 시험 설정); chassis brackets on a moving truck score 0.03-0.55
     end_sec=3.0,           # no container on any camera this long = session over
 )
 
@@ -4656,6 +4660,8 @@ def format_ai_fps_log(cam):
 # 클래스 이름은 topdown 표(TOPDOWN_CLASS_NAMES)입니다.
 YT_DEFAULT_CONFIG = {
     # 양하 감시 시작: YT 헤드나 빈·반 샤시가 이 시간 동안 서 있으면 감시합니다(빈 샤시가 없어도 됨, 11/28).
+    # 2호기 226 시험 설정은 3초지만, 3초면 226 재생(이벤트 구간 230개)에서 헤드압착이 0 → 14~16건으로 늘어 기본은 5초로 둡니다
+    # (12/03 사용자 결정: 원인 분석 뒤 다시 정함).
     "arm_stop_sec": 5.0,
     # 샤시 길이 대비 이 비율보다 많이 움직이면 정지 시간을 처음부터 다시 잽니다.
     "stop_move_ratio": 0.05,
@@ -4701,13 +4707,13 @@ YT_DEFAULT_CONFIG = {
     "person_miss_frames": 3,
     # 이 시간(초) 넘게 10초 중앙값 상자가 static_person_px 안에 머문 "사람"은 물체로 보고 사람 진입에서 뺍니다(_StaticSpots). 0이면 안 뺌.
     # 226 topdown이 바닥에 쌓인 콘 더미를 PERSON 0.29~0.76으로 봐서 11/29 HDS 48건 중 7건이 오알람이었습니다. 그날 재생에서 서 있던
-    # 작업자는 1.5px 안에 가장 오래 120초(재생 구간 끝까지라 더 길 수 있음), 콘 더미는 몇 시간 그대로였습니다. 그래서 기본은 끄고,
-    # 켤 때는 카메라 설정에 static_person_sec(예 180)를 적습니다. px는 topdown 추론 화면 기준입니다. 사람 진입(yt_zone_person) 설정에 적습니다.
-    "static_person_sec": 0,
+    # 작업자는 1.5px 안에 가장 오래 120초(재생 구간 끝까지라 더 길 수 있음), 콘 더미는 몇 시간 그대로였습니다. 처음에는 기본을 껐고,
+    # 12/03부터 기본 180초(2호기 226 시험 설정). 0이면 안 뺍니다. px는 topdown 추론 화면 기준입니다. 사람 진입(yt_zone_person) 설정에 적습니다.
+    "static_person_sec": 180,
     "static_person_px": 1.5,
     # 위험구역(노랑) 가로 = 빈 샤시 높이(차선 방향 길이) × 이 값, 샤시 가운데 기준입니다. 높이는 빈 샤시 그대로입니다.
-    # 예: 1.5면 가로가 샤시 높이의 1.5배. 사람 진입(yt_zone_person) 설정에 적습니다.
-    "danger_zone_width_ratio": 1.0,
+    # 예: 1.5면 가로가 샤시 높이의 1.5배. 사람 진입(yt_zone_person) 설정에 적습니다. 12/03 기본 1.0 → 0.42(2호기 226 시험 설정).
+    "danger_zone_width_ratio": 0.42,
     # 운전자 하차 구역(주황, 11/30 요청): 위 위험구역이 켜진 동안 감시 중인 YT 헤드 상자를 x축 양쪽으로 헤드 폭 × 이 값씩
     # 키운 구역을 하나 더 두고, 사람이 있으면 같은 사람 진입 이벤트(reason driver_alighting_zone)로 알람합니다
     # (머무름·제자리 빼기 기준도 같음). 0이면 끔. 현장 보정 전 처음 값이고, 사람 진입(yt_zone_person) 설정에 적습니다.
@@ -6219,6 +6225,21 @@ class SeaSideGroup:
 
 
 PPE_GROUP_RECORDERS = {}   # 안전모·조끼 카메라 키 -> (VideoRecorder, cam_id): 묶음 함께 저장 사진
+
+
+_PPE_SHARED = {"last": None}
+_PPE_SHARED_LOCK = threading.Lock()
+
+
+def ppe_shared_claim(now, cooldown_sec):
+    """안전모·조끼 공용 쿨다운(12/03 사용자 결정): 두 이벤트가 쿨다운 하나를 같이 쓰고 이 앱의 모든 카메라가 함께 셉니다.
+    한 카메라가 안전모(또는 조끼) 이벤트를 내면 cooldown_sec 동안 어떤 카메라도 안전모·조끼 이벤트를 내지 않습니다."""
+    with _PPE_SHARED_LOCK:
+        last = _PPE_SHARED["last"]
+        if last is not None and now - last < cooldown_sec:
+            return False
+        _PPE_SHARED["last"] = now
+        return True
 
 
 class PpeGroup(SeaSideGroup):
@@ -8436,6 +8457,9 @@ class Camera:
                 if not already and (now - self.last_evt_t.get(cool_key, 0) >= cooldown):
                     if ename == SEASIDE_PERSON_EVENT and not handler.group.claim(self.camera_key, now):
                         # 묶음 쿨다운: 같은 크레인의 다른 카메라가 방금 이벤트를 냈습니다(겹치는 화면의 같은 사람일 수 있음).
+                        continue
+                    if ename in (NO_HELMET_EVENT, NO_VEST_EVENT) and not ppe_shared_claim(now, cooldown):
+                        # 안전모·조끼 공용 쿨다운: 이 앱의 다른 카메라(또는 다른 PPE 이벤트)가 cooldown_sec 안에 냈습니다.
                         continue
                     if (ename in (NO_HELMET_EVENT, NO_VEST_EVENT)
                             and not PpeGroup.for_event(ename, self.camera_key, handler.config).claim(self.camera_key, now)):
