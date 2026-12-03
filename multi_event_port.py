@@ -173,9 +173,8 @@ TARGET_VEHICLES = [ID_G_CAR, ID_G_TRUCK, ID_YARDTRUCK]
 SPEEDING_EXCLUDED_CLASSES = (ID_CONTAINER, ID_REACHSTACKER)
 
 # ------------------------------------------------------------
-# 항만 이벤트: Backreach, 과속(speeding), 콘 미제거 출차(cone_ng), YT 헤드압착(yt_head_crush, yt_zone_person)
+# 항만 이벤트: 과속(speeding), 콘 미제거 출차(cone_ng), YT 헤드압착(yt_head_crush, yt_zone_person)
 # ------------------------------------------------------------
-BACKREACH_EVENT = "backreach"
 SPEEDING_EVENT = "speeding"
 CONE_NG_EVENT = "cone_ng"
 # YT 헤드압착(협의안 v2 02): 헤드압착 알람과 양하 중 위험구역 사람 진입 알람을 이벤트 둘로 나눴습니다.
@@ -196,8 +195,8 @@ EARLY_DEPART_EVENT = "early_depart"
 # 한진 모델 사람만 쓰는 이벤트(topdown 자리에서 한진 모델을 돌림). 해측은 person_model로 topdown도 고를 수 있습니다.
 HANJIN_PERSON_EVENTS = (SEASIDE_PERSON_EVENT, NO_HELMET_EVENT, NO_VEST_EVENT)
 # 사람 자리(엔진 결과 last_topdown_res·추적기 trk_topdown)를 쓰는 이벤트입니다.
-PERSON_TOPDOWN_EVENTS = (BACKREACH_EVENT, *YT_EVENTS, *HANJIN_PERSON_EVENTS)
-# topdown.dxnn 모델 키(system_config.json models 등의 키)입니다. 이 모델을 쓰는 이벤트(Backreach·YT)는 모두
+PERSON_TOPDOWN_EVENTS = (*YT_EVENTS, *HANJIN_PERSON_EVENTS)
+# topdown.dxnn 모델 키(system_config.json models 등의 키)입니다. 이 모델을 쓰는 이벤트(YT)는 모두
 # 엔진 하나와 추적기 하나(Camera.trk_topdown)를 같이 씁니다. 사람·차량도 9클래스 topdown이 찾습니다.
 TOPDOWN_MODEL = "TOPDOWN"
 # topdown.dxnn 클래스(최종 구성 9클래스, 1280x736). 트위스트락은 cone.dxnn이 찾습니다.
@@ -217,7 +216,7 @@ HELMET_CLASS_NAMES = ("helmet", "no_helmet")
 # (작업 폴더 dataset_platform/dhkim/261129_vest_dhkim). 조끼 미착용은 vest만 씁니다.
 VEST_MODEL = "VEST"
 VEST_CLASS_NAMES = ("helmet", "head", "person", "vest", "lowerbody")
-# Backreach·YT 이벤트 tid = 이 값 + topdown 추적 번호(과속 1,000,000+·콘 900,000+와 겹치지 않게).
+# YT·해측 이벤트 tid = 이 값 + topdown 추적 번호(과속 1,000,000+·콘 900,000+와 겹치지 않게).
 TOPDOWN_TID_BASE = 3_000_000
 # 개인정보 블러용으로 topdown 클래스 번호를 메인 모델 번호로 바꿉니다(사람=얼굴 블러, 차량·YT=번호판 블러).
 TOPDOWN_PRIVACY_CLASS = {TOPDOWN_CLASS_NAMES.index(name): main_id for name, main_id in (
@@ -227,7 +226,7 @@ TOPDOWN_PRIVACY_CLASS = {TOPDOWN_CLASS_NAMES.index(name): main_id for name, main
 
 def check_topdown_class_count(count):
     """올린 topdown.dxnn의 클래스 수가 이름표(TOPDOWN_CLASS_NAMES, 9클래스)와 같은지 봅니다. 다르면 클래스 번호가
-    어긋나 YT·Backreach·사진 블러가 엉뚱한 물체를 보므로 경고합니다(이름표는 그대로)."""
+    어긋나 YT·사진 블러가 엉뚱한 물체를 보므로 경고합니다(이름표는 그대로)."""
     names = TOPDOWN_CLASS_NAMES
     if count != len(names):
         logger.warning(f"[MODEL] topdown.dxnn 클래스 수({count})가 이름표({len(names)}클래스)와 달라 클래스 번호가 "
@@ -295,7 +294,7 @@ def apply_class_confidences(model, model_key):
         f"{names.get(k, k)}({k})={v:g}" for k, v in sorted(model.class_conf.items())))
 
 # 관제 receiver(새 API) 이벤트 번호 → 이름. 인천(10~13)과 평택(10, 11, 14, 15)을 합쳤습니다(번호 충돌 없음).
-RECEIVER_EVENT_NAMES = {10: "QC_APRON_HDS", 11: "YT_HEAD_CRUSH", 12: "BACKREACH_OBSTACLE", 13: "SPEED_VIOLATION",
+RECEIVER_EVENT_NAMES = {10: "QC_APRON_HDS", 11: "YT_HEAD_CRUSH", 13: "SPEED_VIOLATION",
                         14: "SEASIDE_DETECT", 15: "CONTAINER_CONE_DETECT", 16: "PPE_DETECT", 17: "EARLY_DEPART"}
 
 # 관제 사이트(마법사 첫 단계에서 고름, receiver.site): {사이트: (표시 이름, 처음 고를 때 주소)}.
@@ -336,7 +335,7 @@ def load_system_config():
         "roi_snapshot": {"interval_sec": 3600, "verify_tls": True, "timeout_sec": 20},
         # PCTC 인터페이스 서버의 크레인 PLC·CPS 최신 값(문서: http://<단말>:24000/docs). PCTC 단말마다 이 서버가 docker로
         # 같이 떠 있어(포트 24000) 자기 자신에게 묻습니다. receiver.site가 pctc일 때만 받습니다.
-        # use_for_events: 받은 값을 판정에 씁니다(Backreach 감시 ON·OFF = 해치 커버 작업 모드, YT 헤드압착·위험구역 사람
+        # use_for_events: 받은 값을 판정에 씁니다(YT 헤드압착·위험구역 사람
         #   진입의 대상 YT = 트롤리 위치, 갠트리 이동 중(gantry_cmd)에는 콘 판정을 쉬고 처음부터). CPS 차선은 로그에만 남깁니다.
         #   실제 값의 뜻을 확인할 때까지 꺼 둡니다(꺼지면 로그만, 판정은 영상만).
         # stale_sec: plc_update_at(차선은 lane_updated_at)이 이 시간(초) 넘게 안 바뀌면 끊긴 것으로 보고 영상만으로 판정합니다.
@@ -412,7 +411,7 @@ def load_system_config():
                 "max_containers": 1,
                 # 컨테이너가 없는(IDLE) 동안 관측 횟수 상한(Hz). 0이면 제한 없음. 모서리 콘 크롭은 착지·출발 단계에서만 돌립니다.
                 "idle_observe_hz": 3.0,
-                # 콘 카메라의 디코더 출력(원본 프레임) 가로 상한(Backreach 1280, 그 밖 720). 720폭에서는 콘이 작아 잡히지 않습니다.
+                # 콘 카메라의 디코더 출력(원본 프레임) 가로 상한(topdown 1280, 그 밖 720). 720폭에서는 콘이 작아 잡히지 않습니다.
                 "source_max_width": 1920,
                 # 콘 카메라가 초당 받는 장수 상한(0 = 제한 없음). 1080p 30fps를 모두 내려받으면 실시간을 못 따라갑니다.
                 # 과속이 함께 있는 카메라는 레이더 연결에 모든 프레임이 필요해 줄이지 않습니다.
@@ -429,15 +428,7 @@ def load_system_config():
                 # 2x2 한 영상으로 합칩니다(관제로 보내지 않고 단말에만 저장). 카메라가 1대인 그룹은 만들지 않습니다.
                 "group_video": True
             },
-            # Backreach: 감시 ON일 때 topdown 사람·차량·YT bbox가 다각형 ROI와 겹치면 이벤트(다른 이벤트와 같은 쿨다운·중복 제한).
-            # 스프레더·컨테이너·탱크는 알람하지 않습니다(BackreachDetector.ALARM_CLASSES).
-            # ON·OFF(BackreachSpreaderGate): PLC 값을 쓸 수 있으면(plc_cps.use_for_events) 해치 커버 작업 모드일 때만 ON.
-            # 아니면 화면의 스프레더로 정합니다: topdown이 스프레더를
-            # spreader_on_sec(초) 넘게 보면 ON, spreader_miss_frames(추론 프레임)보다 오래 못 보면 OFF.
-            # idle_infer_fps: 감시 OFF인 동안(이벤트를 낼 수 없음) topdown 추론 횟수(초당, 0 = 줄이지 않음).
-            "backreach": {"enabled": True, "cooldown_sec": 600, "api_event_type": 12, "blur_face": True, "blur_plate": True,
-                          "idle_infer_fps": 3.0, "spreader_on_sec": 3.0, "spreader_miss_frames": 3},
-            # YT 헤드압착(관제 11)과 양하 중 위험구역 사람 진입(관제 10 QC_APRON_HDS). Backreach와 같은 topdown을 씁니다.
+            # YT 헤드압착(관제 11)과 양하 중 위험구역 사람 진입(관제 10 QC_APRON_HDS). topdown 모델을 씁니다.
             # 판단 기준값(정지 5초, 이탈 5초 등)은 YT_DEFAULT_CONFIG이고, 바꿀 값만 yt_head_crush에 적습니다(두 이벤트가 같이 씀).
             # 사람 진입만 쓰는 값(person_hold_sec, 끊김 허용 프레임 person_miss_frames, 위험구역 가로 비율
             # danger_zone_width_ratio)은 yt_zone_person에 적습니다.
@@ -500,7 +491,7 @@ def load_system_config():
         # NPU 모델 8개. 키는 model_confidences·model_output_formats·model_engine_pool_sizes와 같습니다.
         # - MAIN_V2(speeding 640x384, SPEEDING_CLASS_NAMES): 과속 카메라의 차량·컨테이너·리치스태커·야드트럭.
         #   FACE(face): 사진 얼굴 가리기. PLATE(plate): 사진 번호판 가리기·과속 번호판 인식
-        # - TOPDOWN(topdown 1280x736, 9클래스): YT 헤드압착·사람 진입·Backreach
+        # - TOPDOWN(topdown 1280x736, 9클래스): YT 헤드압착·사람 진입
         # - SIDE(side 640x384, 5클래스: 0 container, 1 tank, 2 spreader, 3 person, 4 YT_HEADER): 콘 NG의 컨테이너(0·1),
         #   NG 사진 얼굴 가리기용 사람(3). 5클래스 모두 콘 카메라 화면에 그립니다.
         # - CONE(cone 640x384, 1클래스 콘): 콘 NG 모서리 크롭(1280x736을 반으로 줄여 넣음)
@@ -525,7 +516,7 @@ def load_system_config():
         # 클래스는 이름(대소문자 무관, model_class_names) 또는 번호("7")로 적습니다.
         # - 메인 V2(speeding): 승용차·트럭·야드트럭 0.6, 컨테이너·리치스태커 0.5. plate는 적지 않아 버립니다(번호판은
         #   plate.dxnn). 사람·하반신(6·7번)은 모델에 들어오면 이름을 채우고 여기에 적습니다.
-        # - topdown: 9클래스 모두 0.25(YT 헤드압착·사람 진입·Backreach가 같이 씀)
+        # - topdown: 9클래스 모두 0.25(YT 헤드압착·사람 진입이 같이 씀)
         # - side: 컨테이너·탱크 0.25, NG 사진 얼굴 가리기용 사람 0.5, 스프레더·YT_HEADER 0.25(화면 표시만, 판정에는 안 씀)
         # - cone: 콘 0.01
         # - container_ocr_detector: 컨테이너 번호 영역 BIC·TYPE 0.25
@@ -560,7 +551,7 @@ def load_system_config():
             "CONTAINER_OCR_DET": "yolo"
         },
         # NPU 엔진 수. 엔진 하나는 한 번에 한 장만 처리해(코어 하나), 여러 카메라가 같은 모델을 쓰면 엔진이 많아야 코어
-        # 3개를 나눠 씁니다. 엔진마다 NPU 메모리를 따로 씁니다. 메인 V2(과속)·topdown(YT·Backreach 카메라 여러 대)·
+        # 3개를 나눠 씁니다. 엔진마다 NPU 메모리를 따로 씁니다. 메인 V2(과속)·topdown(YT 카메라 여러 대)·
         # side·cone(콘 카메라 여러 대, 모서리 크롭 두 장)은 2개입니다. 엔진이 많을수록 NPU 메모리가 늘고 온도가 빨리 오릅니다.
         # container_ocr_detector는 NG 때 번호 OCR 스레드 하나만 써서 1개입니다.
         "model_engine_pool_sizes": {
@@ -725,40 +716,6 @@ def polygon_contour(points):
     if not np.isfinite(contour).all() or cv2.contourArea(contour) <= 0:
         return None
     return contour
-
-
-def _edge_intersects_box(start, end, box):
-    # 선분의 x/y 구간을 박스 범위로 잘라 교차 여부를 구합니다.
-    # 정수 픽셀로 반올림하지 않아 아주 작은 겹침도 유지됩니다.
-    enter, leave = 0.0, 1.0
-    for axis in (0, 1):
-        origin = float(start[axis])
-        delta = float(end[axis]) - origin
-        lower, upper = box[axis], box[axis + 2]
-        if delta == 0:
-            if origin < lower or origin > upper:
-                return False
-            continue
-        first, last = sorted(((lower - origin) / delta, (upper - origin) / delta))
-        enter, leave = max(enter, first), min(leave, last)
-        if enter > leave:
-            return False
-    return True
-
-
-def box_overlaps_polygon(box, contour):
-    """포함/부분 겹침/경계 접촉을 허용하며 오목한 ROI도 그대로 판정합니다."""
-    x1, y1, x2, y2 = map(float, box)
-    if not np.isfinite([x1, y1, x2, y2]).all() or x2 <= x1 or y2 <= y1:
-        return False
-    # 박스가 ROI 안에 완전히 포함된 경우.
-    if cv2.pointPolygonTest(contour, (x1, y1), False) >= 0:
-        return True
-    # 나머지 겹침은 ROI의 꼭짓점 또는 변이 박스 안에 들어옵니다.
-    return any(
-        _edge_intersects_box(contour[index - 1], point, (x1, y1, x2, y2))
-        for index, point in enumerate(contour)
-    )
 
 
 # 과속 카메라 메인 검출에서 화면 넓이의 이 비율을 넘는 박스는 비·적외선 노이즈로 보고 버립니다.
@@ -6399,7 +6356,7 @@ def run_container_ocr(out_dir, meta, frames):
 
 
 def topdown_privacy_tracks(t_topdown):
-    """Backreach·YT topdown 트랙을 개인정보 블러용 메인 모델 번호(사람·차량)로 바꿉니다(트랙이 없으면 None)."""
+    """YT topdown 트랙을 개인정보 블러용 메인 모델 번호(사람·차량)로 바꿉니다(트랙이 없으면 None)."""
     rows = []
     for t in (t_topdown if t_topdown is not None else []):
         class_id = TOPDOWN_PRIVACY_CLASS.get(int(t[6]))
@@ -6409,8 +6366,8 @@ def topdown_privacy_tracks(t_topdown):
 
 
 def event_model_keys(events):
-    """설정된 이벤트가 쓰는 메인·Backreach 모델 키입니다(NPU에 올릴 모델).
-    과속: 메인 V2(speeding.dxnn: 승용차·트럭·컨테이너·리치스태커·야드트럭). Backreach·YT: topdown(같은 엔진을 같이 씀).
+    """설정된 이벤트가 쓰는 메인·topdown 모델 키입니다(NPU에 올릴 모델).
+    과속: 메인 V2(speeding.dxnn: 승용차·트럭·컨테이너·리치스태커·야드트럭). YT: topdown(같은 엔진을 같이 씀).
     콘 NG의 side·cone 모델은 ConeObserver가 올립니다(NG 사진 블러용 사람도 side). 매 프레임 돌리는 것은
     main의 run_camera_inference입니다."""
     keys = []
@@ -6435,10 +6392,10 @@ def seaside_person_model():
 
 
 def person_pass_model(events):
-    """카메라의 topdown 자리(검출·추적기 trk_topdown)에서 돌릴 모델 키. Backreach·YT가 있으면 topdown,
+    """카메라의 topdown 자리(검출·추적기 trk_topdown)에서 돌릴 모델 키. YT가 있으면 topdown,
     안전모가 있으면 한진 모델, 해측만 있으면 seaside_person_model(), 모두 없으면 None."""
     if any(name in events for name in PERSON_TOPDOWN_EVENTS if name not in HANJIN_PERSON_EVENTS):
-        return TOPDOWN_MODEL   # shortcut: 해측·안전모를 Backreach·YT와 한 카메라에 켜면 topdown PERSON을 씀. 그런 카메라가 생기면 모델을 따로 돌림
+        return TOPDOWN_MODEL   # shortcut: 해측·안전모를 YT와 한 카메라에 켜면 topdown PERSON을 씀. 그런 카메라가 생기면 모델을 따로 돌림
     if NO_HELMET_EVENT in events or NO_VEST_EVENT in events:
         return HANJIN_MODEL
     return seaside_person_model() if SEASIDE_PERSON_EVENT in events else None
@@ -6490,130 +6447,9 @@ def format_ai_fps_log(cam):
             f"ai_fps={cam.current_fps:.1f} target={target:g}"
             + (f" receive_max={receive_max:g}" if receive_max else ""))
     if any(name in cam.events for name in PERSON_TOPDOWN_EVENTS):
-        # topdown 실제 추론 횟수입니다. 감시 대기 중(Backreach는 감시 OFF, YT는 양하 감시 전)에는 덜 돌리므로 따로 적습니다.
+        # topdown 실제 추론 횟수입니다. 감시 대기 중(YT는 양하 감시 전)에는 덜 돌리므로 따로 적습니다.
         line += f" infer_fps={cam.backreach_infer_fps():.1f}(topdown)"
-    if BACKREACH_EVENT in cam.events:
-        # Backreach 감시 ON·OFF(스프레더로 정함)
-        line += f" backreach={'ON' if cam._read_backreach_state()[0] == 1 else 'OFF'}"
     return line
-
-
-class BackreachSpreaderGate:
-    """Backreach 감시 ON·OFF(카메라마다).
-
-    PLC 값을 쓸 수 있으면(plc_cps_now) 크레인이 해치 커버 작업 중(hatchCover_mode true)일 때만 ON입니다.
-    PLC 값이 없으면(HJIT, use_for_events 꺼짐, 끊김) 화면의 스프레더로 정합니다: topdown이 스프레더를
-    spreader_on_sec(3초) 넘게 보면 ON, spreader_miss_frames(3) 추론 프레임보다 오래 못 보면 OFF입니다.
-    그 이하로 끊긴 것은 검출 깜빡임으로 보고 ON 상태와 ON까지의 3초 세기를 이어 갑니다.
-    read_state()는 (1·0, 변경 번호)입니다. 변경 번호는 ON·OFF가 바뀔 때마다 늘어, 추론·블러 중에
-    구간이 바뀐 이벤트를 버리는 데 씁니다. source는 지금 무엇으로 정하는지("PLC"·"스프레더")입니다."""
-
-    def __init__(self, config, name=""):
-        self.on_sec = float(config.get("spreader_on_sec", 3.0))
-        self.miss_frames = int(config.get("spreader_miss_frames", 3))
-        self.spreader_ids = {TOPDOWN_CLASS_NAMES.index(n) for n in config.get("spreader_classes", ["SPREADER"])
-                             if n in TOPDOWN_CLASS_NAMES}
-        self.name = name
-        self.on = False
-        self.generation = 0
-        self.seen_since = None   # 스프레더가 (끊김 허용 안에서) 계속 보이기 시작한 시각
-        self.missed = 0          # 스프레더를 못 본 연속 추론 프레임 수
-        self.source = None
-
-    def update(self, detections, now=None, plc=None):
-        """새로 추론한 topdown 검출(행: x1, y1, x2, y2, 점수, 클래스)로 상태를 갱신합니다.
-        직전 검출을 다시 쓰는 프레임에는 부르지 않습니다(프레임 = topdown 추론 한 번).
-        plc는 plc_cps_now()["plc"]입니다. 있으면 스프레더 대신 해치 커버 작업 모드로 정합니다."""
-        source = "스프레더" if plc is None else "PLC"
-        if source != self.source:
-            logger.info(f"[BACKREACH] {self.name} 감시 ON·OFF 기준: {self.source or '-'} → "
-                        f"{'PLC 해치 커버 작업 모드' if plc is not None else '스프레더'}")
-            self.source = source
-        if plc is not None:
-            self.seen_since, self.missed = None, 0
-            if plc["hatchCover_mode"] != self.on:
-                self._set(plc["hatchCover_mode"], f"PLC 해치 커버 작업 {'시작' if plc['hatchCover_mode'] else '끝'}")
-            return
-        now = time.monotonic() if now is None else now
-        seen = detections is not None and any(int(d[5]) in self.spreader_ids for d in detections)
-        if seen:
-            self.missed = 0
-            if self.seen_since is None:
-                self.seen_since = now
-            if not self.on and now - self.seen_since >= self.on_sec:
-                self._set(True, f"스프레더 {now - self.seen_since:.1f}초")
-        else:
-            self.missed += 1
-            if self.missed > self.miss_frames:
-                self.seen_since = None
-                if self.on:
-                    self._set(False, f"스프레더 {self.missed}프레임 안 보임")
-
-    def _set(self, on, reason):
-        self.on = on
-        self.generation += 1
-        logger.info(f"[BACKREACH] {self.name} {reason} → 감시 {'ON' if on else 'OFF'}")
-
-    def read_state(self):
-        return (1 if self.on else 0), self.generation
-
-
-class BackreachDetector(BaseEventDetector):
-    """Backreach 감시. 감시 ON(스프레더, BackreachSpreaderGate)이면 topdown의 사람·차량·YT(ALARM_CLASSES) 중
-    bbox가 다각형 ROI와 조금이라도 겹치거나 경계에 닿는 객체를 이벤트로 냅니다.
-    중심점·하단점 기준이 아니고, 오목한 ROI도 그대로 판정합니다. 빈 ROI에서는 이벤트가 없습니다.
-    쿨다운(기본 600초)과 같은 객체 중복 제한은 Camera 공통 처리가 다른 이벤트와 똑같이 적용합니다."""
-    gui_name = "BACKREACH"
-    # topdown(1280 입력)은 1920 원본을 1280x720으로 줄여 넣는 기준으로 만들어졌습니다.
-    # 가로 720으로 받으면 GPU가 줄인 그림을 CPU가 모델에 넣을 때 다시 1280으로 키워 작은 물체를 놓칠 수 있어,
-    # 가로 1280으로 받습니다(GPU가 1920 → 1280으로 바로 줄이고, CPU는 위아래 빈칸만 채움).
-    stream_max_width = 1280
-    # 크레인이 옮기는 스프레더·컨테이너·탱크는 빼고, 구역에 들어온 사람·차량·YT만 알람합니다(HJIT 포함, 2026-11-24 결정).
-    # 감시가 켜질 때(스프레더가 보임)는 크레인 자신의 스프레더·매단 컨테이너가 백리치에 닿아 사람 없이도 알람이 났습니다.
-    ALARM_CLASSES = frozenset(TOPDOWN_CLASS_NAMES.index(n) for n in
-                              ("PERSON", "VEHICLE", "YT_HEADER", "YT_CHASSIS_EMPTY", "YT_CHASSIS_HALF"))
-
-    def process(self, tracks, track_map, frame, fid, **kwargs):
-        if kwargs.get('backreach_on') != 1:
-            return []
-        contour = polygon_contour(self.roi_poly)
-        if contour is None:
-            return []
-        triggered = []
-        frame_copy = frame.copy() if frame is not None else None
-        privacy_tracks = kwargs.get('privacy_tracks', [])
-        tracks = kwargs.get('topdown_tracks')
-        for t in (tracks if tracks is not None else []):
-            box = [float(v) for v in t[:4]]
-            if int(t[6]) not in self.ALARM_CLASSES or not box_overlaps_polygon(box, contour):
-                continue
-            raw_tid, score, class_id = int(t[4]), float(t[5]), int(t[6])
-            tid = TOPDOWN_TID_BASE + raw_tid
-            label = TOPDOWN_CLASS_NAMES[class_id] if 0 <= class_id < len(TOPDOWN_CLASS_NAMES) else f"class_{class_id}"
-            triggered.append({
-                'tid': tid,
-                'bbox': box,
-                'frame': frame_copy,
-                'fid': fid,
-                'privacy_tracks': privacy_tracks,
-                'privacy_fid': fid,
-                # raw_tid: 이벤트 궤적을 topdown 추적기(Camera.trk_topdown)에서 찾는 번호
-                'objects': [{'label': label, 'box': [int(v) for v in box], 'score': score, 'tid': tid,
-                             'class_id': class_id, 'raw_tid': raw_tid}],
-                'decision_trace': {
-                    'detector': 'BackreachDetector',
-                    'reason': ('plc_hatch_cover_and_bbox_overlaps_roi' if kwargs.get('backreach_source') == "PLC"
-                               else 'spreader_on_and_bbox_overlaps_roi'),
-                    'backreach_on': 1,
-                    'signal_generation': kwargs.get('signal_generation'),
-                    'model': TOPDOWN_MODEL,
-                    'raw_tid': raw_tid,
-                    'class_id': class_id,
-                    'score': score,
-                    'roi_match': 'bbox_overlap',
-                },
-            })
-        return triggered
 
 
 # ============================================================================
@@ -6627,7 +6463,7 @@ class BackreachDetector(BaseEventDetector):
 # ROI: 4번은 작업 차선(초록, 카메라 roi_poly_norm, 선택 = 그 안의 YT만 감시).
 #      5번 위험구역(노랑)은 그리지 않습니다. 감시가 시작되면 빈 샤시 박스로 자동으로 만듭니다(yt_danger_zone).
 # 통합본 연결:
-#   - 모델·추적: Backreach와 같은 topdown 엔진과 추적기(Camera.trk_topdown)를 같이 씁니다(NPU 메모리 추가 없음).
+#   - 모델·추적: topdown 엔진과 추적기(Camera.trk_topdown)를 같이 씁니다(NPU 메모리 추가 없음).
 #     4번은 YT·컨테이너·스프레더, 5번은 작업자(PERSON)를 같은 topdown 검출에서 봅니다. 사진 얼굴·번호판 블러도
 #     topdown PERSON·VEHICLE·YT 상자로 합니다.
 #   - 감시 상태: 카메라마다 YTDischargeMonitor 하나(Camera.yt_monitor)를 프레임마다 한 번 갱신하고,
@@ -6636,7 +6472,7 @@ class BackreachDetector(BaseEventDetector):
 #     매달린 YT를 트롤리 위치로 골라(plc_lanes) 그 YT만 이탈 시간·위험구역 사람을 셉니다. CPS가 안내한 차선과 달라도
 #     셉니다(다른 차선에 내리는 것은 괜찮고, 그 자리 YT와 겹치는 것이 위험).
 # ============================================================================
-# 클래스 이름은 Backreach와 같은 topdown 표(TOPDOWN_CLASS_NAMES)입니다.
+# 클래스 이름은 topdown 표(TOPDOWN_CLASS_NAMES)입니다.
 YT_DEFAULT_CONFIG = {
     # 양하 감시 시작: YT 헤드나 빈·반 샤시가 이 시간 동안 서 있으면 감시합니다(빈 샤시가 없어도 됨, 11/28).
     "arm_stop_sec": 5.0,
@@ -6697,7 +6533,6 @@ YT_DEFAULT_CONFIG = {
     "driver_zone_ratio": 1.0,
     "driver_zone_len_ratio": 1.5,   # 하차 구역을 헤드 앞뒤로 헤드 길이의 이만큼씩 더 넓힘(0 = 예전처럼 헤드 옆만)
     # 작업 차선 ROI(초록, 카메라 roi_poly_norm)가 있으면 그 안에 중심이 있는 YT만 감시합니다. 없으면 화면 전체입니다.
-    # Backreach와 같은 카메라면 Backreach 다각형 ROI를 같이 씁니다.
     "use_roi": True,
     # 헤드만 보이고 샤시가 안 보인 YT는 헤드 뒤(헤드가 움직여 온 쪽)에 가상 샤시를 두고 감시합니다(11/28).
     # 헤드+샤시 짝을 볼 때마다 차선 방향·샤시 길이(반 샤시는 상자 2배)·폭·헤드와의 간격을 그 짝으로 바꾸고, 아래는 짝을 보기
@@ -6857,7 +6692,7 @@ class _YTObj:
 
 
 def _yt_event_object(label, box, score, raw_tid, class_id):
-    """공통 처리(사진·궤적·관제 detectedObjects)에 넘기는 객체입니다. 번호는 Backreach와 같은 규칙(TOPDOWN_TID_BASE +
+    """공통 처리(사진·궤적·관제 detectedObjects)에 넘기는 객체입니다. 번호는 topdown 공통 규칙(TOPDOWN_TID_BASE +
     추적 번호)이고, 궤적을 찾을 수 있게 추적기 번호(raw_tid)를 함께 넣습니다."""
     return {"label": label, "box": [int(v) for v in box], "score": float(score),
             "tid": TOPDOWN_TID_BASE + int(raw_tid), "class_id": int(class_id), "raw_tid": int(raw_tid)}
@@ -7751,7 +7586,7 @@ class YTDischargeMonitor:
 class _YTDetectorBase(BaseEventDetector):
     """YT 이벤트 공통. 카메라의 양하 감시 상태(kwargs['yt_snapshot'])를 받아 판단만 합니다."""
     gui_name = "YT"
-    # topdown(1280 입력)을 Backreach와 같이 쓰므로 Backreach처럼 가로 1280으로 받습니다.
+    # topdown(1280 입력)을 쓰므로 가로 1280으로 받습니다.
     stream_max_width = 1280
     reported = ()   # 작업자 신고로 쌓인 번호(report_yt_event → _yt_reported_events)
 
@@ -8572,7 +8407,7 @@ class NoHelmetDetector(BaseEventDetector):
                     self.red_helmet_tids.add(session['last_tid'])
                 else:
                     triggered.append({
-                        # 번호는 YT·Backreach·해측과 같은 규칙(TOPDOWN_TID_BASE + 사람 추적 번호)이라 화면에서 그 사람이 빨갛게 됩니다.
+                        # 번호는 YT·해측과 같은 규칙(TOPDOWN_TID_BASE + 사람 추적 번호)이라 화면에서 그 사람이 빨갛게 됩니다.
                         'tid': TOPDOWN_TID_BASE + session['last_tid'], 'bbox': session['bbox'],
                         'frame': frame.copy() if frame is not None else None, 'fid': session['fid'],
                         'privacy_tracks': kwargs.get('privacy_tracks'), 'privacy_fid': fid,
@@ -8706,7 +8541,6 @@ class NoVestDetector(NoHelmetDetector):
 
 
 EVENT_REGISTRY = {
-    BACKREACH_EVENT: BackreachDetector,
     SPEEDING_EVENT: SpeedingDetector,
     CONE_NG_EVENT: ConeNgDetector,
     YT_HEAD_CRUSH_EVENT: YTHeadCrushDetector,
@@ -8934,14 +8768,13 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
                     url = batch[local_idx]
                     ip = extract_ip(url)
 
-                    print(f"[{ip}] 1.Backreach 2.과속 3.콘 미제거 출차 4.YT 헤드압착 5.YT 위험구역 사람 진입 6.해측 추락 방지 "
+                    print(f"[{ip}] 2.과속 3.콘 미제거 출차 4.YT 헤드압착 5.YT 위험구역 사람 진입 6.해측 추락 방지 "
                           f"7.작업중 트럭출발 감지")
                     evts = guarded_input(f"[{ip}] 이벤트 선택 (예: 1,3): ")
                     events = []
 
                     selected_events = {s.strip() for s in evts.split(',') if s.strip()}
 
-                    if '1' in selected_events: events.append(BACKREACH_EVENT)
                     if '2' in selected_events: events.append(SPEEDING_EVENT)
                     if '3' in selected_events: events.append(CONE_NG_EVENT)
                     if '4' in selected_events: events.append(YT_HEAD_CRUSH_EVENT)
@@ -8951,13 +8784,7 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
 
                     roi_p = []
 
-                    if BACKREACH_EVENT in events:
-                        # Backreach는 다각형 ROI가 반드시 필요합니다. ESC로 취소하면 이 카메라는 기존 설정을 유지합니다.
-                        roi_p = get_roi_points_scaled(frames[local_idx], f"Backreach Polygon - CAM: {ip}", required=True)
-                        if polygon_contour(roi_p) is None:
-                            logger.info(f"[CAM:{ip}] Backreach ROI 설정을 취소했습니다. 기존 설정을 유지합니다.")
-                            continue
-                    elif YT_HEAD_CRUSH_EVENT in events:
+                    if YT_HEAD_CRUSH_EVENT in events:
                         # YT 작업 차선 ROI(초록, 선택): 있으면 그 안의 YT만 감시하고, 없으면 화면 전체를 감시합니다.
                         if guarded_input("YT 작업 차선 ROI(초록)를 설정하시겠습니까? (없으면 화면 전체 감시) [y/N]: ").strip().lower() == 'y':
                             roi_p = get_roi_points_scaled(frames[local_idx], f"YT Work Lane (green) - CAM: {ip}")
@@ -12123,14 +11950,11 @@ class Camera:
         if self.radar_provider is None and SPEEDING_EVENT in self.events:
             self.radar_provider = MseRadarHub.shared().input(conf.get('radar_client_id'))
 
-        # 과속은 메인 모델 V2(speeding.dxnn: 승용차·트럭·컨테이너·리치스태커·야드트럭), Backreach·YT는 topdown, 콘 NG는 side.dxnn(ConeObserver)을 씁니다.
+        # 과속은 메인 모델 V2(speeding.dxnn: 승용차·트럭·컨테이너·리치스태커·야드트럭), YT는 topdown, 콘 NG는 side.dxnn(ConeObserver)을 씁니다.
         # 추론은 메인 루프(run_camera_inference)에서 하고, 여기서는 수신기 크기를 정하는 데만 씁니다.
         self.det_main_v2 = det_main_v2
         self.det_face = det_face
         self.det_plate = det_plate
-        # Backreach 감시 ON·OFF(스프레더, BackreachSpreaderGate). Backreach가 설정된 카메라만 있습니다.
-        self.backreach_gate = None
-        self._last_backreach_state = None
 
         # 추적기는 이벤트가 아니라 카메라 한 대 × 모델(검출 묶음)마다 하나입니다. 같은 모델을 쓰는 이벤트는 추적기를 같이 써서
         # 같은 물체가 이벤트마다 다른 번호를 받지 않습니다. 추적 방식이 달라야 하는 이벤트만 자기 추적기를 둡니다(과속 trk_speed).
@@ -12138,7 +11962,7 @@ class Camera:
         # 과속 탐지 전용 추적기(같은 검출을 받음). 과속은 레이더 점을 박스에 붙이고 판정 구간 동안 다수결하므로,
         # ID가 바뀌지 않는 MotionTracker가 필요합니다.
         self.trk_speed = MotionTracker()
-        # topdown 추적기. topdown을 쓰는 이벤트(Backreach·YT)가 같이 씁니다.
+        # topdown 추적기. topdown을 쓰는 이벤트(YT)가 같이 씁니다.
         self.trk_topdown = SimpleTracker()
         # 안전모 전용 모델(helmet·no_helmet) 추적기와 그 모델의 마지막 검출(run_camera_inference가 채움).
         self.trk_helmet = SimpleTracker()
@@ -12197,7 +12021,7 @@ class Camera:
         self.last_evt_t = {}
         self.visual_alarms = {}
         self._suppress_logged = {}  # (이벤트, tid) -> 마지막으로 남긴 억제 이유. EVENT SUPPRESSED를 객체마다 한 번만 남깁니다.
-        # Backreach 추론 줄이기(감시 OFF인 동안, backreach_inference_due): 마지막 추론 시각과 그 결과, 최근 추론 시각들
+        # topdown 추론 줄이기(감시할 것이 없는 동안, backreach_inference_due): 마지막 추론 시각과 그 결과, 최근 추론 시각들
         self._last_backreach_infer = None
         self.last_topdown_res = None
         self._backreach_infer_times = deque(maxlen=30)
@@ -12207,7 +12031,6 @@ class Camera:
 
         self._load_roi_conf(conf)
         self._rebuild_handlers()
-        self._attach_backreach_gate()
 
     def _rebuild_handlers(self):
         self.handlers = {}
@@ -12215,7 +12038,7 @@ class Camera:
         # 작업중 트럭출발은 같은 카메라 콘 NG가 이번 프레임에 찾은 side 검출을 쓰므로 콘 NG 다음에 돌립니다(그 밖 순서 그대로).
         for ename in sorted(self.events, key=lambda e: e == EARLY_DEPART_EVENT):
             if ename in EVENT_REGISTRY:
-                # 카메라별 event_config가 있으면 공통 설정 위에 덮어씁니다(예: Backreach 카메라별 cooldown).
+                # 카메라별 event_config가 있으면 공통 설정 위에 덮어씁니다(예: 카메라별 cooldown).
                 config = deep_merge_dict(
                     SYS_CFG["event_config"].get(ename, {}),
                     (self.conf.get("event_config") or {}).get(ename, {}),
@@ -12265,8 +12088,7 @@ class Camera:
                 self.radar_provider = None
             self._load_roi_conf(new_conf)
             self._rebuild_handlers()
-            self._attach_backreach_gate()
-
+    
             logger.info(
                 f" [CAM:{self.ip}] 무중단 설정 리로드 완료: "
                 f"{old_events} -> {self.events}"
@@ -12299,43 +12121,15 @@ class Camera:
             handler.roi_lines = roi_lines or []
 
     # ------------------------------------------------------------------
-    # Backreach 감시 ON·OFF(스프레더)
     # ------------------------------------------------------------------
-    def _attach_backreach_gate(self):
-        handler = self.handlers.get(BACKREACH_EVENT)
-        self.backreach_gate = BackreachSpreaderGate(handler.config, f"CAM:{self.cam_id}({self.ip})") \
-            if handler is not None else None
 
-    def update_backreach_gate(self, d_topdown, now=None):
-        """topdown을 새로 추론한 프레임마다 부릅니다(run_camera_inference). PLC 해치 커버 작업 모드(없으면 스프레더)로
-        감시 ON·OFF를 정합니다."""
-        if self.backreach_gate is not None:
-            self.backreach_gate.update(d_topdown, now, plc_cps_now()["plc"])
-
-    def _read_backreach_state(self):
-        """(감시 ON 1·OFF 0, 변경번호). Backreach가 없는 카메라는 (None, None)입니다."""
-        if BACKREACH_EVENT not in self.handlers:
-            return None, None
-        return self.backreach_gate.read_state() if self.backreach_gate is not None else (0, 0)
-
-    def _clear_backreach_alarms(self):
-        self.visual_alarms = {tid: info for tid, info in self.visual_alarms.items() if info['evt'] != BACKREACH_EVENT}
-
-    def _sync_backreach_state(self):
-        state = self._read_backreach_state()
-        if self._last_backreach_state is not None and state != self._last_backreach_state:
-            # 감시 구간이 바뀌면 Backreach 화면 경고만 지웁니다. 추적 ID, 처리한 ID, 쿨다운은 유지해
-            # OFF→ON 전환으로 중복 제한을 우회하지 못하게 합니다.
-            self._clear_backreach_alarms()
-        self._last_backreach_state = state
-        return state
 
     def _reader_spec(self):
         """이 카메라 이벤트들의 수신 이름표(BaseEventDetector.stream_spec)를 합쳐 수신기 하나를 정합니다.
         반환 (수신기 클래스, 초당 장수 상한(None = 전부), 원본 가로 상한).
         - 수신기: 자기 수신기를 적은 이벤트가 있으면 그것(과속: SpeedFrameReader), 없으면 공통 수신기 FrameReader
         - 초당 장수: 하나라도 전부(None)를 원하면 전부, 아니면 가장 큰 값
-        - 원본 가로: 가장 큰 값(콘 1920, Backreach 1280, 그 밖 720)"""
+        - 원본 가로: 가장 큰 값(콘 1920, topdown 1280, 그 밖 720)"""
         specs = [EVENT_REGISTRY[e].stream_spec() for e in self.events if e in EVENT_REGISTRY] or [BaseEventDetector.stream_spec()]
         own = [name for name, _, _ in specs if name != "FrameReader"]
         if len(set(own)) > 1:
@@ -12345,20 +12139,20 @@ class Camera:
         return globals()[own[0] if own else "FrameReader"], max_fps, max(width for _, _, width in specs)
 
     def backreach_inference_due(self, now=None):
-        """topdown(Backreach·YT)을 이번 프레임에 추론할지. Backreach 감시가 ON이거나 YT 양하 감시 중이면
-        매 프레임, 아니면(이벤트를 낼 수 없는 동안) backreach.idle_infer_fps(기본 3, 0 = 줄이지 않음)장만 추론하고
-        그 사이는 직전 검출을 다시 씁니다(화면·추적은 계속). Backreach OFF·YT가 멈춰 5초를 기다리는 동안은 초당 3장으로
-        스프레더·YT를 충분히 찾고, 감시가 시작되면 객체·5초 이탈·사람 진입을 놓치지 않게 매 프레임 추론합니다.
+        """topdown을 이번 프레임에 추론할지. YT 양하 감시 중이면 매 프레임, 아니면(이벤트를 낼 수 없는 동안)
+        idle_infer_fps(해측 설정, 없으면 3, 0 = 줄이지 않음)장만 추론하고 그 사이는 직전 검출을 다시 씁니다
+        (화면·추적은 계속). 이름은 예전 Backreach 때 붙인 그대로입니다. YT가 멈춰 5초를 기다리는 동안은 초당 3장으로
+        YT를 충분히 찾고, 감시가 시작되면 객체·5초 이탈·사람 진입을 놓치지 않게 매 프레임 추론합니다.
         1280 모델이 NPU를 많이 써서, 감시 OFF인 동안 아낀 NPU를 콘 카메라가 씁니다.
         해측 추락 방지는 위험 구역 근처(near_zone_m)에 사람이 보이는 동안 매 프레임 추론합니다.
         안전모 카메라는 늘 매 프레임 추론합니다(머리는 작고 몇 초 이어져야 판정이라 줄이면 놓침)."""
         now = time.monotonic() if now is None else now
-        handler = self.handlers.get(BACKREACH_EVENT) or self.handlers.get(SEASIDE_PERSON_EVENT)
+        handler = self.handlers.get(SEASIDE_PERSON_EVENT)
         idle_fps = float((handler.config if handler is not None else {}).get("idle_infer_fps", 3.0) or 0.0)
         yt_armed = self.yt_monitor is not None and self.yt_monitor.armed()
         seaside = self.handlers.get(SEASIDE_PERSON_EVENT)
         seaside_near = seaside is not None and seaside.near(now)
-        due = (self._read_backreach_state()[0] == 1 or yt_armed or seaside_near or idle_fps <= 0
+        due = (yt_armed or seaside_near or idle_fps <= 0
                or NO_HELMET_EVENT in self.handlers or NO_VEST_EVENT in self.handlers
                or self._last_backreach_infer is None or now - self._last_backreach_infer >= 1.0 / idle_fps)
         if due:
@@ -12367,7 +12161,7 @@ class Camera:
         return due
 
     def backreach_infer_fps(self):
-        """최근 topdown 모델 실제 추론 횟수(초당, Backreach·YT 공용). AI FPS 로그에 infer_fps=값(돌린 모델)로 남깁니다."""
+        """최근 topdown 모델 실제 추론 횟수(초당, topdown 공용). AI FPS 로그에 infer_fps=값(돌린 모델)로 남깁니다."""
         times = self._backreach_infer_times
         if len(times) < 2 or times[-1] <= times[0]:
             return 0.0
@@ -12551,7 +12345,6 @@ class Camera:
 
     def build_inference_log(self, fid, frame, d_main_res, d_topdown, t_main, t_topdown, alarms, new_events):
         h, w = frame.shape[:2] if frame is not None else (0, 0)
-        backreach_on, signal_generation = self._last_backreach_state or (None, None)
         cone_overlay = getattr(self.handlers.get(CONE_NG_EVENT), "overlay", None)
         return {
             "ts": now_kst().isoformat(),
@@ -12562,9 +12355,6 @@ class Camera:
             "events": list(self.events),
             "roi_poly": [[int(p[0]), int(p[1])] for p in (self.roi_poly or [])],
             "roi_lines": [[int(p[0]), int(p[1])] for p in (self.roi_lines or [])],
-            # Backreach 카메라의 감시 ON(1)·OFF(0, 스프레더로 정함)와 구간 변경 번호입니다. 그 외 카메라는 null입니다.
-            "backreach_on": backreach_on,
-            "signal_generation": signal_generation,
             "detections": {
                 "main": [self._serialize_detection(d) for d in d_main_res],
                 **({TOPDOWN_MODEL: [self._serialize_detection(d) for d in d_topdown]} if d_topdown is not None else {}),
@@ -12850,10 +12640,6 @@ class Camera:
             time_diff = self.fps_queue[-1] - self.fps_queue[0]
             self.current_fps = len(self.fps_queue) / time_diff if time_diff > 0 else 0.0
         self.current_frame_meta = self._frame_meta_for_logic(fid)
-        br_state = self._sync_backreach_state()
-        if br_state[0] != 1:
-            # 감시 OFF면 Backreach 경고를 다음 처리 프레임에서 지웁니다(검출·추적·표시는 계속).
-            self._clear_backreach_alarms()
 
         self._ensure_roi(fr)
 
@@ -12920,17 +12706,8 @@ class Camera:
                                     else meta.get("recv_monotonic")),
                     'cone_obs': getattr(self.handlers.get(CONE_NG_EVENT), "last_obs", None),
                 }
-            elif ename == BACKREACH_EVENT:
-                # topdown의 모든 클래스를 감시 ON·OFF와 함께 넘깁니다. 블러는 topdown 트랙을 메인 모델 번호로 바꿔 씁니다.
-                kwargs = {
-                    'privacy_tracks': topdown_privacy_tracks(t_topdown),
-                    'topdown_tracks': t_topdown,
-                    'backreach_on': br_state[0],
-                    'signal_generation': br_state[1],
-                    'backreach_source': self.backreach_gate.source if self.backreach_gate is not None else None,
-                }
             elif ename in YT_EVENTS:
-                # YT: Backreach와 같은 topdown 추적 결과와 이번 프레임의 양하 감시 상태를 받습니다. 블러도 Backreach와 같습니다.
+                # YT: topdown 추적 결과와 이번 프레임의 양하 감시 상태를 받습니다. 블러는 topdown 트랙을 메인 모델 번호로 바꿔 씁니다.
                 kwargs = {
                     'privacy_tracks': topdown_privacy_tracks(t_topdown),
                     'topdown_tracks': t_topdown,
@@ -12938,7 +12715,7 @@ class Camera:
                     'camera_key': self.camera_key,
                 }
             elif ename == SEASIDE_PERSON_EVENT:
-                # 해측: 같은 topdown 추적 결과의 사람 발 위치를 끝선에 맞춰 옮긴 위험 구역으로 판정합니다. 블러도 Backreach와 같습니다.
+                # 해측: 같은 topdown 추적 결과의 사람 발 위치를 끝선에 맞춰 옮긴 위험 구역으로 판정합니다. 블러는 YT와 같습니다.
                 kwargs = {
                     'privacy_tracks': topdown_privacy_tracks(t_topdown),
                     'topdown_tracks': t_topdown,
@@ -13002,9 +12779,6 @@ class Camera:
                 already = handler.alarm_once_per_object and ename in self.alerted.get(tid, ())
                 cool_key = (ename, tid) if handler.cooldown_per_object else ename
                 if not already and (now - self.last_evt_t.get(cool_key, 0) >= cooldown):
-                    if ename == BACKREACH_EVENT and self._read_backreach_state() != br_state:
-                        # 추론 중 감시 구간(ON·OFF)이 바뀌었으면 이전 구간의 결과로 이벤트를 만들지 않습니다.
-                        break
                     if ename == SEASIDE_PERSON_EVENT and not handler.group.claim(self.camera_key, now):
                         # 묶음 쿨다운: 같은 크레인의 다른 카메라가 방금 이벤트를 냈습니다(겹치는 화면의 같은 사람일 수 있음).
                         continue
@@ -13036,9 +12810,6 @@ class Camera:
                         blur_face=blur_face_option,
                         blur_plate=blur_plate_option
                     )
-                    if ename == BACKREACH_EVENT and self._read_backreach_state() != br_state:
-                        # 블러 처리 중 감시 구간이 바뀌어도 이전 구간 결과는 저장하지 않습니다.
-                        break
                     api_event_type = receiver_event_type(ename, handler.config.get("api_event_type"))
                     if receiver_alarm_off(api_event_type):
                         logger.info(f"[ALARM OFF] 관제 activeSettings false라 현장 알람(스피커·캐빈)은 안 냄(관제 전송은 함). "
@@ -13066,7 +12837,7 @@ class Camera:
                     event_trajectories = {}
                     for obj in objects_meta:
                         obj_tid = obj.get('tid')
-                        if obj.get('raw_tid') in self.trk_topdown.tracks:  # topdown 객체(Backreach·YT)
+                        if obj.get('raw_tid') in self.trk_topdown.tracks:  # topdown 객체(YT·해측)
                             event_trajectories[obj_tid] = list(self.trk_topdown.tracks[obj['raw_tid']]['history'])
                         elif ename == SPEEDING_EVENT and obj_tid in self.trk_speed.tracks:
                             event_trajectories[obj_tid] = list(self.trk_speed.tracks[obj_tid]['history'])
@@ -13283,8 +13054,8 @@ class Camera:
         # 해측만 켠 카메라는 일반 ROI를 쓰지 않습니다(위험 구역 zone_norm으로 판정하고 관제와도 그것을 주고받음).
         # 예전 관제 ROI가 roi_poly_norm에 남아 있어도 노란 선으로 따로 그리지 않고 위험 구역(빨강)만 보입니다(11/27).
         if len(self.roi_poly) > 2 and set(self.handlers) != {SEASIDE_PERSON_EVENT}:
-            # YT 작업 차선 ROI(4번)는 초록입니다(노랑은 5번 위험구역). Backreach가 있으면 Backreach 감시 영역이라 노랑 그대로입니다.
-            roi_color = (0, 255, 0) if self.yt_monitor is not None and BACKREACH_EVENT not in self.handlers else (0, 255, 255)
+            # YT 작업 차선 ROI(4번)는 초록입니다(노랑은 5번 위험구역).
+            roi_color = (0, 255, 0) if self.yt_monitor is not None else (0, 255, 255)
             cv2.polylines(fr, [(np.asarray(self.roi_poly) * scale).astype(np.int32)], True, roi_color, th(2))
         zone_handler = self.handlers.get(YT_ZONE_PERSON_EVENT)
         if zone_handler is not None and self.yt_monitor is not None:
@@ -13466,13 +13237,6 @@ class Camera:
             hud_text(f"AI FPS: {self.current_fps:.1f}", (px(10), hud_y), fps_color, 0.55)
             hud_y += px(24)
 
-        if BACKREACH_EVENT in self.handlers:
-            backreach_on = (self._last_backreach_state or (None, None))[0]
-            monitoring = backreach_on == 1 and self.receiver_event_status.get(BACKREACH_EVENT, True) is not False
-            # Backreach 감시 ON·OFF(ON = 스프레더로 감시 ON이고 관제 전송 켜짐)
-            hud_text(f"BACKREACH {'ON' if monitoring else 'OFF'}", (px(10), hud_y),
-                     (0, 255, 0) if monitoring else (0, 200, 255), 0.5)
-            hud_y += px(24)
 
         if self.yt_monitor is not None:
             # 보이는 YT 수와 그중 양하 감시 중인 수
@@ -13983,7 +13747,7 @@ class HealthCheckDaemon:
                         continue
                     remote_name = RECEIVER_EVENT_NAMES.get(event_type)
                     if remote_name:
-                        # 이벤트 설정 상태입니다. Backreach 감시 ON·OFF(스프레더)나 현재 검출 유무와는 별개입니다.
+                        # 이벤트 설정 상태입니다. 현재 검출 유무와는 별개입니다.
                         enabled = name in cam.handlers and cam.receiver_event_status.get(name, True) is not False
                         statuses[remote_name] = statuses.get(remote_name, False) or enabled
         return [{"event_type": name, "event_status": enabled} for name, enabled in sorted(statuses.items())]
@@ -14181,7 +13945,7 @@ def main():
 
     models_cfg = SYS_CFG["models"]
     # 설정된 이벤트가 쓰는 모델만 올립니다(event_model_keys). 과속: 메인 모델 V2(speeding.dxnn: 승용차·트럭·컨테이너·리치스태커·야드트럭),
-    # Backreach·YT: topdown(같은 엔진을 같이 씀). 콘 NG의 side·cone은 첫 콘 프레임에서 ConeObserver가 올립니다.
+    # YT: topdown(같은 엔진을 같이 씀). 콘 NG의 side·cone은 첫 콘 프레임에서 ConeObserver가 올립니다.
     # 실행 중 cameras.json에 이벤트가 추가되면 load_event_models가 그때 모델을 올립니다.
     event_models = {}
 
@@ -14307,7 +14071,7 @@ def main():
 
 
     def run_camera_inference(cam, fr, source_fr=None):
-        """카메라에 설정된 이벤트가 쓰는 모델만 추론합니다. 과속: 메인 모델 V2, Backreach·YT: topdown.
+        """카메라에 설정된 이벤트가 쓰는 모델만 추론합니다. 과속: 메인 모델 V2, YT: topdown.
         topdown 검출은 topdown 이벤트가 없는 카메라(또는 모델을 못 올렸을 때) None입니다."""
         d_main_res = np.empty((0, 6))
         d_topdown = None
@@ -14318,7 +14082,7 @@ def main():
             d_main_res = filter_speed_main_detections(event_models["MAIN_V2"].infer(fr),
                                                       max_area_threshold=(h * w) * SPEEDING_MAX_BOX_AREA_FRAC)
         if any(name in cam.events for name in PERSON_TOPDOWN_EVENTS):
-            # Backreach 감시 OFF이고 YT 양하 감시 중도 아닌 동안은 초당 idle_infer_fps장만 추론하고,
+            # YT 양하 감시 중이 아닌 동안은 초당 idle_infer_fps장만 추론하고,
             # 그 사이 프레임은 직전 검출을 다시 씁니다(Camera.backreach_inference_due).
             if cam.backreach_inference_due():
                 key = person_pass_model(cam.events)
@@ -14350,8 +14114,6 @@ def main():
                         cam.last_vest_res = helmet_on_person_crops(vest, fr, source_fr, cam.last_topdown_res,
                                                                    center_frac=0.4, windows=wins)
                         cam.last_vest_windows, cam._vest_infer_t = wins, now_m
-                # 새로 추론한 검출의 스프레더로 Backreach 감시 ON·OFF를 정합니다(다시 쓰는 검출은 세지 않음).
-                cam.update_backreach_gate(cam.last_topdown_res)
             d_topdown = cam.last_topdown_res
         return d_main_res, d_topdown
 
@@ -14464,7 +14226,7 @@ def main():
                     try:
                         with open(config_file, 'r', encoding='utf-8') as f:
                             new_configs = json.load(f)
-                        # 새로 추가된 이벤트(과속·콘 NG·Backreach·YT)가 쓰는 모델을 먼저 올립니다.
+                        # 새로 추가된 이벤트(과속·콘 NG·YT)가 쓰는 모델을 먼저 올립니다.
                         load_event_models({evt for conf in new_configs.values() if isinstance(conf, dict)
                                            for evt in conf.get('events', [])})
                         for c in cams:
@@ -14568,7 +14330,7 @@ def main():
                 periodic_roi_snapshot_due = (now_time - last_roi_snapshot_times.get(c.ip, 0.0)) >= roi_snapshot_interval
 
                 if connected and fr is not None and (periodic_roi_snapshot_due or force_camera_snapshot):
-                    # 과속 카메라는 메인 모델 트랙, Backreach·YT 카메라는 topdown 트랙(사람·차량 포함)으로 얼굴·번호판을 가립니다.
+                    # 과속 카메라는 메인 모델 트랙, YT 카메라는 topdown 트랙(사람·차량 포함)으로 얼굴·번호판을 가립니다.
                     snapshot_tracks = np.concatenate([np.asarray(t_main, dtype=float).reshape(-1, 7),
                                                       topdown_privacy_tracks(t_topdown)])
                     blurred_snap, _ = c.apply_privacy_blur(fr.copy(), snapshot_tracks, blur_face=True, blur_plate=True)
