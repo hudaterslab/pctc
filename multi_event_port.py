@@ -192,16 +192,13 @@ def apply_class_confidences(model, model_key):
 RECEIVER_EVENT_NAMES = {10: "QC_APRON_HDS", 11: "YT_HEAD_CRUSH",
                         14: "SEASIDE_DETECT", 15: "CONTAINER_CONE_DETECT", 16: "PPE_DETECT", 17: "EARLY_DEPART"}
 
-# 관제 사이트(마법사 첫 단계에서 고름, receiver.site): {사이트: (표시 이름, 처음 고를 때 주소)}.
-# 두 관제의 API는 루트(/hjit/receiver, /pctc/receiver)만 다르고 같습니다(문서: <루트>/docs). 주소 뒤에 /img·/video·/roi/img·/health를 붙입니다.
-# PCTC면 PLC·CPS 정보도 받습니다(PlcCpsPoller). 주소는 마법사에서 고칠 수 있습니다.
-RECEIVER_SITES = {"hjit": ("HJIT(인천)", "http://100.105.106.40/hjit/receiver/api/v1/cctv"),
-                  "pctc": ("PCTC(평택)", "http://210.182.112.138/pctc/receiver/api/v1/cctv")}
-# 이벤트 영상(앞뒤 30초)을 관제로 보내는지(사이트별 기본값). PCTC는 사진만 보냅니다(11/25 사용자 결정). 영상은 단말에 그대로 남습니다.
-# 헬스체크 응답에 activeStreaming이 오면 그 값을 따릅니다(RECEIVER_ACTIVE_STREAMING, 11/26).
-RECEIVER_SEND_VIDEO = {"hjit": True, "pctc": False}
+# PCTC 관제 receiver 기본 주소(마법사에서 고칠 수 있음). 주소 뒤에 /img·/video·/roi/img·/health를 붙입니다(문서: <루트>/docs).
+# HJIT(인천) 관제는 별도 저장소의 코드가 맡습니다(12/03 분리).
+RECEIVER_DEFAULT_URL = "http://210.182.112.138/pctc/receiver/api/v1/cctv"
+# 이벤트 영상(앞뒤 30초)은 헬스체크 응답의 activeStreaming이 true일 때만 관제로 보냅니다. 값을 받기 전과 false면 사진만 보내고
+# 영상은 단말에 그대로 남깁니다(11/25 사용자 결정 "PCTC는 사진만", 11/26 activeStreaming).
 # 헬스체크 응답의 관제 설정(HealthCheckDaemon._apply_active_settings가 채움). 켠 뒤 처음 받기 전과 헬스체크가 실패하는 동안은
-# 마지막 값을 씁니다(처음에는 activeSettings 없음 = 모두 보냄, activeStreaming 없음 = RECEIVER_SEND_VIDEO).
+# 마지막 값을 씁니다(처음에는 activeSettings 없음 = 모두 보냄, activeStreaming 없음 = 영상 안 보냄).
 RECEIVER_ACTIVE_SETTINGS = {}      # {관제 이벤트 이름(RECEIVER_EVENT_NAMES 값): bool} false면 그 이벤트는 현장 알람만 끔(receiver_alarm_off)
 RECEIVER_ACTIVE_STREAMING = None   # bool: 이벤트 영상을 관제로 보내는지
 
@@ -222,14 +219,14 @@ def load_system_config():
         # 새 관제 receiver API. receiver.enabled를 켜고 crane_id, cctv_ids를 넣어야 전송합니다.
         "crane_id": "",
         "cctv_server_id": "1",
-        "receiver": {"enabled": False, "cctv_ids": [], "base_url": RECEIVER_SITES["hjit"][1]},
+        "receiver": {"enabled": False, "cctv_ids": [], "base_url": RECEIVER_DEFAULT_URL},
         "health_check": {"interval_sec": 60, "verify_tls": True},
         "event_api": {"verify_tls": True},
         "video_api": {"verify_tls": True, "timeout_sec": 60},
         # timeout_sec: 업로드가 느린 현장(4호기 11/27, 1080p 한 장 12~15초)에서 15초면 화면이 복잡한 카메라 사진이 잘려 20초로 둡니다.
         "roi_snapshot": {"interval_sec": 3600, "verify_tls": True, "timeout_sec": 20},
         # PCTC 인터페이스 서버의 크레인 PLC·CPS 최신 값(문서: http://<단말>:24000/docs). PCTC 단말마다 이 서버가 docker로
-        # 같이 떠 있어(포트 24000) 자기 자신에게 묻습니다. receiver.site가 pctc일 때만 받습니다.
+        # 같이 떠 있어(포트 24000) 자기 자신에게 묻습니다.
         # use_for_events: 받은 값을 판정에 씁니다(YT 헤드압착·위험구역 사람
         #   진입의 대상 YT = 트롤리 위치, 갠트리 이동 중(gantry_cmd)에는 콘 판정을 쉬고 처음부터). CPS 차선은 로그에만 남깁니다.
         #   실제 값의 뜻을 확인할 때까지 꺼 둡니다(꺼지면 로그만, 판정은 영상만).
@@ -1017,12 +1014,6 @@ def create_mosaic_image(images, screen_w=SCREEN_WIDTH, screen_h=SCREEN_HEIGHT):
 # ==========================================
 # [5] API 통신 및 이미지 저장
 # ==========================================
-def receiver_site():
-    """관제 사이트(hjit·pctc). 마법사가 receiver.site에 적고, 아직 없으면(예전 설정) 주소로 짐작합니다."""
-    site = str(SYS_CFG["receiver"].get("site") or "").strip().lower()
-    if site in RECEIVER_SITES:
-        return site
-    return "pctc" if "/pctc" in str(SYS_CFG["receiver"]["base_url"] or "") else "hjit"
 
 
 def receiver_url(config_key):
@@ -1563,14 +1554,14 @@ def _cps_alarm_worker(cfg, key, frame, tag, hud, record):
 
 
 def send_cps_alarm(event_name, event_id):
-    """PCTC이고 cps_alarm.host와 이 이벤트의 음성 파일이 있으면 별도 스레드로 CPS 단말에 알람을 보냅니다(판정을 붙잡지 않음).
+    """cps_alarm.host와 이 이벤트의 음성 파일이 있으면 별도 스레드로 CPS 단말에 알람을 보냅니다(판정을 붙잡지 않음).
     보내기 시작했으면 True."""
     cfg = SYS_CFG["cps_alarm"]
     host = str(cfg.get("host") or "").strip()
     alarm = str((cfg.get("sounds") or {}).get(event_name) or "").strip()
     record = {"event_id": event_id, "event_name": event_name, "cps": f"{host}:{cfg['port']}", "alarm": alarm}
-    if not host or not alarm or receiver_site() != "pctc":
-        reason = "not_pctc" if receiver_site() != "pctc" else "no_host" if not host else "no_sound_for_event"
+    if not host or not alarm:
+        reason = "no_host" if not host else "no_sound_for_event"
         append_event_audit_record(record, stage="cps_alarm", status="skipped", extra={"reason": reason})
         return False
     key = (host, alarm)
@@ -2427,10 +2418,8 @@ class VideoRecorder:
         if not isinstance(meta, dict) or not meta.get("event_id"):
             return
         event_id = str(meta["event_id"])
-        send_video = (RECEIVER_ACTIVE_STREAMING if RECEIVER_ACTIVE_STREAMING is not None
-                      else RECEIVER_SEND_VIDEO.get(receiver_site(), True))
-        if not send_video:
-            why = "관제 activeStreaming false" if RECEIVER_ACTIVE_STREAMING is False else f"{receiver_site().upper()} 기본값"
+        if RECEIVER_ACTIVE_STREAMING is not True:
+            why = "관제 activeStreaming false" if RECEIVER_ACTIVE_STREAMING is False else "관제 activeStreaming 아직 없음"
             logger.info(f"[VIDEO API] 영상을 관제로 보내지 않습니다({why}, 사진만). 단말에 남김: {fpath} event_id={event_id}")
             return
         rect = meta.get("rectify")
@@ -6959,18 +6948,11 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
                     url = batch[local_idx]
                     ip = extract_ip(url)
 
-                    print(f"[{ip}] 3.콘 미제거 출차 4.YT 헤드압착 5.YT 위험구역 사람 진입 6.해측 추락 방지 "
-                          f"7.작업중 트럭출발 감지")
-                    evts = guarded_input(f"[{ip}] 이벤트 선택 (예: 1,3): ")
-                    events = []
-
+                    menu = list(WIZARD_EVENT_MENU.items())
+                    print(f"[{ip}] " + " ".join(f"{n}.{label}" for n, (_, label) in enumerate(menu, 1)))
+                    evts = guarded_input(f"[{ip}] 이벤트 선택 (예: 1,2): ")
                     selected_events = {s.strip() for s in evts.split(',') if s.strip()}
-
-                    if '3' in selected_events: events.append(CONE_NG_EVENT)
-                    if '4' in selected_events: events.append(YT_HEAD_CRUSH_EVENT)
-                    if '5' in selected_events: events.append(YT_ZONE_PERSON_EVENT)
-                    if '6' in selected_events: events.append(SEASIDE_PERSON_EVENT)
-                    if '7' in selected_events: events.append(EARLY_DEPART_EVENT)
+                    events = [name for n, (name, _) in enumerate(menu, 1) if str(n) in selected_events]
 
                     roi_p = []
 
@@ -7032,6 +7014,11 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
 
 # 카메라 여러 대를 한 묶음(크레인 하나)으로 판정하는 이벤트: {이벤트: (마법사 표시 이름, 묶음 영상 칸 수)}.
 # 묶음은 event_config.<이벤트>.groups {"묶음 이름": [카메라 키(IP), ...]}에 저장합니다. 다른 이벤트는 카메라마다 판정합니다.
+# 마법사 이벤트 메뉴(번호 = 순서): {이벤트: 표시 이름}. 안전모·조끼 카메라 묶음은 system_config.json
+# event_config.no_helmet.groups(PpeGroup)에 손으로 적습니다.
+WIZARD_EVENT_MENU = {CONE_NG_EVENT: "콘 미제거 출차", YT_HEAD_CRUSH_EVENT: "YT 헤드압착", YT_ZONE_PERSON_EVENT: "YT 위험구역 사람 진입",
+                     SEASIDE_PERSON_EVENT: "해측 추락 방지", EARLY_DEPART_EVENT: "작업중 트럭출발 감지",
+                     NO_HELMET_EVENT: "안전모 미착용", NO_VEST_EVENT: "안전조끼 미착용"}
 GROUP_EVENTS = {CONE_NG_EVENT: ("콘 미제거 출차", 4), SEASIDE_PERSON_EVENT: ("해측 추락 방지", 4),
                 EARLY_DEPART_EVENT: ("작업중 트럭출발 감지", 4)}
 
@@ -7049,34 +7036,30 @@ def save_event_groups(event_name, groups):
         logger.error(f"system_config.json에 묶음 저장 실패({event_name}): {e}")
 
 
-def wizard_receiver_site():
-    """마법사 첫 단계: 관제 사이트(HJIT·PCTC)와 receiver 주소를 정해 실행 중 설정(SYS_CFG)과 system_config.json에 씁니다.
-    주소 기본값은 사이트가 그대로면 지금 주소(현장에서 바꾼 주소를 지키려고), 바뀌면 RECEIVER_SITES의 주소입니다."""
-    current, sites = receiver_site(), list(RECEIVER_SITES)
-    print("\n[관제 사이트] " + "  ".join(f"{n}) {RECEIVER_SITES[s][0]}" for n, s in enumerate(sites, 1)))
+
+
+def wizard_receiver_url():
+    """마법사 첫 단계: PCTC 관제 receiver 주소를 정해 실행 중 설정(SYS_CFG)과 system_config.json에 씁니다.
+    기본값은 지금 주소(현장에서 바꾼 주소를 지키려고)이고, 예전 설정에 남은 현장 고르기 값(receiver.site)은 지웁니다."""
+    default_url = str(SYS_CFG["receiver"]["base_url"] or "").strip() or RECEIVER_DEFAULT_URL
     while True:
-        ans = guarded_input(f">> 관제 사이트 번호 [엔터={RECEIVER_SITES[current][0]}]: ").strip()
-        if not ans or (ans.isdigit() and 1 <= int(ans) <= len(sites)):
-            site = sites[int(ans) - 1] if ans else current
-            break
-        print(f"   1~{len(sites)} 중에서 고르세요.")
-    base = str(SYS_CFG["receiver"]["base_url"] or "").strip()
-    default_url = base if site == current and base else RECEIVER_SITES[site][1]
-    while True:
-        url = guarded_input(f">> {RECEIVER_SITES[site][0]} 관제 주소 [엔터={default_url}]: ").strip() or default_url
+        url = guarded_input(f">> PCTC 관제 주소 [엔터={default_url}]: ").strip() or default_url
         if url.startswith(("http://", "https://")):
             break
         print("   http:// 또는 https://로 시작하는 주소를 넣으세요.")
-    SYS_CFG["receiver"].update(site=site, base_url=url)
+    SYS_CFG["receiver"]["base_url"] = url
+    SYS_CFG["receiver"].pop("site", None)
     try:
         with open(CONFIG_COMMON_FILE, 'r', encoding='utf-8') as f:
             cfg = json.load(f)
-        cfg.setdefault("receiver", {}).update(site=site, base_url=url)
+        receiver = cfg.setdefault("receiver", {})
+        receiver["base_url"] = url
+        receiver.pop("site", None)
         with open(CONFIG_COMMON_FILE, 'w', encoding='utf-8') as f:
             json.dump(cfg, f, indent=4, ensure_ascii=False)
     except Exception as e:
-        logger.error(f"system_config.json에 관제 사이트 저장 실패: {e}")
-    logger.info(f"[RECEIVER] site={site} base_url={url}" + (" (PLC·CPS 정보도 받음)" if site == "pctc" else ""))
+        logger.error(f"system_config.json에 관제 주소 저장 실패: {e}")
+    logger.info(f"[RECEIVER] base_url={url}")
 
 
 def run_wizard_groups(rtsp_list, configs):
@@ -8917,7 +8900,7 @@ def plc_cps_ingest(data, now):
 
 def plc_cps_now(now=None):
     """판정에 쓸 PLC·CPS 값 {"plc": 값 dict 또는 None, "lane": CPS 차선 또는 None, "why": {"plc"·"lane": 못 쓰는 이유}}.
-    None이면 그 값 없이 지금까지처럼 영상만으로 판정합니다. 못 쓰는 경우: plc_cps.use_for_events 꺼짐(HJIT는 값 자체가 없음),
+    None이면 그 값 없이 지금까지처럼 영상만으로 판정합니다. 못 쓰는 경우: plc_cps.use_for_events 꺼짐,
     앱을 켠 뒤 시각(plc_update_at·lane_updated_at)이 한 번도 안 바뀜(서버에 남은 시험 값·옛 값), stale_sec 넘게 안 바뀜(끊김),
     값 이상(plc_cps_problem)."""
     cfg, latest = SYS_CFG["plc_cps"], PLC_CPS_LATEST
@@ -9457,7 +9440,7 @@ def main():
             logger.info("기존 설정을 무시하고 터미널 마법사를 실행합니다.")
             run_wizard = True
     if run_wizard:
-        wizard_receiver_site()
+        wizard_receiver_url()
         camera_configs = run_wizard_batch_mode(rtsp_list, camera_configs)
         try:
             with open(config_file, 'w', encoding='utf-8') as f:
@@ -9560,9 +9543,9 @@ def main():
     software_version = "v1.1.0"
 
     log_disk_health([("event_root", EVENT_ROOT_DIR), ("log_dir", LOG_DIR)])
-    logger.info(f"[RECEIVER] site={receiver_site()} enabled={receiver_send_enabled()} craneId={crane_id} "
+    logger.info(f"[RECEIVER] enabled={receiver_send_enabled()} craneId={crane_id} "
                 f"cctvIds={SYS_CFG['receiver']['cctv_ids']}")
-    plc_cps = PlcCpsPoller(SYS_CFG["plc_cps"]) if receiver_site() == "pctc" else None
+    plc_cps = PlcCpsPoller(SYS_CFG["plc_cps"])
     health_daemon = HealthCheckDaemon(
         crane_id,
         version=software_version,
