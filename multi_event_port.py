@@ -2650,6 +2650,12 @@ CONE_NG_DEFAULTS = dict(
     line_up_max_frac=0.08, # ... has travelled this far (154 px at 1920; lining-up moves seen: 30-90 px).
     stop_sec=0.5,          # A stop (shift changing < stop_frac of W over stop_sec) before either is the driver
     stop_frac=0.003,       # lining up under the crane: re-anchor there, not a departure
+    landed_jump_frac=0.12, # landed and not leaving yet: a box whose left / right / top edge jumped this far (fraction of
+                           # frame w / h) from the previous sample is another object (a whole-row box, the spreader, a truck
+                           # in the near lane), not ours moving: ignored like an occlusion. 12/04 2호기 replay: 21 of 27 cone
+                           # NGs on a container that never left came from such boxes (1-10 in a row, jumps 0.25-0.65); real
+                           # departures moved <= 0.08 per sample before the departure was decided. Cost: a burst of 2-3+
+                           # such boxes while the truck is really pulling away loses that departure (session resets)
     cone_window_sec=2.0,   # ARMED banner: cones seen this recently ...
     cone_min_hits=3,       # ... on at least this many camera samples
     cone_min_strong=2,     # ... of which at least this many at cone_strong_conf or more
@@ -2716,7 +2722,7 @@ class ConeCameraState:
             return None, None
         if self.box is not None:
             i, c = max(good, key=lambda ic: calculate_iou(ic[1]['xyxy'], self.box))
-            if calculate_iou(c['xyxy'], self.box) > 0.3:
+            if calculate_iou(c['xyxy'], self.box) > 0.3 and not self._jumped(c['xyxy'], w, h):
                 return i, c
             if self.anchor is not None:
                 # Landed: stay on that container. Another big box (a truck passing in the near lane)
@@ -2818,6 +2824,14 @@ class ConeCameraState:
             self.shift_hist.clear()
             self.repositions += 1
             self.rest_t = t
+
+    def _jumped(self, box, w, h):
+        """Landed and not leaving yet: an edge that jumped far from the previous box means the box is another object,
+        not ours moving (a truck pulling away moves a little per sample)."""
+        if self.anchor is None or self.departed_t is not None:
+            return False
+        j, b = self.cfg['landed_jump_frac'], self.box
+        return abs(box[0] - b[0]) > j * w or abs(box[2] - b[2]) > j * w or abs(box[1] - b[1]) > j * h
 
     def _stopped(self, t, shift, w):
         past = [p for p in self.shift_hist if p[0] <= t - self.cfg['stop_sec']]
