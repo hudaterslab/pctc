@@ -6719,6 +6719,7 @@ class NoVestDetector(NoHelmetDetector):
         boxes = kwargs.get('vest_boxes')
         self._vests = [[float(v) for v in b[:5]] for b in (boxes if boxes is not None else []) if int(b[5]) == self.VEST_ID]
         self._windows = [[float(v) for v in w] for w in (kwargs.get('vest_windows') or [])]
+        self._vest_fresh = bool(kwargs.get('vest_fresh', True))
         # 안전모 모델이 이번 프레임에 찾은 머리(안전모·맨머리 모두). 이 카메라에 안전모 이벤트가 없으면 None(머리 확인 안 함).
         heads = kwargs.get('head_boxes')
         self._head_boxes = None if heads is None else [[float(v) for v in b[:4]] for b in heads]
@@ -6761,6 +6762,10 @@ class NoVestDetector(NoHelmetDetector):
             color = self.vest_color_ratio(*self._color_view(box), self.color_hsv)
         if color is not None and color >= self.color_min_ratio:
             return self._seen_worn(p_tid)   # 몸통이 형광 조끼 색: 입음
+        if not self._vest_fresh:
+            # 조끼 모델을 안 돌린 프레임: 조끼 상자가 최대 vest_infer_interval_sec 전 것이라 걷는 사람은 상자 밖에 남음. 판정 안 함
+            # (12/04 2호기 09:40 카메라 3, 09:41 카메라 5: 조끼를 찾고도 초당 61~65픽셀로 걷는 사람과 못 맞춰 미착용으로 나감)
+            return None
         # 조끼 모델 크롭이 이 사람 몸통(위 10~80%)을 덮지 않았으면 판정 안 함. 색이 모자란 것만으로는 미착용으로 보지 않습니다
         # (12/04: 밤에는 조끼 채도가 낮아 색 기준에 못 미침. 2호기 12/03~04 조끼 알람 160건의 몸통 색 비율 중앙 0.01).
         if not any(wx1 <= px1 and wy1 <= py1 + 0.1 * ph and px2 <= wx2 and py1 + 0.8 * ph <= wy2
@@ -7967,6 +7972,8 @@ class Camera:
         self.last_vest_res = None      # 조끼 카메라: 조끼 모델 검출(fr 좌표)과 그 크롭 자리, 마지막으로 돌린 시각
         self.last_vest_windows = []
         self._vest_infer_t = None
+        self.last_vest_fresh = False     # 이번 프레임에 조끼 모델을 돌렸는지
+        self.logic_source_frame = None   # 지금 판정하는 프레임과 짝인 원본 화면(색 판정용)
 
         # 영상 수신기는 이벤트들의 수신 이름표(stream_spec)를 모아 카메라마다 하나 만듭니다(_reader_spec).
         # 추론용 프레임은 이 카메라 모델 중 가장 큰 입력 크기 안으로 줄이고, 원본 프레임도 함께 받습니다.
@@ -8461,7 +8468,7 @@ class Camera:
                     'topdown_tracks': t_topdown,
                     'helmet_tracks': t_helmet if len(t_helmet) else np.empty((0, 7)),
                     'vehicle_boxes': self.last_vehicle_res if self.last_vehicle_res is not None else np.empty((0, 6)),
-                    'camera_key': self.camera_key, 'source_frame': self.reader.source_frame,
+                    'camera_key': self.camera_key, 'source_frame': self.logic_source_frame,
                 }
             elif ename == NO_VEST_EVENT:
                 # 안전조끼: 안전모와 같은 한진 사람 추적, 조끼 모델 검출(추적 안 함)과 그 크롭 자리, 차량 상자를 받습니다.
@@ -8470,10 +8477,11 @@ class Camera:
                     'topdown_tracks': t_topdown,
                     'vest_boxes': self.last_vest_res if self.last_vest_res is not None else np.empty((0, 6)),
                     'vest_windows': self.last_vest_windows,
+                    'vest_fresh': self.last_vest_fresh,   # 이번 프레임에 조끼 모델을 돌렸는지(안 돌린 프레임은 미착용을 세지 않음)
                     # 안전모 모델 검출(머리가 보인 사람만 조끼 판정). 이 카메라에 안전모 이벤트가 없으면 None
                     'head_boxes': self.last_helmet_res if NO_HELMET_EVENT in self.events else None,
                     'vehicle_boxes': self.last_vehicle_res if self.last_vehicle_res is not None else np.empty((0, 6)),
-                    'camera_key': self.camera_key, 'source_frame': self.reader.source_frame,
+                    'camera_key': self.camera_key, 'source_frame': self.logic_source_frame,
                 }
 
             try:
@@ -9684,6 +9692,8 @@ def main():
         d_main_res = np.empty((0, 6))
         d_topdown = None
         h, w = fr.shape[:2]
+        # 안전모·조끼 판정이 쓸 값: 이 프레임과 짝인 원본 화면, 이번 프레임에 조끼 모델을 돌렸는지(아래에서 돌리면 True)
+        cam.logic_source_frame, cam.last_vest_fresh = source_fr, False
         if any(name in cam.events for name in PERSON_TOPDOWN_EVENTS):
             # YT 양하 감시 중이 아닌 동안은 초당 idle_infer_fps장만 추론하고,
             # 그 사이 프레임은 직전 검출을 다시 씁니다(Camera.backreach_inference_due).
@@ -9706,7 +9716,7 @@ def main():
                     cam.last_helmet_res = helmet_on_person_crops(helmet, fr, source_fr, cam.last_topdown_res) \
                         if helmet is not None else None
                 if NO_VEST_EVENT in cam.events:
-                    # 조끼는 천천히 바뀌어 vest_infer_interval_sec마다만 돌리고 그 사이는 직전 결과를 씁니다(사람 몸 가운데 크롭).
+                    # 조끼는 천천히 바뀌어 vest_infer_interval_sec마다만 돌리고 그 사이 프레임은 미착용을 세지 않습니다(사람 몸 가운데 크롭).
                     vest, h = event_models.get(VEST_MODEL), cam.handlers.get(NO_VEST_EVENT)
                     interval = float(h.config.get("vest_infer_interval_sec", 0.5)) if h is not None else 0.5
                     now_m = time.monotonic()
@@ -9717,6 +9727,7 @@ def main():
                         cam.last_vest_res = helmet_on_person_crops(vest, fr, source_fr, cam.last_topdown_res,
                                                                    center_frac=0.4, windows=wins)
                         cam.last_vest_windows, cam._vest_infer_t = wins, now_m
+                        cam.last_vest_fresh = True
             d_topdown = cam.last_topdown_res
         return d_main_res, d_topdown
 
