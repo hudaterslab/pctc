@@ -243,6 +243,10 @@ def load_system_config():
                       "sounds": {"yt_zone_person": "01_hds_person_zone.wav", "yt_head_crush": "02_yt_head_crush.wav",
                                  "cone_ng": "03_cone_departure.wav", "seaside_person": "04_seaside_fall.wav",
                                  "early_depart": ""}},
+        # 현장 스피커 방송 시간대 [시작, 끝](단말 시각 KST). 시작 시각부터 끝 시각 직전까지만 방송하고, 시작이 끝보다 늦으면
+        # 자정을 넘깁니다. 시간대 밖에 난 이벤트는 방송만 안 합니다(판정·저장·관제 전송은 그대로). 비우면([]) 항상 방송합니다.
+        # 카메라의 speaker_enable이 꺼져 있으면 시간대와 상관없이 방송하지 않습니다(12/04, cron speaker_hours.py를 대신함).
+        "site_sound_hours": ["06:00", "18:00"],
         "system_performance": {
             "target_fps": 10.0,
             "dynamic_cpu_adjust_enabled": False,
@@ -1438,6 +1442,22 @@ def _site_sound_worker(speaker):
         _site_sound_play(speaker, sound, tag, record)
 
 
+def site_sound_off_hours(when):
+    """when(datetime, KST)이 현장 스피커 방송 시간대(SYS_CFG site_sound_hours) 밖이면 True.
+    값이 비어 있으면 항상 방송(False)이고, 잘못 적은 값은 경고하고 항상 방송합니다."""
+    hours = SYS_CFG.get("site_sound_hours")
+    if not hours:
+        return False
+    try:
+        start, end = (_clock_minutes(text) for text in hours)
+    except (TypeError, ValueError) as error:
+        logger.warning(f'[SITE SOUND] site_sound_hours 값 {hours!r}을 읽지 못해 항상 방송합니다(["06:00", "18:00"]처럼 적으세요): {error}')
+        return False
+    minute = when.hour * 60 + when.minute
+    inside = start <= minute < end if start <= end else minute >= start or minute < end
+    return not inside
+
+
 def play_site_sound(cctv_id, event_id, event_name=None):
     """이 카메라에 현장 스피커 방송이 설정돼 있으면(ip_speaker·sound) 별도 스레드로 음성을 냅니다(부른 쪽을 붙잡지 않음).
     판정 순간(Camera 이벤트 처리)에 부릅니다.
@@ -1448,6 +1468,11 @@ def play_site_sound(cctv_id, event_id, event_name=None):
     record = {"event_id": event_id, "cctv_id": cctv_id}
     if not conf:
         append_event_audit_record(record, stage="site_sound", status="skipped", extra={"reason": "not_configured"})
+        return False
+    if site_sound_off_hours(now_kst()):
+        logger.info(f"[SITE SOUND] 방송 시간대({'~'.join(map(str, SYS_CFG['site_sound_hours']))}) 밖이라 방송하지 않습니다. "
+                    f"event_id={event_id} cam={cctv_id}")
+        append_event_audit_record(record, stage="site_sound", status="skipped", extra={"reason": "off_hours"})
         return False
     speaker, sound = conf
     sound = (SITE_SOUND_EVENT_BY_CAM.get(str(cctv_id)) or {}).get(event_name, sound)
@@ -6694,6 +6719,9 @@ class NoVestDetector(NoHelmetDetector):
         boxes = kwargs.get('vest_boxes')
         self._vests = [[float(v) for v in b[:5]] for b in (boxes if boxes is not None else []) if int(b[5]) == self.VEST_ID]
         self._windows = [[float(v) for v in w] for w in (kwargs.get('vest_windows') or [])]
+        # 안전모 모델이 이번 프레임에 찾은 머리(안전모·맨머리 모두). 이 카메라에 안전모 이벤트가 없으면 None(머리 확인 안 함).
+        heads = kwargs.get('head_boxes')
+        self._head_boxes = None if heads is None else [[float(v) for v in b[:4]] for b in heads]
         if self.worn_memory_sec > 0:
             tracks = kwargs.get('topdown_tracks')
             ps = [p for p in (tracks if tracks is not None else []) if int(p[6]) == self.PERSON_ID]
@@ -6733,9 +6761,11 @@ class NoVestDetector(NoHelmetDetector):
             color = self.vest_color_ratio(*self._color_view(box), self.color_hsv)
         if color is not None and color >= self.color_min_ratio:
             return self._seen_worn(p_tid)   # 몸통이 형광 조끼 색: 입음
-        if color is None and not any(wx1 <= px1 and wy1 <= py1 and px2 <= wx2 and py2 <= wy2
-                                     for wx1, wy1, wx2, wy2 in self._windows):
-            return None   # 몸이 작아 색으로 못 보고 조끼 모델 크롭도 이 사람을 다 덮지 않음: 판정 안 함
+        # 조끼 모델 크롭이 이 사람 몸통(위 10~80%)을 덮지 않았으면 판정 안 함. 색이 모자란 것만으로는 미착용으로 보지 않습니다
+        # (12/04: 밤에는 조끼 채도가 낮아 색 기준에 못 미침. 2호기 12/03~04 조끼 알람 160건의 몸통 색 비율 중앙 0.01).
+        if not any(wx1 <= px1 and wy1 <= py1 + 0.1 * ph and px2 <= wx2 and py1 + 0.8 * ph <= wy2
+                   for wx1, wy1, wx2, wy2 in self._windows):
+            return None
         for vx1, vy1, vx2, vy2, _ in self._vests:
             vcx, vcy = (vx1 + vx2) / 2, (vy1 + vy2) / 2
             if not (px1 <= vcx <= px2 and py1 + 0.1 * ph <= vcy <= py1 + 0.8 * ph):
@@ -6743,6 +6773,10 @@ class NoVestDetector(NoHelmetDetector):
             inter = max(0.0, min(vx2, px2) - max(vx1, px1)) * max(0.0, min(vy2, py2) - max(vy1, py1))
             if inter / max(1.0, (vx2 - vx1) * (vy2 - vy1)) >= self.vest_min_ioa:
                 return self._seen_worn(p_tid)   # 조끼 입음
+        if self._head_boxes is not None and self._head_on_person(self._head_boxes, box)[1] < 0.5:
+            # 안전모 모델이 이 사람 머리를 못 봄: 하반신만 잡힌 상자·머리가 가려진 사람은 판정 안 함
+            # (12/04: 샤시 아래 다리만 잡힌 상자가 조끼 미착용으로 나감. 높이/폭이 1.0~2.7이라 min_box_hw_ratio로는 못 거름)
+            return None
         if self._remembered_worn(p_tid):
             return None   # 조끼는 못 봤지만 이 번호는 조금 전 입은 것을 봄
         if not self._in_roi(((px1 + px2) / 2, (py1 + py2) / 2)):
@@ -8436,6 +8470,8 @@ class Camera:
                     'topdown_tracks': t_topdown,
                     'vest_boxes': self.last_vest_res if self.last_vest_res is not None else np.empty((0, 6)),
                     'vest_windows': self.last_vest_windows,
+                    # 안전모 모델 검출(머리가 보인 사람만 조끼 판정). 이 카메라에 안전모 이벤트가 없으면 None
+                    'head_boxes': self.last_helmet_res if NO_HELMET_EVENT in self.events else None,
                     'vehicle_boxes': self.last_vehicle_res if self.last_vehicle_res is not None else np.empty((0, 6)),
                     'camera_key': self.camera_key, 'source_frame': self.reader.source_frame,
                 }
