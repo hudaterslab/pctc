@@ -352,6 +352,10 @@ def load_system_config():
                       "sounds": {"yt_zone_person": "01_hds_person_zone.wav", "yt_head_crush": "02_yt_head_crush.wav",
                                  "cone_ng": "03_cone_departure.wav", "seaside_person": "04_seaside_fall.wav",
                                  "early_depart": ""}},
+        # 현장 스피커 방송 시간대 [시작, 끝](단말 시각 KST). 시작 시각부터 끝 시각 직전까지만 방송하고, 시작이 끝보다 늦으면
+        # 자정을 넘깁니다. 시간대 밖에 난 이벤트는 방송만 안 합니다(판정·저장·관제 전송은 그대로). 비우면([]) 항상 방송합니다.
+        # 카메라의 speaker_enable이 꺼져 있으면 시간대와 상관없이 방송하지 않습니다(12/04, cron speaker_hours.py를 대신함).
+        "site_sound_hours": ["06:00", "18:00"],
         "system_performance": {
             "target_fps": 10.0,
             "dynamic_cpu_adjust_enabled": False,
@@ -1746,6 +1750,22 @@ def _site_sound_worker(speaker):
         _site_sound_play(speaker, sound, tag, record)
 
 
+def site_sound_off_hours(when):
+    """when(datetime, KST)이 현장 스피커 방송 시간대(SYS_CFG site_sound_hours) 밖이면 True.
+    값이 비어 있으면 항상 방송(False)이고, 잘못 적은 값은 경고하고 항상 방송합니다."""
+    hours = SYS_CFG.get("site_sound_hours")
+    if not hours:
+        return False
+    try:
+        start, end = (_clock_minutes(text) for text in hours)
+    except (TypeError, ValueError) as error:
+        logger.warning(f'[SITE SOUND] site_sound_hours 값 {hours!r}을 읽지 못해 항상 방송합니다(["06:00", "18:00"]처럼 적으세요): {error}')
+        return False
+    minute = when.hour * 60 + when.minute
+    inside = start <= minute < end if start <= end else minute >= start or minute < end
+    return not inside
+
+
 def play_site_sound(cctv_id, event_id, event_name=None):
     """이 카메라에 현장 스피커 방송이 설정돼 있으면(ip_speaker·sound) 별도 스레드로 음성을 냅니다(부른 쪽을 붙잡지 않음).
     콘 NG·해측·헤드압착은 판정 순간(Camera 이벤트 처리), 과속은 사진이 관제로 전송됐을 때(_send_event_image_task) 부릅니다.
@@ -1756,6 +1776,11 @@ def play_site_sound(cctv_id, event_id, event_name=None):
     record = {"event_id": event_id, "cctv_id": cctv_id}
     if not conf:
         append_event_audit_record(record, stage="site_sound", status="skipped", extra={"reason": "not_configured"})
+        return False
+    if site_sound_off_hours(now_kst()):
+        logger.info(f"[SITE SOUND] 방송 시간대({'~'.join(map(str, SYS_CFG['site_sound_hours']))}) 밖이라 방송하지 않습니다. "
+                    f"event_id={event_id} cam={cctv_id}")
+        append_event_audit_record(record, stage="site_sound", status="skipped", extra={"reason": "off_hours"})
         return False
     speaker, sound = conf
     sound = (SITE_SOUND_EVENT_BY_CAM.get(str(cctv_id)) or {}).get(event_name, sound)
