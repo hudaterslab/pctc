@@ -8636,6 +8636,9 @@ class NoVestDetector(NoHelmetDetector):
         boxes = kwargs.get('vest_boxes')
         self._vests = [[float(v) for v in b[:5]] for b in (boxes if boxes is not None else []) if int(b[5]) == self.VEST_ID]
         self._windows = [[float(v) for v in w] for w in (kwargs.get('vest_windows') or [])]
+        # 안전모 모델이 이번 프레임에 찾은 머리(안전모·맨머리 모두). 이 카메라에 안전모 이벤트가 없으면 None(머리 확인 안 함).
+        heads = kwargs.get('head_boxes')
+        self._head_boxes = None if heads is None else [[float(v) for v in b[:4]] for b in heads]
         if self.worn_memory_sec > 0:
             tracks = kwargs.get('topdown_tracks')
             ps = [p for p in (tracks if tracks is not None else []) if int(p[6]) == self.PERSON_ID]
@@ -8675,9 +8678,11 @@ class NoVestDetector(NoHelmetDetector):
             color = self.vest_color_ratio(*self._color_view(box), self.color_hsv)
         if color is not None and color >= self.color_min_ratio:
             return self._seen_worn(p_tid)   # 몸통이 형광 조끼 색: 입음
-        if color is None and not any(wx1 <= px1 and wy1 <= py1 and px2 <= wx2 and py2 <= wy2
-                                     for wx1, wy1, wx2, wy2 in self._windows):
-            return None   # 몸이 작아 색으로 못 보고 조끼 모델 크롭도 이 사람을 다 덮지 않음: 판정 안 함
+        # 조끼 모델 크롭이 이 사람 몸통(위 10~80%)을 덮지 않았으면 판정 안 함. 색이 모자란 것만으로는 미착용으로 보지 않습니다
+        # (12/04: 밤에는 조끼 채도가 낮아 색 기준에 못 미침. 2호기 12/03~04 조끼 알람 160건의 몸통 색 비율 중앙 0.01).
+        if not any(wx1 <= px1 and wy1 <= py1 + 0.1 * ph and px2 <= wx2 and py1 + 0.8 * ph <= wy2
+                   for wx1, wy1, wx2, wy2 in self._windows):
+            return None
         for vx1, vy1, vx2, vy2, _ in self._vests:
             vcx, vcy = (vx1 + vx2) / 2, (vy1 + vy2) / 2
             if not (px1 <= vcx <= px2 and py1 + 0.1 * ph <= vcy <= py1 + 0.8 * ph):
@@ -8685,6 +8690,10 @@ class NoVestDetector(NoHelmetDetector):
             inter = max(0.0, min(vx2, px2) - max(vx1, px1)) * max(0.0, min(vy2, py2) - max(vy1, py1))
             if inter / max(1.0, (vx2 - vx1) * (vy2 - vy1)) >= self.vest_min_ioa:
                 return self._seen_worn(p_tid)   # 조끼 입음
+        if self._head_boxes is not None and self._head_on_person(self._head_boxes, box)[1] < 0.5:
+            # 안전모 모델이 이 사람 머리를 못 봄: 하반신만 잡힌 상자·머리가 가려진 사람은 판정 안 함
+            # (12/04: 샤시 아래 다리만 잡힌 상자가 조끼 미착용으로 나감. 높이/폭이 1.0~2.7이라 min_box_hw_ratio로는 못 거름)
+            return None
         if self._remembered_worn(p_tid):
             return None   # 조끼는 못 봤지만 이 번호는 조금 전 입은 것을 봄
         if not self._in_roi(((px1 + px2) / 2, (py1 + py2) / 2)):
@@ -12962,6 +12971,8 @@ class Camera:
                     'topdown_tracks': t_topdown,
                     'vest_boxes': self.last_vest_res if self.last_vest_res is not None else np.empty((0, 6)),
                     'vest_windows': self.last_vest_windows,
+                    # 안전모 모델 검출(머리가 보인 사람만 조끼 판정). 이 카메라에 안전모 이벤트가 없으면 None
+                    'head_boxes': self.last_helmet_res if NO_HELMET_EVENT in self.events else None,
                     'vehicle_boxes': self.last_vehicle_res if self.last_vehicle_res is not None else np.empty((0, 6)),
                     'camera_key': self.camera_key, 'source_frame': self.reader.source_frame,
                 }
