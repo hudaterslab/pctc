@@ -4737,6 +4737,10 @@ YT_DEFAULT_CONFIG = {
     "cross_offset_ratio": 0.5,
     # 하락 예측 지점이 적재영역을 벗어난 상태가 이 시간 이상 이어지면 알람합니다(협의안 5초).
     "deviation_hold_sec": 5.0,
+    # 컨테이너 추적 방식에서 헤드압착으로 알람할 이탈 방향(12/07): head(헤드 쪽 끝 넘침), end(헤드를 못 봐 어느 끝인지 모름),
+    # tail(헤드 반대쪽 끝), cross(옆으로 비켜 내림). 기본은 지금처럼 넷 다. 낙하 위치·스프레더 방식은 헤드가 F에 들 때만 세므로
+    # 그와 맞추려면 카메라 설정에 ["head", "end"]를 적습니다(3호기 236: 뒤쪽 끝 넘침 76~84px로 헤드압착 오탐).
+    "crush_directions": ["head", "end", "tail", "cross"],
     # 검출이 이 시간 이하로 끊기면 상태를 유지합니다.
     "lost_grace_sec": 1.0,
     # YT가 이 시간 동안 보이지 않으면 감시를 끝냅니다. 감시 전에는 헤드나 샤시, 감시 중에는 그 자리의 헤드·빈 샤시·컨테이너·스프레더·
@@ -5435,6 +5439,7 @@ class YTDischargeMonitor:
             logger.warning(f"[YT] {name} plc_drop에 {', '.join(missing)} 값이 없어 PLC 낙하 위치 판정을 안 씀(컨테이너 추적으로 판정)")
         if self.config.get("spreader_proxy"):
             logger.info(f"[YT] {name} 스프레더 방식 켬(PLC를 못 쓸 때): {self.config['spreader_proxy']}")
+        self._proxy_off_logged = False   # 스프레더 방식 설정이 화면 방향과 안 맞아 끈 것을 한 번만 남김(_usable_proxy)
         self._lock_prev, self._lock_h, self._lifted = None, None, False
         self._came_down = False    # 마지막 잠김 뒤 안 잠긴 빈 스프레더가 내려온 적 있음(적하 창 조건)
         self._plc_hist = deque()   # (시각, trolley_pos, hoist_pos), t_still_sec 동안
@@ -5525,7 +5530,7 @@ class YTDischargeMonitor:
                 unit.observe(None, ch, t, cfg, self.hint)
             target = yt_plc_target(plc, lane, cfg) if frame_size else None
             drop = self._plc_drop(t, plc, frame_size)
-            proxy = cfg.get("spreader_proxy") if drop is None and target is None and frame_size else None
+            proxy = self._usable_proxy(frame_size) if drop is None and target is None and frame_size else None
             locked = cfg["keep_while_locked"] and plc is not None and plc["spreader_twistLock"] is True
             for unit in self.units:
                 unit.update_arming(t, cfg)
@@ -5559,6 +5564,23 @@ class YTDischargeMonitor:
             self.snapshot = {"timestamp": t, "units": [unit.view(t, cfg) for unit in self.units], "drop": drop,
                              "lane_dir": self.lane_dir}
             return self.snapshot
+
+    def _usable_proxy(self, frame_size):
+        """스프레더 방식 설정(spreader_proxy)을 쓸 수 있으면 그 값, 아니면 None. 설정 기준 화면(ref_w × ref_h)과 지금 화면(가로, 세로)의
+        방향이 다르면 offset_px·높이 값이 맞지 않아 끄고 한 번만 남깁니다(컨테이너 추적으로 판정). 12/07 3호기 236: 12/01 세로 화면
+        (414x736) 보정값이 가로 화면(1280x720)에 남아 offset이 142px로 늘고, 화면 높이만큼 잡힌 스프레더 상자로 낙하 자리가 차선 전체를
+        덮어 화면 위 끝 헤드를 짐 밑으로 보고 헤드압착 오탐 5건(21:37~22:04)을 냈습니다."""
+        proxy = self.config.get("spreader_proxy")
+        if not proxy:
+            return None
+        if (float(proxy["ref_w"]) < float(proxy["ref_h"])) != (frame_size[0] < frame_size[1]):
+            if not self._proxy_off_logged:
+                self._proxy_off_logged = True
+                logger.warning(f"[YT] {self.name} 스프레더 방식 끔: 설정 기준 화면 {proxy['ref_w']}x{proxy['ref_h']}와 지금 화면 "
+                               f"{frame_size[0]}x{frame_size[1]}의 방향(가로·세로)이 달라 낙하 자리가 맞지 않음. 컨테이너 추적으로 판정하고, "
+                               f"지금 화면으로 다시 보정해야 함")
+            return None
+        return proxy
 
     @staticmethod
     def _spreader_drop(unit, spreaders, t, proxy, frame_size, cfg):
@@ -5894,6 +5916,8 @@ class YTHeadCrushDetector(_YTDetectorBase):
             if not unit["armed"] or container is None or not evaluation or not evaluation["deviated"]:
                 continue
             if unit["deviation_sec"] < hold:
+                continue
+            if evaluation["direction"] not in self.config.get("crush_directions", ("head", "end", "tail", "cross")):
                 continue
             alarm = _yt_event_object(container["label"], container["box"], container["score"], container["tid"],
                                      container["class_id"])
