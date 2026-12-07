@@ -304,7 +304,8 @@ def load_system_config():
             # groups: 같은 크레인 카메라 묶음 {"묶음 이름": ["ip", ...]}(마법사가 정함). 카메라별 끝선·위험 구역·색과
             # 제외 구역은 cameras.json 카메라의 event_config.seaside_person에 마법사가 적습니다.
             # person_model: 사람 검출 모델 "HANJIN_V2"(hanjin_cctv_v2, 옆·비스듬한 시점) 또는 "TOPDOWN"(topdown PERSON).
-            SEASIDE_PERSON_EVENT: {"enabled": True, "cooldown_sec": 60, "api_event_type": 14,
+            # 쿨다운 600초(12/07 사용자 결정, 묶음 쿨다운 group_cooldown_sec도 600초).
+            SEASIDE_PERSON_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": 14,
                                    "blur_face": True, "blur_plate": False, "groups": {}, "person_model": "HANJIN_V2"},
             # 안전모 미착용(hai에서 옮김). 관제 이벤트 번호 16 PPE_DETECT(11/30 관제 준비됨, 안전모만 보냄. 그 전에는 None = 단말에만 저장).
             # 사람 머리 쪽(위 40%)에 미착용 머리가 겹친 상태가 min_streak_sec 넘게 이어진 구간을 window_sec 안에서
@@ -6195,11 +6196,17 @@ SEASIDE_DEFAULT_CONFIG = {
     "person_classes": ["PERSON"],     # topdown PERSON(person_model HANJIN_V2면 한진 사람 3종을 이 번호로 바꿔 넣음)
     "person_hold_sec": 1.0,           # 위험 구역 안에 이만큼 머물면 알람 TODO(현장)
     "gap_tolerance_sec": 0.5,         # 검출이 잠깐 끊겨도 머무름을 이어 셈
-    "group_cooldown_sec": 60.0,       # 묶음 쿨다운 TODO(현장)
+    "group_cooldown_sec": 600.0,      # 묶음 쿨다운(12/07 사용자 결정 600초, 카메라별 cooldown_sec도 600초)
     "idle_infer_fps": 3.0,            # 구역 근처에 사람이 없을 때 사람 검출 추론 횟수(초당, 0 = 줄이지 않음)
     "near_ratio": 0.15,               # 위험 구역에서 화면 높이의 이 비율 안에 사람이 보이면 그 카메라는 매 프레임 추론
     "near_hold_sec": 3.0,             # 근처 사람이 사라진 뒤에도 이만큼 매 프레임 추론
     "foot": "bottom",                 # 사람 위치: "bottom" 박스 아래 가운데(비스듬히), "center" 박스 가운데(바로 위에서)
+    # 같은 자리 다시 알람 안 함(12/07): 알람을 낸 상자와 repeat_iou 이상 겹치는 사람은 그 자리에 아무것도 안 보인 채
+    # repeat_forget_sec이 지날 때까지 다시 알람하지 않음. 볼라드가 쿨다운마다 울리던 것(4호기 247 12/04 23번)을 막음.
+    # 볼라드 옆에 오래 서 있는 작업자도 한 번만 울림. repeat_forget_sec 0이면 끔. 4호기 기록 재생: 0.7이면 볼라드는
+    # 0.4와 똑같이 막고(21→2) 245 실제 작업자 알람은 덜 줄어듦(142→137, 0.4는 130).
+    "repeat_iou": 0.7,
+    "repeat_forget_sec": 600.0,
     # 카메라별(마법사, cameras.json): zone_norm 위험 구역, exclude_polys_norm 크레인 구조물 제외 구역(정규화 좌표)
     "zone_norm": None,
     "exclude_polys_norm": [],
@@ -6329,12 +6336,18 @@ class SeaSidePersonDetector(BaseEventDetector):
         self.exclude = [p for p in (c.get("exclude_polys_norm") or []) if len(p) >= 3]
         self.group = None
         self.inside = {}          # 추적 번호 -> {"since", "last"}
+        self.fired = []           # 이미 알람한 자리 [{"box", "last"}](remember, 같은 자리 다시 알람 안 함)
         self.near_until = 0.0     # 이 시각(monotonic)까지 매 프레임 추론(Camera.backreach_inference_due)
         self.overlay = None       # 화면 그리기(Camera.draw, 정규화 좌표)
         self._last_warn = 0.0
 
     def near(self, now):
         return now < self.near_until
+
+    def remember(self, box):
+        """Camera가 이 판정기의 이벤트를 실제로 낸 뒤 부릅니다(쿨다운에 막힌 판정은 기억하지 않음).
+        그 상자 자리는 비어 있은 지 repeat_forget_sec이 지날 때까지 다시 알람하지 않습니다."""
+        self.fired.append({"box": [float(b) for b in box[:4]], "last": time.monotonic(), "logged": False})
 
     def _warn(self, t, text):
         if t - self._last_warn >= 30.0:
@@ -6357,10 +6370,16 @@ class SeaSidePersonDetector(BaseEventDetector):
         contour = zone.astype(np.float32).reshape(-1, 1, 2)
         hold, gap = float(self.config["person_hold_sec"]), float(self.config["gap_tolerance_sec"])
         near_d = float(self.config["near_ratio"])
+        rep_iou, forget = float(self.config["repeat_iou"]), float(self.config["repeat_forget_sec"])
+        self.fired = [s for s in self.fired if t - s["last"] <= forget]
         triggered, frame_copy = [], None
         for person in _yt_parse_tracks(kwargs.get('topdown_tracks')):
             if person.name not in self.config["person_classes"]:
                 continue
+            # 알람한 자리에 뭔가 계속 보이면(깜빡여 추적 번호가 바뀌어도) 기억을 이어 갑니다. 자리 상자는 옮기지 않습니다(걷는 사람을 따라가지 않게).
+            spot = next((s for s in self.fired if calculate_iou(person.box, s["box"]) >= rep_iou), None)
+            if spot is not None:
+                spot["last"] = t
             # 발 위치: 비스듬히 보면 박스 아래 가운데, 바로 위에서 내려다보면(foot "center") 박스 가운데
             u = (person.box[0] + person.box[2]) / 2.0 / w
             v = ((person.box[1] + person.box[3]) / 2.0 if self.foot_center else person.box[3]) / h
@@ -6376,6 +6395,12 @@ class SeaSidePersonDetector(BaseEventDetector):
                 s = self.inside[person.tid] = {"since": t, "last": t}
             s["last"] = t
             if t - s["since"] < hold:
+                continue
+            if spot is not None:
+                if not spot["logged"]:
+                    spot["logged"] = True
+                    logger.info(f"[SEASIDE] cam={cam_key} 사람 tid={person.tid} {[round(b) for b in person.box]}: 이미 알람한 자리 "
+                                f"{[round(b) for b in spot['box']]}라 다시 알람 안 함(비어 있은 지 {forget:g}초 뒤 풀림)")
                 continue
             if frame_copy is None:
                 frame_copy = frame.copy()
@@ -8530,6 +8555,8 @@ class Camera:
                             and not PpeGroup.for_event(ename, self.camera_key, handler.config).claim(self.camera_key, now)):
                         # PPE 묶음 쿨다운: 묶음의 다른 카메라(콘·PPE)가 방금 같은 이벤트를 냈습니다(같은 사람일 수 있음).
                         continue
+                    if ename == SEASIDE_PERSON_EVENT:
+                        handler.remember(ev['bbox'])   # 이 자리는 비워질 때까지 다시 알람 안 함
                     event_ts_dt = now_kst()
                     event_ts = event_ts_dt.isoformat()
                     event_fid = int(ev.get('fid', fid))
