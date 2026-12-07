@@ -28,3 +28,6 @@ __pycache__/
 
 # Local test scripts and baselines (kept on each PC, not committed)
 tests/
+
+# 앱 중복 실행 막는 잠금 파일(단말마다 생김)
+.multi_event_port.lock

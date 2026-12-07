@@ -9692,10 +9692,46 @@ def resolve_gui_mode(cli_gui):
     return ok
 
 
+INSTANCE_LOCK_FILE = os.path.join(PROJECT_ROOT, ".multi_event_port.lock")
+_instance_lock = None   # 잠근 파일을 앱이 끝날 때까지 열어 둡니다(닫히면 잠금이 풀림)
+
+
+def acquire_single_instance_lock():
+    """이 폴더의 앱이 이미 돌고 있으면 그 앱의 PID(글자)를, 아니면 잠근 뒤 None을 돌려줍니다(12/07).
+    같은 앱이 두 개 돌면 NPU 메모리가 넘치고 같은 알람이 두 번 나갑니다(서비스 + 손으로 켠 앱 등).
+    잠금은 폴더마다라 2호기처럼 다른 폴더(~/pctc_ppe)의 두 번째 앱은 막지 않습니다.
+    flock이라 프로세스가 어떻게 끝나든(SIGKILL 포함) OS가 풀어 줍니다. Windows(개발 PC)에는 fcntl이 없어 막지 않습니다."""
+    global _instance_lock
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    f = open(INSTANCE_LOCK_FILE, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.seek(0)
+        other = f.read().strip() or "?"
+        f.close()
+        return other
+    f.truncate(0)
+    f.write(str(os.getpid()))
+    f.flush()
+    _instance_lock = f
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description="Edge AI CCTV Event Detection (DeepX NPU)")
     parser.add_argument('--gui', action='store_true', help="GUI 모드를 활성화하여 모니터에 영상을 렌더링합니다.")
     args = parser.parse_args()
+
+    other_pid = acquire_single_instance_lock()
+    if other_pid:
+        logger.error(f"[SYSTEM STARTUP] 이 폴더({PROJECT_ROOT})의 앱이 이미 돌고 있습니다(PID {other_pid}). 같은 앱이 두 개 돌면 "
+                     f"NPU 메모리가 넘치고 알람이 두 번 나가므로 이번 실행은 끝냅니다. 서비스로 돌고 있으면 "
+                     f"'sudo systemctl stop cctv_port' 뒤 다시 실행하세요.")
+        sys.exit(1)
 
     is_gui_mode = resolve_gui_mode(args.gui)
 
