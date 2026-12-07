@@ -352,6 +352,9 @@ def load_system_config():
                             "vest_min_ioa": 0.5, "vest_infer_interval_sec": 0.5,
                             "vest_color_min_height_ratio": 0.055, "vest_color_min_ratio": 0.15,
                             "vest_color_hsv": [[25, 60, 100, 80], [2, 22, 80, 60]], "color_on_source": True, "min_box_hw_ratio": 1.4,
+                            # 12/07 밤 범위: 4호기 녹화 20·21시 몸통 판독(주황 조끼 30·노랑 조끼 34·검은·회색 우비 23)에서 입은 사람
+                            # 26 → 41, 안 입은 사람 0 → 0. 2호기 관제 사진 밤(입음 121·안 입음 11)에서 42 → 105, 안 입음 0 → 1
+                            "vest_color_hsv_night": [[25, 60, 50, 60], [0, 18, 80, 40]], "night_hours": [17.5, 7.5],
                             "worn_confirm_sec": 1.0, "worn_memory_sec": 60.0, "groups": {}, "group_cooldown_sec": 30.0},
             # PPE 묶음(12/02): groups {"묶음 이름": [카메라 키, ...]}(콘 카메라 + PPE 카메라, 안전모·조끼 같은 묶음을 적음).
             # 묶음 안 한 대가 안전모(또는 조끼) 이벤트를 내면 group_cooldown_sec 동안 묶음의 다른 카메라는 같은 이벤트를 안 냄
@@ -6807,6 +6810,11 @@ class NoVestDetector(NoHelmetDetector):
         self.color_min_h = float(config.get("vest_color_min_height_ratio", 0.0))
         self.color_min_ratio = float(config.get("vest_color_min_ratio", 0.15))
         self.color_hsv = [[float(v) for v in r] for r in config.get("vest_color_hsv", [])]
+        # 밤 색 범위(12/07): 밤에는 투광등 아래 형광색이 덜 진해 낮 범위로는 입은 사람 상당수를 못 봅니다. night_hours [시작, 끝](시,
+        # 소수 = 분, 끝이 시작보다 작으면 자정을 넘김) 동안 vest_color_hsv_night를 씁니다(비우면 밤에도 낮 범위). 화면 밝기·채도로는
+        # 낮밤이 갈리지 않아(투광등·카메라 자동 노출, 12/07 알람 사진 90장) 시각으로 바꿉니다.
+        self.color_hsv_night = [[float(v) for v in r] for r in (config.get("vest_color_hsv_night") or [])]
+        self.night_hours = [float(v) for v in (config.get("night_hours") or [17.5, 7.5])]
         # 착용 기억(12/01): 같은 추적 번호가 worn_confirm_sec 넘게 이어서 입은 것으로 보이면 그 뒤 worn_memory_sec 동안
         # 입은 것으로 둡니다(옆모습·숙인 자세로 조끼가 잠깐 안 보여도 알람 안 냄. 2호기 12-01 밤 오알람 42명 재생: 제안 색 범위만 7명,
         # 기억 1초를 더하면 2명 남음). 다른 사람과 상자가 겹치면 두 번호의 기억을 지웁니다(SimpleTracker가 겹칠 때 번호를
@@ -6814,6 +6822,16 @@ class NoVestDetector(NoHelmetDetector):
         self.worn_confirm_sec = float(config.get("worn_confirm_sec", 1.0))
         self.worn_memory_sec = float(config.get("worn_memory_sec", 0.0))
         self._worn_since, self._worn_until = {}, {}
+
+    def color_ranges(self, now=None):
+        """지금 쓸 몸통 색 범위: night_hours 안이고 밤 범위가 있으면 밤 범위, 아니면 낮 범위(vest_color_hsv)."""
+        if not self.color_hsv_night:
+            return self.color_hsv
+        t = now or datetime.datetime.now()
+        h = t.hour + t.minute / 60.0
+        start, end = self.night_hours
+        night = (start <= h or h < end) if start > end else (start <= h < end)
+        return self.color_hsv_night if night else self.color_hsv
 
     @staticmethod
     def vest_color_ratio(frame, box, hsv_ranges):
@@ -6875,7 +6893,7 @@ class NoVestDetector(NoHelmetDetector):
         if self._frame is not None and (px1 <= EDGE_PX or px2 >= self._frame.shape[1] - EDGE_PX):
             return None   # 화면 좌우 끝에 잘린 사람: 몸통 자리도 조끼 상자도 믿을 수 없어 판정 안 함(12/01)
         if self.color_min_h > 0 and self._frame is not None and ph >= self.color_min_h * self._frame.shape[0]:
-            color = self.vest_color_ratio(*self._color_view(box), self.color_hsv)
+            color = self.vest_color_ratio(*self._color_view(box), self.color_ranges())
         if color is not None and color >= self.color_min_ratio:
             return self._seen_worn(p_tid)   # 몸통이 형광 조끼 색: 입음
         if not self._vest_fresh:
