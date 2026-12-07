@@ -50,8 +50,8 @@ SKIPPED=0
 DOWNLOADED=0
 FAILED=()
 tmp=""
-# Ctrl+C 등으로 멈추면 받던 임시 파일만 지웁니다(기존 모델 파일은 그대로).
-trap 'rm -f "$tmp"; echo; echo "⚠️ 중단했습니다. 받던 파일은 지웠고 기존 파일은 그대로입니다."; exit 130' INT TERM
+# Ctrl+C 등으로 멈춰도 받던 임시 파일(.part)은 남겨 둡니다. 다시 실행하면 받은 데서 이어 받습니다.
+trap 'echo; echo "⚠️ 중단했습니다. 받던 데까지는 .part로 남겨 뒀습니다. 다시 실행하면 이어 받습니다."; exit 130' INT TERM
 while read -r name sha size; do
     target="$PROJECT_DIR/$name"
     if [ -f "$target" ] && [ "$(sha256sum "$target" | cut -d' ' -f1)" = "$sha" ]; then
@@ -65,14 +65,29 @@ while read -r name sha size; do
         echo "-> $name: 받습니다. ($((size / 1048576))MB)"
     fi
     mkdir -p "$(dirname "$target")"
-    # 임시 파일로 받고 sha256이 맞을 때만 바꿉니다(중간에 끊기거나 깨져도 기존 파일은 그대로).
+    # 임시 파일(.part)로 받고 sha256이 맞을 때만 바꿉니다(중간에 끊기거나 깨져도 기존 파일은 그대로).
+    # 연결이 끊기면 받은 데서 이어 받습니다(-C -). 크기가 다 찰 때까지 최대 50번 다시 붙습니다.
     tmp="$target.part"
-    if curl -fL --retry 3 --connect-timeout 20 --progress-bar -o "$tmp" "$FILE_URL/$name" \
-        && [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$sha" ]; then
+    if [ -f "$tmp" ] && [ "$(stat -c %s "$tmp")" -gt "$size" ]; then
+        rm -f "$tmp"
+    fi
+    if [ -f "$tmp" ]; then
+        echo "   이어 받기: $(( $(stat -c %s "$tmp") / 1048576 ))MB부터"
+    fi
+    for attempt in $(seq 1 50); do
+        [ -f "$tmp" ] && [ "$(stat -c %s "$tmp")" -eq "$size" ] && break
+        curl -fL -C - --retry 5 --retry-delay 5 --connect-timeout 20 --speed-limit 1 --speed-time 60 \
+            --progress-bar -o "$tmp" "$FILE_URL/$name" && break
+        echo "   끊겼습니다. 5초 뒤 이어 받습니다($attempt/50)."
+        sleep 5
+    done
+    if [ -f "$tmp" ] && [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$sha" ]; then
         mv -f "$tmp" "$target"
         DOWNLOADED=$((DOWNLOADED + 1))
     else
-        rm -f "$tmp"
+        if [ -f "$tmp" ] && [ "$(stat -c %s "$tmp")" -ge "$size" ]; then
+            rm -f "$tmp"  # 다 받았는데 sha256이 다르면 깨진 파일이라 지웁니다
+        fi
         echo "   ❌ $name 받기 실패(연결이 끊겼거나 sha256이 맞지 않음). 기존 파일은 그대로 둡니다."
         FAILED+=("$name")
     fi
