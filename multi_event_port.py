@@ -335,7 +335,11 @@ def load_system_config():
                               "helmet_color_min_height_ratio": 0.075, "helmet_color_min_ratio": 0.25,
                               "helmet_color_hsv": [[0, 180, 0, 60, 170], [20, 35, 90, 255, 120],
                                                    [0, 20, 140, 255, 120], [95, 130, 90, 255, 70]],
-                              "color_on_source": True, "min_box_hw_ratio": 1.4, "groups": {}, "group_cooldown_sec": 30.0},
+                              "color_on_source": True, "min_box_hw_ratio": 1.4, "groups": {}, "group_cooldown_sec": 30.0,
+                              # 12/08 PPE만 쓰는 사람 점수 기준(모델 기준과 따로라 얼굴 가리기는 그대로, 0이면 끔): 유리 너머 사람 오탐용.
+                              # 4호기 22·23시 녹화 판독에서 0.6이면 창 너머 형체 20장 중 19장·부스 안 27장 중 11장이 빠지지만
+                              # 검은 비옷 미착용 추적 23명 중 2명이 통째로 빠져(0.55여도 2명) 기본은 끔. 1·2호기는 모델 기준이 0.7
+                              "min_person_score": 0.0},
             # 안전조끼 미착용(11/29): 안전모와 같은 시간 규칙. 사람 몸(위 10~80%) 안에 조끼 상자가 조끼 면적의 vest_min_ioa 넘게
             # 들어가면 입은 것. 조끼 모델은 vest_infer_interval_sec마다만 돌림(NPU 아낌). 관제 번호 없음 = 단말에만 저장
             # (관제 PPE_DETECT 16은 안전모와 같이 쓰도록 준비됐지만 조끼는 보내지 않음, 11/30 사용자 결정).
@@ -349,7 +353,7 @@ def load_system_config():
             NO_VEST_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": None, "blur_face": True,
                             "blur_plate": True, "min_streak_sec": 1.0, "trigger_total_sec": 2.0, "max_gap_sec": 1.5,
                             "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55,
-                            "vest_min_ioa": 0.5, "vest_infer_interval_sec": 0.5,
+                            "vest_min_ioa": 0.5, "vest_infer_interval_sec": 0.5, "min_person_score": 0.0,
                             "vest_color_min_height_ratio": 0.055, "vest_color_min_ratio": 0.15,
                             "vest_color_hsv": [[25, 60, 100, 80], [2, 22, 80, 60]], "color_on_source": True, "min_box_hw_ratio": 1.4,
                             # 12/07 밤 범위: 4호기 녹화 20·21시 몸통 판독(주황 조끼 30·노랑 조끼 34·검은·회색 우비 23)에서 입은 사람
@@ -4601,6 +4605,20 @@ def run_container_ocr(out_dir, meta, frames):
     return result
 
 
+def ppe_vehicle_boxes(hanjin_vehicles, cone_obs, fid, frame_shape, max_age_frames=10):
+    """안전모·조끼 운전석 빼기용 차량 상자(추론 화면 [x1, y1, x2, y2, 점수]): 한진 모델 차량 + 같은 카메라 콘 NG의 side
+    YT_HEADER(트럭 머리, 12/08). 트럭이 화면을 크게 가리면 한진 모델이 차량을 못 잡는데, 4호기 22·23시 녹화 판독에서
+    운전석 13장 중 한진 차량 0.3은 5장, YT_HEADER(콘 NG 기준 0.25)를 더하면 8장을 뺐고 판정이 필요한 사람 169명은 0명이 빠졌다.
+    shortcut: 콘 NG가 쉬는 동안 초당 3번만 보므로 max_age_frames(10장, 약 1초) 안 검출을 씀, 프레임 수가 아닌 시각으로 바꿀 일이 생기면 고침"""
+    rows = [[float(v) for v in b[:5]] for b in (hanjin_vehicles if hanjin_vehicles is not None else [])]
+    if cone_obs and frame_shape is not None and 0 <= fid - cone_obs.get("fid", -10 ** 9) <= max_age_frames:
+        iw, ih = cone_obs["wh"]
+        sx, sy = frame_shape[1] / float(iw), frame_shape[0] / float(ih)
+        rows += [[float(o["xyxy"][0]) * sx, float(o["xyxy"][1]) * sy, float(o["xyxy"][2]) * sx, float(o["xyxy"][3]) * sy,
+                  float(o["conf"])] for o in (cone_obs.get("others") or []) if int(o["cls"]) == SIDE_YT_HEADER_CLASS]
+    return rows
+
+
 def topdown_privacy_tracks(t_topdown):
     """YT topdown 트랙을 개인정보 블러용 메인 모델 번호(사람·차량)로 바꿉니다(트랙이 없으면 None)."""
     rows = []
@@ -6550,6 +6568,8 @@ class NoHelmetDetector(BaseEventDetector):
         # 사람 상자 높이/폭이 이보다 작으면 판정 안 함: 창문 너머 상반신(1.0~1.3)·다리만 잡힌 상자(중앙 1.1)를 뺌.
         # 허리 숙인 작업자도 빠짐(12/01 2호기 조끼 입은 사람 68명 중 9명이 1.4 미만). 0이면 끔
         self.min_box_hw_ratio = float(config.get("min_box_hw_ratio", 0.0))
+        # 사람 점수(추적의 이번 검출 점수)가 이보다 낮으면 판정 안 함(12/08, 유리 너머·창 너머 사람). 0이면 끔
+        self.min_person_score = float(config.get("min_person_score", 0.0))
         self.red_helmet_tids = set()
         self.in_vehicle_tids = set()   # 차량 안에서 본 사람 추적 번호(차량 검출이 깜빡여도 계속 뺌)
         self._stats = None
@@ -6738,6 +6758,7 @@ class NoHelmetDetector(BaseEventDetector):
             if (p_tid in self.red_helmet_tids or p_tid in self.in_vehicle_tids or py1 <= ignore_y
                     or (w_img is not None and (px1 <= EDGE_PX or px2 >= w_img - EDGE_PX))
                     or py2 - py1 < self.min_box_hw_ratio * (px2 - px1)
+                    or float(p[5]) < self.min_person_score
                     or not self._in_roi(((px1 + px2) / 2, py2))):
                 continue
             hit = self._match(p_tid, (px1, py1, px2, py2))
@@ -8603,7 +8624,8 @@ class Camera:
                     'privacy_tracks': topdown_privacy_tracks(t_topdown),
                     'topdown_tracks': t_topdown,
                     'helmet_tracks': t_helmet if len(t_helmet) else np.empty((0, 7)),
-                    'vehicle_boxes': self.last_vehicle_res if self.last_vehicle_res is not None else np.empty((0, 6)),
+                    'vehicle_boxes': ppe_vehicle_boxes(self.last_vehicle_res, getattr(self.handlers.get(CONE_NG_EVENT), "last_obs", None),
+                                                       fid, fr.shape if fr is not None else None),
                     'camera_key': self.camera_key, 'source_frame': self.logic_source_frame,
                 }
             elif ename == NO_VEST_EVENT:
@@ -8616,7 +8638,8 @@ class Camera:
                     'vest_fresh': self.last_vest_fresh,   # 이번 프레임에 조끼 모델을 돌렸는지(안 돌린 프레임은 미착용을 세지 않음)
                     # 안전모 모델 검출(머리가 보인 사람만 조끼 판정). 이 카메라에 안전모 이벤트가 없으면 None
                     'head_boxes': self.last_helmet_res if NO_HELMET_EVENT in self.events else None,
-                    'vehicle_boxes': self.last_vehicle_res if self.last_vehicle_res is not None else np.empty((0, 6)),
+                    'vehicle_boxes': ppe_vehicle_boxes(self.last_vehicle_res, getattr(self.handlers.get(CONE_NG_EVENT), "last_obs", None),
+                                                       fid, fr.shape if fr is not None else None),
                     'camera_key': self.camera_key, 'source_frame': self.logic_source_frame,
                 }
 
