@@ -9610,6 +9610,8 @@ class HealthCheckDaemon:
                 data = {
                     "craneId": str(self.crane_id),
                     "reportedAt": reported_at,
+                    # 한 크레인의 언더(1)·탑(2) 단말 헬스를 관제가 가르는 값(12/07 관제 OpenAPI에 /health에도 추가됨)
+                    "cctvServerId": str(SYS_CFG["cctv_server_id"]),
                     "cpuUsage": round(cpu, 1),
                     "memoryUsage": round(mem, 1),
                     "temperature": round(max(sys_temp, npu_temp), 1),
