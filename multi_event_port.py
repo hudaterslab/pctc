@@ -5924,8 +5924,10 @@ class _StaticSpots:
     """제자리에서 안 움직이는 "사람" 검출 자리(바닥에 쌓인 콘 더미 등)를 찾습니다(사람 진입이 씀, 11/29).
     BUCKET초마다 자리(가운데가 NEAR px 안)에 잡힌 상자의 중앙값 상자를 내고, 기준 상자에서 움직인 거리(_shift)가
     still_px 안인 채로 static_sec 넘게 머물면 물체로 봅니다. 움직임이 still_px를 넘거나 GAP초 넘게 안 보이면 그 자리에서 다시
-    셉니다. 물체로 본 자리는 FORGET초 동안 안 보여도(짐·YT에 가려짐) 기억합니다."""
-    BUCKET, NEAR, GAP, FORGET = 10.0, 12.0, 60.0, 600.0
+    셉니다. 물체로 본 자리는 FORGET초 동안 안 보여도(짐·YT에 가려짐) 기억하고, match와 같은 허용(still_px × 2) 안에서 밀린 것은
+    다시 세지 않습니다. 12/07 4호기 246 바닥 표시가 10분 넘게 가려졌다가(옛 FORGET 600초) 또는 3px 밀려 180초를 다시 세는 사이
+    위험구역 3초로 HDS 오탐 2건을 냈습니다."""
+    BUCKET, NEAR, GAP, FORGET = 10.0, 12.0, 60.0, 1800.0
 
     def __init__(self, static_sec, still_px):
         self.static_sec, self.still_px = float(static_sec), float(still_px)
@@ -5953,7 +5955,8 @@ class _StaticSpots:
         if len(pts) < 3:
             return
         m = [float(v) for v in np.median(np.asarray(pts, dtype=float)[:, :4], axis=0)]
-        moved = spot["anchor"] is None or self._shift(m, spot["anchor"]) > self.still_px
+        tol = 2 * self.still_px if spot["static"] else self.still_px
+        moved = spot["anchor"] is None or self._shift(m, spot["anchor"]) > tol
         # 물체로 보기 전에는 중앙값이 GAP초 넘게 끊기면 다시 셈(다른 사람이 같은 자리에 섰다가 또 선 것을 잇지 않게)
         lapsed = not spot["static"] and spot["last_b"] is not None and (b - spot["last_b"]) * self.BUCKET > self.GAP
         if moved or lapsed:
