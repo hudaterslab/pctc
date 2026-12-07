@@ -6645,6 +6645,7 @@ class NoHelmetDetector(BaseEventDetector):
         self._src = kwargs.get('source_frame') if self.color_on_source and frame is not None else None
         self._frame_inputs(kwargs)
         ignore_y = frame.shape[0] * self.ignore_top_ratio if frame is not None else 0
+        w_img = frame.shape[1] if frame is not None else None
         vehicles = kwargs.get('vehicle_boxes')
         vehicles = [[float(v) for v in b[:4]] for b in (vehicles if vehicles is not None else [])]
 
@@ -6657,7 +6658,10 @@ class NoHelmetDetector(BaseEventDetector):
             if any(vx1 <= (px1 + px2) / 2 <= vx2 and py1 >= vy1 and py2 <= vy1 + self.in_vehicle_foot_ratio * (vy2 - vy1)
                    for vx1, vy1, vx2, vy2 in vehicles):
                 self.in_vehicle_tids.add(p_tid)
+            # 화면 좌우 끝(EDGE_PX 안)에 잘린 사람은 안전모·조끼 모두 판정하지 않음(12/07). 색 판정만 빼던 것을 모델 판정까지:
+            # 1호기 213 왼쪽 끝 x 0~1·폭 14~47px 사람이 잘려서 높이/폭이 2.3~12.5로 오히려 커져 비율 필터를 지나 한 사람이 12건을 냄
             if (p_tid in self.red_helmet_tids or p_tid in self.in_vehicle_tids or py1 <= ignore_y
+                    or (w_img is not None and (px1 <= EDGE_PX or px2 >= w_img - EDGE_PX))
                     or py2 - py1 < self.min_box_hw_ratio * (px2 - px1)
                     or not self._in_roi(((px1 + px2) / 2, py2))):
                 continue
