@@ -6394,6 +6394,33 @@ def ppe_shared_claim(now, cooldown_sec):
         return True
 
 
+# 카메라끼리 조끼 입음 나누기(12/08): 카메라 키 -> 최근 [(시각, 발 x, 발 y)](추론 화면 640x360). 조끼 모델이 사람 몸에서 조끼를
+# 점수 cross_cam_min_vest_conf 이상으로 찾은 순간만 남깁니다. 몸통 색으로 본 입음은 남기지 않습니다(들고 있는 주황 물건·옆 사람
+# 조끼로 틀리는 일이 있어 4호기 22·23시 녹화 시험에서 진짜 비옷 미착용 39장 중 15장을 덮었음, 모델 0.5 이상만이면 1장).
+_PPE_VEST_SEEN = {}
+_PPE_VEST_SEEN_LOCK = threading.Lock()
+
+
+def ppe_vest_seen_add(camera_key, now, foot, keep_sec=3.0):
+    with _PPE_VEST_SEEN_LOCK:
+        rows = [r for r in _PPE_VEST_SEEN.get(camera_key, []) if now - r[0] <= keep_sec]
+        rows.append((now, float(foot[0]), float(foot[1])))
+        _PPE_VEST_SEEN[camera_key] = rows[-50:]
+
+
+def ppe_vest_seen_near(maps, now, foot, radius_px, max_age_sec):
+    """maps {이웃 카메라 키: 3x3 변환(이웃 발 -> 이 화면)}: 이웃이 max_age_sec 안에 조끼를 본 발을 이 화면으로 옮겨
+    foot와 radius_px 안에 있으면 True(같은 사람을 마주 보는 카메라가 조끼 입은 것으로 봄)."""
+    with _PPE_VEST_SEEN_LOCK:
+        recent = {k: [r for r in _PPE_VEST_SEEN.get(k, []) if 0 <= now - r[0] <= max_age_sec] for k in maps}
+    for k, rows in recent.items():
+        for _, x, y in rows:
+            q = maps[k] @ np.array([x, y, 1.0])
+            if abs(q[2]) > 1e-9 and math.hypot(q[0] / q[2] - foot[0], q[1] / q[2] - foot[1]) <= radius_px:
+                return True
+    return False
+
+
 class PpeGroup(SeaSideGroup):
     """안전모·조끼 묶음(12/02 사용자: 콘 이벤트는 콘 묶음, PPE 이벤트는 콘 + PPE 카메라 묶음). 해측 묶음처럼 묶음 쿨다운
     (group_cooldown_sec)과 나머지 카메라 그 순간 사진만 남기고, 4분할 영상은 만들지 않습니다(NPU·CPU 부하).
@@ -6836,6 +6863,18 @@ class NoVestDetector(NoHelmetDetector):
         self.worn_confirm_sec = float(config.get("worn_confirm_sec", 1.0))
         self.worn_memory_sec = float(config.get("worn_memory_sec", 0.0))
         self._worn_since, self._worn_until = {}, {}
+        # 카메라끼리 조끼 입음 나누기(12/08, 사용자 "마주 보는 카메라를 이용하는 방향으로 구현"): cross_cam_maps {이웃 카메라 키: 3x3
+        # 변환(이웃 발 -> 이 화면)}가 있으면, 이웃이 cross_cam_max_age_sec 안에 조끼를 본 사람의 발을 이 화면으로 옮겨 미착용으로 셀
+        # 사람 발과 cross_cam_radius_px 안이면 그 프레임은 세지 않습니다. 변환은 녹화에서 두 카메라에 사람이 한 명씩 보인 순간으로
+        # 구함(docs cross_cam_map.py, 마주 보거나 비스듬한 짝만. 나란히 붙은 240·241, 위에서 보는 246은 안 맞음). 비어 있으면 끔.
+        self.cross_maps = {str(k): np.asarray(v, float).reshape(3, 3) for k, v in (config.get("cross_cam_maps") or {}).items()}
+        self.cross_radius = float(config.get("cross_cam_radius_px", 10.0))
+        self.cross_max_age = float(config.get("cross_cam_max_age_sec", 1.0))
+        self.cross_min_conf = float(config.get("cross_cam_min_vest_conf", 0.5))
+        self._camera_key, self._cross_skips = None, 0
+        if self.cross_maps:
+            logger.info(f"[VEST] 카메라끼리 조끼 나누기: 이웃 {len(self.cross_maps)}대({', '.join(self.cross_maps)}), "
+                        f"반경 {self.cross_radius:g}px·{self.cross_max_age:g}초·조끼 점수 {self.cross_min_conf:g} 이상")
 
     def color_ranges(self, now=None):
         """지금 쓸 몸통 색 범위: night_hours 안이고 밤 범위가 있으면 밤 범위, 아니면 낮 범위(vest_color_hsv)."""
@@ -6868,6 +6907,7 @@ class NoVestDetector(NoHelmetDetector):
         self._vests = [[float(v) for v in b[:5]] for b in (boxes if boxes is not None else []) if int(b[5]) == self.VEST_ID]
         self._windows = [[float(v) for v in w] for w in (kwargs.get('vest_windows') or [])]
         self._vest_fresh = bool(kwargs.get('vest_fresh', True))
+        self._camera_key, self._cross_skips = kwargs.get('camera_key'), 0
         # 안전모 모델이 이번 프레임에 찾은 머리(안전모·맨머리 모두). 이 카메라에 안전모 이벤트가 없으면 None(머리 확인 안 함).
         heads = kwargs.get('head_boxes')
         self._head_boxes = None if heads is None else [[float(v) for v in b[:4]] for b in heads]
@@ -6900,12 +6940,29 @@ class NoVestDetector(NoHelmetDetector):
         self._worn_since.pop(p_tid, None)
         return self._worn_until.get(p_tid, 0.0) > time.time()
 
+    def _vest_conf_on(self, box):
+        """사람 몸(위 10~80%, 좌우 안)에 조끼 면적의 vest_min_ioa 넘게 들어간 조끼 상자 중 가장 높은 점수(없으면 0)."""
+        px1, py1, px2, py2 = box
+        ph = max(1.0, py2 - py1)
+        best = 0.0
+        for vx1, vy1, vx2, vy2, vconf in self._vests:
+            vcx, vcy = (vx1 + vx2) / 2, (vy1 + vy2) / 2
+            if not (px1 <= vcx <= px2 and py1 + 0.1 * ph <= vcy <= py1 + 0.8 * ph):
+                continue
+            inter = max(0.0, min(vx2, px2) - max(vx1, px1)) * max(0.0, min(vy2, py2) - max(vy1, py1))
+            if inter / max(1.0, (vx2 - vx1) * (vy2 - vy1)) >= self.vest_min_ioa:
+                best = max(best, vconf)
+        return best
+
     def _match(self, p_tid, box):
         px1, py1, px2, py2 = box
         ph = max(1.0, py2 - py1)
         color = None
         if self._frame is not None and (px1 <= EDGE_PX or px2 >= self._frame.shape[1] - EDGE_PX):
             return None   # 화면 좌우 끝에 잘린 사람: 몸통 자리도 조끼 상자도 믿을 수 없어 판정 안 함(12/01)
+        vconf = self._vest_conf_on(box) if self._vest_fresh else 0.0
+        if self._camera_key is not None and vconf >= self.cross_min_conf:
+            ppe_vest_seen_add(self._camera_key, time.time(), ((px1 + px2) / 2, py2))   # 이웃 카메라가 쓸 조끼 본 자리(색은 안 씀)
         if self.color_min_h > 0 and self._frame is not None and ph >= self.color_min_h * self._frame.shape[0]:
             color = self.vest_color_ratio(*self._color_view(box), self.color_ranges())
         if color is not None and color >= self.color_min_ratio:
@@ -6919,19 +6976,18 @@ class NoVestDetector(NoHelmetDetector):
         if not any(wx1 <= px1 and wy1 <= py1 + 0.1 * ph and px2 <= wx2 and py1 + 0.8 * ph <= wy2
                    for wx1, wy1, wx2, wy2 in self._windows):
             return None
-        for vx1, vy1, vx2, vy2, _ in self._vests:
-            vcx, vcy = (vx1 + vx2) / 2, (vy1 + vy2) / 2
-            if not (px1 <= vcx <= px2 and py1 + 0.1 * ph <= vcy <= py1 + 0.8 * ph):
-                continue
-            inter = max(0.0, min(vx2, px2) - max(vx1, px1)) * max(0.0, min(vy2, py2) - max(vy1, py1))
-            if inter / max(1.0, (vx2 - vx1) * (vy2 - vy1)) >= self.vest_min_ioa:
-                return self._seen_worn(p_tid)   # 조끼 입음
+        if vconf > 0:
+            return self._seen_worn(p_tid)   # 조끼 입음
         if self._head_boxes is not None and self._head_on_person(self._head_boxes, box)[1] < 0.5:
             # 안전모 모델이 이 사람 머리를 못 봄: 하반신만 잡힌 상자·머리가 가려진 사람은 판정 안 함
             # (12/04: 샤시 아래 다리만 잡힌 상자가 조끼 미착용으로 나감. 높이/폭이 1.0~2.7이라 min_box_hw_ratio로는 못 거름)
             return None
         if self._remembered_worn(p_tid):
             return None   # 조끼는 못 봤지만 이 번호는 조금 전 입은 것을 봄
+        if self.cross_maps and ppe_vest_seen_near(self.cross_maps, time.time(), ((px1 + px2) / 2, py2),
+                                                  self.cross_radius, self.cross_max_age):
+            self._cross_skips += 1
+            return None   # 마주 보는 카메라가 같은 자리 사람의 조끼를 방금 봄
         if not self._in_roi(((px1 + px2) / 2, (py1 + py2) / 2)):
             return None
         return {
@@ -6944,7 +7000,8 @@ class NoVestDetector(NoHelmetDetector):
         }
 
     def _counts(self, persons, found):
-        return {"persons": len(persons), "vests": len(self._vests), "crops": len(self._windows), "no_vest": len(found)}
+        return {"persons": len(persons), "vests": len(self._vests), "crops": len(self._windows), "no_vest": len(found),
+                "cross": self._cross_skips}
 
     def _veto(self, session):
         return False
