@@ -309,7 +309,8 @@ def load_system_config():
             # groups: 같은 크레인 카메라 묶음 {"묶음 이름": ["ip", ...]}(마법사가 정함). 카메라별 끝선·위험 구역·색과
             # 제외 구역은 cameras.json 카메라의 event_config.seaside_person에 마법사가 적습니다.
             # person_model: 사람 검출 모델 "HANJIN_V2"(hanjin_cctv_v2, 옆·비스듬한 시점) 또는 "TOPDOWN"(topdown PERSON).
-            SEASIDE_PERSON_EVENT: {"enabled": True, "cooldown_sec": 60, "api_event_type": 14,
+            # 쿨다운 600초(12/07 사용자 결정, 묶음 쿨다운 group_cooldown_sec도 600초).
+            SEASIDE_PERSON_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": 14,
                                    "blur_face": True, "blur_plate": False, "groups": {}, "person_model": "HANJIN_V2"},
             # 안전모 미착용(hai에서 옮김). 관제 이벤트 번호 16 PPE_DETECT(11/30 관제 준비됨, 안전모만 보냄. 그 전에는 None = 단말에만 저장).
             # 사람 머리 쪽(위 40%)에 미착용 머리가 겹친 상태가 min_streak_sec 넘게 이어진 구간을 window_sec 안에서
@@ -6200,7 +6201,7 @@ SEASIDE_DEFAULT_CONFIG = {
     "person_classes": ["PERSON"],     # topdown PERSON(person_model HANJIN_V2면 한진 사람 3종을 이 번호로 바꿔 넣음)
     "person_hold_sec": 1.0,           # 위험 구역 안에 이만큼 머물면 알람 TODO(현장)
     "gap_tolerance_sec": 0.5,         # 검출이 잠깐 끊겨도 머무름을 이어 셈
-    "group_cooldown_sec": 60.0,       # 묶음 쿨다운 TODO(현장)
+    "group_cooldown_sec": 600.0,      # 묶음 쿨다운(12/07 사용자 결정 600초, 카메라별 cooldown_sec도 600초)
     "idle_infer_fps": 3.0,            # 구역 근처에 사람이 없을 때 사람 검출 추론 횟수(초당, 0 = 줄이지 않음)
     "near_ratio": 0.15,               # 위험 구역에서 화면 높이의 이 비율 안에 사람이 보이면 그 카메라는 매 프레임 추론
     "near_hold_sec": 3.0,             # 근처 사람이 사라진 뒤에도 이만큼 매 프레임 추론
