@@ -2610,7 +2610,7 @@ class BaseEventDetector:
     stream_all_frames = False        # True면 프레임을 줄이지 않고 모두 받습니다.
     # 같은 객체(추적 번호)에 같은 이벤트는 한 번만 냅니다. 위험이 이어지는 동안 쿨다운마다 다시 내야 하는 이벤트만 False.
     alarm_once_per_object = True
-    cooldown_per_object = False   # True면 쿨다운을 카메라가 아니라 객체(추적 번호)마다 셉니다(YT 사람 진입, 12/01)
+    cooldown_per_object = False   # True면 쿨다운을 카메라가 아니라 객체(추적 번호)마다 셉니다(12/01~12/07 YT 사람 진입이 씀)
 
     @classmethod
     def stream_spec(cls):
@@ -5976,10 +5976,10 @@ class YTZonePersonDetector(_YTDetectorBase):
     이하면 머문 시간을 이어 셉니다(검출 깜빡임). static_person_sec가 0보다 크면 그 시간 넘게 제자리(static_person_px 안)인
     "사람"은 물체(콘 더미 등)로 보고 뺍니다(_StaticSpots, 감시 창과 관계없이 늘 셈)."""
     gui_name = "YT ZONE PERSON"
-    # 12/01 시험 피드백: 한 사람이 알람을 내도 다른 사람은 바로 알람하고, 같은 사람은 구역에 계속 있으면 쿨다운마다 다시 알람합니다.
-    # 추적 번호가 바뀌면(가려졌다 다시 잡힘) 같은 사람도 새 사람으로 봅니다.
+    # 같은 사람이 구역에 계속 있으면 쿨다운마다 다시 알람합니다. 쿨다운은 카메라 하나에 하나입니다(12/07 사용자 결정, 옛 방식):
+    # 사람(추적 번호)마다 세면 작은 사람이 움직일 때마다 새 번호를 받아 4호기 246이 하루 679건을 냈습니다(옛 방식이면 40건).
     alarm_once_per_object = False
-    cooldown_per_object = True
+    cooldown_per_object = False
 
     def __init__(self, config, roi_poly=None, roi_lines=None):
         super().__init__(config, roi_poly, roi_lines)
