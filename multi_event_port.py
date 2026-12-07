@@ -234,6 +234,11 @@ def load_system_config():
         #   PLC가 값이 그대로여도 주기적으로 보낸다고 보고 정한 값입니다(보내는 주기 확인 필요).
         "plc_cps": {"url": "http://localhost:24000/api/v1/edge/cpsPlc", "interval_sec": 1.0, "timeout_sec": 3.0,
                     "use_for_events": True, "stale_sec": 5.0},
+        # 크레인 상태(CraneState, 12/03 그림자 단계): PLC 값만으로 크레인 상태 하나를 정해 [CRANE] 로그와 이벤트 기록에 남깁니다.
+        # 판정에는 아직 안 씁니다. lanes: 차선 이름·트롤리 범위(2호기 11/28~12/03 PLC 기록에서 잠김·풀림이 몰린 곳,
+        # A 3150~3250·B 3950~4050). ship_t 이상은 배 쪽. low_h: hoist_pos가 이 값 이상(이보다 낮음)이면 "낮음"(사용자 12/03).
+        "crane_state": {"lanes": [["A", 3100, 3300], ["B", 3900, 4100]], "ship_t": 4500, "low_h": 2000,
+                        "descend_min": 30, "descend_win_sec": 2.0, "descend_hold_sec": 3.0, "gantry_hold_sec": 5.0},
         # PCTC 캐빈실 경고음: 이벤트가 나면 지팬스 CPS 단말(TCP 서버 host:port)에 재생할 음성 파일 이름을 보냅니다.
         # host가 비어 있으면(기본) 보내지 않습니다. cps_name·cps_ip는 그 크레인 CPS의 이름·IP(예 "RMQC#102", 비우면 host).
         # sounds: 이벤트 → CPS 단말에 있는 음성 파일 이름(지팬스에 보낸 4가지). 값을 ""로 두면 그 이벤트는 안 보냅니다.
@@ -8358,6 +8363,8 @@ class Camera:
             # t = 관측 시각)을 프레임마다 남겨 이벤트 앞뒤 1분을 숫자로 다시 볼 수 있게 합니다(그 이벤트가 없는 카메라는 없음).
             **({"yt": to_json_safe(self.yt_monitor.snapshot)} if self.yt_monitor is not None else {}),
             **({"cone": to_json_safe(cone_overlay)} if cone_overlay is not None else {}),
+            # 크레인 상태(12/03 그림자 단계): 상태가 실제와 맞는지, 3단계에서 판정에 쓸 때 이벤트 앞뒤로 다시 보려고 남깁니다
+            **({"crane": dict(PLC_CPS_LATEST["crane"])} if PLC_CPS_LATEST["crane"] is not None else {}),
         }
 
 
@@ -8872,6 +8879,31 @@ class Camera:
                      (0, 255, 0) if armed else (0, 200, 255), 0.5)
             hud_y += px(24)
 
+        crane = PLC_CPS_LATEST["crane"]
+        if for_record and crane is not None and any(evt in PLC_HUD_EVENTS for evt in self.events):
+            # 크레인 상태와 PLC 값(12/03 사용자 요청: 녹화 영상에만, 화면에는 안 그림). 글꼴이 한글을 못 그려 영어로 씁니다.
+            # 주황 = HDS·헤드압착을 켜는 상태(3단계에서 판정에 씀), 회색 = 모름
+            text = f"CRANE {crane['state']}"
+            text += f" lane {crane['lane']}" if crane["lane"] else ""
+            text += f" #{crane['lock_id']} {LOCK_KIND_EN.get(crane['lock_kind'], '')}" if crane["lock_kind"] else ""
+            text += " GANTRY" if crane["gantry_moving"] else ""
+            state = crane["state"]
+            hud_text(text, (px(10), hud_y), (160, 160, 160) if state == CraneState.UNKNOWN else (0, 165, 255)
+                     if state in CraneState.HDS_ZONE | CraneState.HEAD_CRUSH else (0, 255, 0), 0.5)
+            hud_y += px(22)
+            now_plc = plc_cps_now()
+            plc = now_plc["plc"]
+            if plc is not None:
+                size = "TWIN" if plc["spreader_twinMode"] or plc["spreader_length"] == 400 else f"{plc['spreader_length']}ft"
+                text = (f"PLC T={plc['trolley_pos']} H={plc['hoist_pos']} LOCK {'Y' if plc['spreader_twistLock'] else 'N'}"
+                        f" PIN {'Y' if plc['spreader_landPin'] else 'N'} {size}")
+            else:
+                why = now_plc["why"].get("plc", "")
+                text = "PLC -- " + next((en for key, en in (("use_for_events", "OFF"), ("새 값", "NO DATA"),
+                                                             ("안 바뀜", "STALE"), ("값 이상", "BAD")) if key in why), "N/A")
+            hud_text(text, (px(10), hud_y), (255, 255, 255) if plc is not None else (160, 160, 160), 0.45)
+            hud_y += px(22)
+
         if not for_record:
             # 이 카메라의 스피커(SIP)·캐빈실(CPS, 이 카메라 이벤트) 알람 상태: 요청(노랑) → 성공(초록)/실패(빨강), SPEAKER_HUD_SEC 동안
             site = SITE_SOUND_BY_CAM.get(str(self.cam_id))
@@ -8977,8 +9009,9 @@ def get_npu_usage():
 # data: 응답 dict, received_at: 받은 time.time(),
 # plc_changed_at·lane_changed_at: plc_update_at·lane_updated_at이 마지막으로 바뀐 time.monotonic()(앱을 켠 뒤 처음 받은 값은 안 셈),
 # plc_bad·lane_bad: 판정에 못 쓰는 값이면 그 이유(plc_cps_problem), 괜찮으면 None
+# crane: 크레인 상태 요약(CraneState.snapshot, PlcCpsPoller가 PLC를 받을 때마다 통째로 바꿔 넣음, 12/03 그림자 단계)
 PLC_CPS_LATEST = {"data": None, "received_at": None, "plc_changed_at": None, "lane_changed_at": None,
-                  "plc_bad": None, "lane_bad": None}
+                  "plc_bad": None, "lane_bad": None, "crane": None}
 PLC_FLAG_KEYS = ("hoist_cmd", "trolley_cmd", "gantry_cmd", "spreader_landPin", "spreader_twistLock",
                  "spreader_twinMode", "hatchCover_mode")
 PLC_INT_KEYS = ("hoist_pos", "trolley_pos", "gantry_pos", "spreader_length")
@@ -9037,6 +9070,103 @@ def plc_cps_now(now=None):
     return out
 
 
+class CraneState:
+    """PLC 값만으로 정하는 크레인 상태(12/03 사용자 설계). update(t, plc)를 PLC를 받을 때마다 부르고, plc가 None이면
+    (끊김·멈춤·값 이상·use_for_events 꺼짐) 모름입니다. H = hoist_pos(클수록 낮음), T = trolley_pos(클수록 바다 쪽).
+    선적·양하는 잠긴 곳으로 나눕니다(차선에서 낮게 잠김 = 선적, 11/28~12/01 잠김→풀림 1,180회 중 차선→배 659·배→차선 432).
+    이벤트 동작(사용자 결정 12/03, 3단계에서 판정에 씀): HDS 구역은 HDS_ZONE 상태에서 켜고 자리는 지금 T를 따름,
+    헤드압착은 HEAD_CRUSH 상태, VIDEO_ONLY 상태는 지금처럼 영상만으로 판정. 같은 규칙의 오프라인 계산기와 검증 결과는
+    docs/deliverables/크레인상태_20261203(git 미추적)에 있습니다."""
+    (UNKNOWN, HIGH, EMPTY_DOWN, EMPTY_HOVER, LANDED, LOAD_LIFT, CARRY_HIGH, DISCHARGE_DOWN, AFTER_DISCHARGE, SHIP_LOW,
+     LAND_OFF_LANE) = ("UNKNOWN", "HIGH", "EMPTY_DOWN", "EMPTY_HOVER", "LANDED", "LOAD_LIFT", "CARRY_HIGH",
+                       "DISCHARGE_DOWN", "AFTER_DISCHARGE", "SHIP_LOW", "LAND_OFF_LANE")
+    KO = {UNKNOWN: "모름", HIGH: "위에서 대기", EMPTY_DOWN: "빈 스프레더 내려옴", EMPTY_HOVER: "빈 스프레더 낮게 멈춤",
+          LANDED: "착지·잠김", LOAD_LIFT: "선적 들어 올림", CARRY_HIGH: "잠김·위", DISCHARGE_DOWN: "양하 내려옴",
+          AFTER_DISCHARGE: "양하 뒤 올라감", SHIP_LOW: "배 쪽 낮음", LAND_OFF_LANE: "육측 차선 밖 낮음"}
+    HDS_ZONE = frozenset((EMPTY_DOWN, LANDED, LOAD_LIFT, DISCHARGE_DOWN))
+    HEAD_CRUSH = frozenset((EMPTY_DOWN, DISCHARGE_DOWN, LOAD_LIFT))
+    VIDEO_ONLY = frozenset((UNKNOWN, LAND_OFF_LANE))
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.state, self.since = self.UNKNOWN, None
+        self.lock_id = 0
+        self.lock_kind = None      # "선적"(차선에서 낮게 잠김) / "선적 운반"(2000을 넘음) / "양하" / None(잠긴 순간을 못 봄)
+        self.locked_prev = self.pin_prev = None   # None = 직전 값을 모름(앱 시작·PLC 복구 직후)
+        self.after_discharge = False
+        self.gantry_at = self.descend_at = None
+        self.lane = None
+        self.recent_h = deque()    # (t, H) descend_win_sec 동안
+
+    def update(self, t, plc):
+        c = self.cfg
+        if plc is None:
+            self.locked_prev = self.pin_prev = self.descend_at = None
+            self.recent_h.clear()
+            return self._set(t, self.UNKNOWN)
+        T, H = plc["trolley_pos"], plc["hoist_pos"]
+        locked, pin = plc["spreader_twistLock"] is True, plc["spreader_landPin"] is True
+        self.lane = next((str(name) for name, lo, hi in c["lanes"] if lo <= T < hi), None)
+        low = H >= c["low_h"]
+        if plc["gantry_cmd"] is True:
+            self.gantry_at = t
+        self.recent_h.append((t, H))
+        while t - self.recent_h[0][0] > c["descend_win_sec"]:
+            self.recent_h.popleft()
+        if H - self.recent_h[0][1] >= c["descend_min"]:
+            self.descend_at = t
+        if locked and self.locked_prev is False:                   # 잠긴 순간
+            self.lock_id += 1
+            self.lock_kind = "선적" if self.lane and low else "양하"
+        elif locked and self.locked_prev is None:                  # 잠긴 채로 시작: 어디서 잠겼는지 모름
+            self.lock_kind = None
+        if locked and not low and self.lock_kind == "선적":        # 선적 들어 올림은 2000을 넘으면 끝
+            self.lock_kind = "선적 운반"
+        if not locked and self.locked_prev:                        # 풀린 순간: 차선에서 낮게 풀리면 양하 끝
+            self.after_discharge = bool(self.lane and low)
+            self.lock_kind = None
+        # 다시 내려앉음(같은 차선 다시 잡기). 양하는 내려앉음과 풀림이 같은 1초에 함께 들어오는 일이 많아 풀린 순간은 뺌
+        if not locked and pin and self.pin_prev is False and self.locked_prev is False:
+            self.after_discharge = False
+        if not low:
+            self.after_discharge = False
+        self.locked_prev, self.pin_prev = locked, pin
+
+        if not low:
+            s = self.CARRY_HIGH if locked else self.HIGH
+        elif not self.lane and not (locked and self.lock_kind == "선적"):
+            s = self.SHIP_LOW if T >= c["ship_t"] else self.LAND_OFF_LANE
+        elif locked:
+            s = self.LANDED if pin else self.LOAD_LIFT if self.lock_kind == "선적" else self.DISCHARGE_DOWN
+        elif self.after_discharge:
+            s = self.AFTER_DISCHARGE
+        elif pin:
+            s = self.LANDED
+        elif self.descend_at is not None and t - self.descend_at <= c["descend_hold_sec"]:
+            s = self.EMPTY_DOWN
+        else:
+            s = self.EMPTY_HOVER                                   # 낮게 멈춤: HDS 안 켬(사용자 12/03)
+        return self._set(t, s)
+
+    def gantry_moving(self, t):
+        return self.gantry_at is not None and t - self.gantry_at <= self.cfg["gantry_hold_sec"]
+
+    def _set(self, t, s):
+        if s != self.state:
+            self.state, self.since = s, t
+        return s
+
+    def snapshot(self, t):
+        return {"state": self.state, "name": self.KO[self.state], "since_sec": round(t - (self.since or t), 1),
+                "lane": self.lane, "lock_id": self.lock_id, "lock_kind": self.lock_kind,
+                "gantry_moving": self.gantry_moving(t)}
+
+
+# 화면에 크레인 상태·PLC 값을 그리는 카메라(PLC를 쓰는 이벤트)와 잠긴 곳 영어 이름(Camera.draw, 글꼴이 한글을 못 그림)
+PLC_HUD_EVENTS = (YT_HEAD_CRUSH_EVENT, YT_ZONE_PERSON_EVENT, CONE_NG_EVENT, EARLY_DEPART_EVENT)
+LOCK_KIND_EN = {"선적": "LOAD", "선적 운반": "LOAD CARRY", "양하": "DISCHARGE"}
+
+
 class PlcCpsPoller:
     def __init__(self, cfg):
         self.url = str(cfg["url"]).strip()
@@ -9046,6 +9176,8 @@ class PlcCpsPoller:
         self._failures = 0
         self._last = None
         self._usable = None   # (PLC를 판정에 씀, 차선을 판정에 씀). 바뀔 때만 로그
+        self.crane = CraneState(SYS_CFG["crane_state"])
+        self._gantry = False
         self.thread = threading.Thread(target=self._run, name="plc-cps", daemon=True)
         self.thread.start()
 
@@ -9089,7 +9221,25 @@ class PlcCpsPoller:
                 logger.info("[PLC_CPS] 판정에 씀: " + ", ".join(
                     f"{name} {'예' if ok else '아니오(' + state['why'][key] + ')'}"
                     for (key, name), ok in zip((("plc", "PLC"), ("lane", "차선")), usable)))
+            self._update_crane(state["plc"])
             time.sleep(max(0.0, self.interval - (time.monotonic() - started)))
+
+    def _update_crane(self, plc):
+        """크레인 상태를 갱신하고 PLC_CPS_LATEST["crane"]에 넣습니다(통째로 바꿔 넣어 읽는 쪽은 잠금 없이 읽음)."""
+        crane, now = self.crane, time.monotonic()
+        prev, prev_since = crane.state, crane.since
+        s = crane.update(now, plc)
+        PLC_CPS_LATEST["crane"] = crane.snapshot(now)
+        if s != prev:
+            took = f"{now - prev_since:.0f}초 뒤" if prev_since is not None else "처음"
+            what = ("PLC 없음" if plc is None else
+                    f"T={plc['trolley_pos']} H={plc['hoist_pos']} 잠김 {plc['spreader_twistLock']} "
+                    f"착지 {plc['spreader_landPin']} 차선 {crane.lane or '-'} 잠금 #{crane.lock_id} {crane.lock_kind or ''}")
+            logger.info(f"[CRANE] {crane.KO[prev]} → {crane.KO[s]} ({took}) {what}".rstrip())
+        gantry = crane.gantry_moving(now)
+        if gantry != self._gantry:
+            self._gantry = gantry
+            logger.info(f"[CRANE] 갠트리 이동 {'시작' if gantry else '끝'}")
 
     def stop(self):
         self.running = False
