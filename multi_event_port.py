@@ -111,6 +111,10 @@ HELMET_CLASS_NAMES = ("helmet", "no_helmet")
 # (작업 폴더 dataset_platform/dhkim/261129_vest_dhkim). 조끼 미착용은 vest만 씁니다.
 VEST_MODEL = "VEST"
 VEST_CLASS_NAMES = ("helmet", "head", "person", "vest", "lowerbody")
+# 사람 크롭 PPE 모델(ppe3_crop_v8s_320.dxnn, 12/07): 사람 상자(좌우 15%·위 10%·아래 5% 여유)를 원본에서 잘라 320으로 한 번 돌려
+# 안전모·맨머리·조끼를 같이 찾습니다. system_config.json models.PPE_CROP에 파일을 적으면 HELMET·VEST 모델 대신 씁니다(없으면 옛 두 모델).
+PPE_CROP_MODEL = "PPE_CROP"
+PPE_CROP_CLASS_NAMES = ("helmet", "head", "vest")
 # YT·해측 이벤트 tid = 이 값 + topdown 추적 번호(콘 900,000+와 겹치지 않게).
 TOPDOWN_TID_BASE = 3_000_000
 # 개인정보 블러용으로 topdown 클래스 번호를 메인 모델 번호로 바꿉니다(사람=얼굴 블러, 차량·YT=번호판 블러).
@@ -137,6 +141,7 @@ CONTAINER_OCR_DET_CLASS_NAMES = ("BIC", "TYPE")
 # 모델의 클래스 이름(model_confidences에 이름으로 적음). 이름이 빈 칸은 아직 없는 클래스입니다(번호로는 적을 수 있음).
 MODEL_CLASS_NAMES = {TOPDOWN_MODEL: TOPDOWN_CLASS_NAMES,
                      HANJIN_MODEL: HANJIN_CLASS_NAMES, HELMET_MODEL: HELMET_CLASS_NAMES, VEST_MODEL: VEST_CLASS_NAMES,
+                     PPE_CROP_MODEL: PPE_CROP_CLASS_NAMES,
                      "FACE": ("face",),
                      "PLATE": ("plate",), "SIDE": SIDE_CLASS_NAMES, "CONE": ("cone",),
                      "CONTAINER_OCR_DET": CONTAINER_OCR_DET_CLASS_NAMES}
@@ -400,6 +405,8 @@ def load_system_config():
             "HANJIN_V2": {"person": 0.5, "signalman": 0.5, "normalvehicle": 0.3, "trunklinetruck": 0.3},
             # 머리 크롭에서 점수 중앙값이 0.83이라 hai 값 0.85면 절반이 빠지고, 0.25면 모자 쓴 사람(0.28)이 들어옵니다(11/28 PL64 시험).
             "HELMET": {"helmet": 0.2, "no_helmet": 0.5},   # helmet 0.2: 12/03 2호기 시험 설정
+            # 12/07 4호기 미탐 감시 판독: 맨머리 0.3이면 후드 25명 중 21명을 맨머리로 보고, 우산 3명 중 2명·안전모 보인 8명은 안 봄
+            "PPE_CROP": {"helmet": 0.2, "head": 0.3, "vest": 0.2},
             "VEST": {"vest": 0.2},   # 12/03 2호기 시험 설정(전 0.4)
             "SIDE": {"container": 0.25, "tank": 0.25, "spreader": 0.25, "person": 0.5, "YT_HEADER": 0.25},
             "CONE": {"cone": 0.01},
@@ -412,6 +419,7 @@ def load_system_config():
             "HANJIN_V2": "ppu",
             "HELMET": "ppu",
             "VEST": "yolo",
+            "PPE_CROP": "yolo",
             "SIDE": "yolo",
             "CONE": "yolo",
             "CONTAINER_OCR_DET": "yolo"
@@ -427,6 +435,7 @@ def load_system_config():
             "HANJIN_V2": 2,
             "HELMET": 1,
             "VEST": 1,
+            "PPE_CROP": 1,
             "SIDE": 2,
             "CONE": 2,
             "CONTAINER_OCR_DET": 1
@@ -4609,6 +4618,10 @@ def event_model_keys(events):
         keys.append(TOPDOWN_MODEL)
     if SEASIDE_PERSON_EVENT in events and seaside_person_model() not in keys:
         keys.append(seaside_person_model())
+    if (NO_HELMET_EVENT in events or NO_VEST_EVENT in events) and SYS_CFG["models"].get(PPE_CROP_MODEL):
+        # 사람 크롭 PPE 모델 하나가 안전모·조끼를 같이 봅니다(ppe_crop_detections).
+        keys += [key for key in (HANJIN_MODEL, PPE_CROP_MODEL) if key not in keys]
+        return keys
     if NO_HELMET_EVENT in events:
         # 시작할 때 모든 카메라 이벤트를 합쳐 부르므로(load_event_models), 다른 카메라에 YT가 있어도 한진 모델을 올립니다.
         keys += [key for key in (HANJIN_MODEL, HELMET_MODEL) if key not in keys]
@@ -4668,6 +4681,41 @@ def helmet_on_person_crops(model, fr, src, persons, side=640, max_crops=3, cente
             out.append(d)
         done.append((cx, cy))
     return np.vstack(out) if out else np.empty((0, 6))
+
+
+def ppe_crop_detections(model, fr, src, persons, max_persons=4):
+    """사람 크롭 PPE 모델(PPE_CROP, 0 안전모·1 맨머리·2 조끼)을 사람마다 원본 크롭(좌우 15%·위 10%·아래 5% 여유)에서 돌려
+    옛 두 모델과 같은 꼴로 돌려줍니다: (안전모 검출 [x1, y1, x2, y2, 점수, HELMET 클래스(0 helmet·1 no_helmet)],
+    조끼 검출 [..., VEST 클래스(vest)], 크롭 자리 목록). 모두 fr 좌표. 한 사람 크롭에서 안전모와 맨머리가 겹쳐 같이 나오면
+    점수가 높은 쪽만 남깁니다(후드 위 안전모처럼 둘 다 잡히는 머리). persons: fr 좌표 사람(topdown 꼴), 점수 높은 max_persons명만."""
+    if persons is None or len(persons) == 0:
+        return np.empty((0, 6)), np.empty((0, 6)), []
+    src = fr if src is None else src
+    k = src.shape[1] / fr.shape[1]
+    helm, vest, wins = [], [], []
+    vest_id = VEST_CLASS_NAMES.index("vest")
+    for p in sorted(persons, key=lambda p: -p[5] if len(p) > 6 else -p[4])[:max_persons]:
+        x1, y1, x2, y2 = (float(v) * k for v in p[:4])
+        pw, ph = x2 - x1, y2 - y1
+        X1, Y1 = int(max(0, x1 - 0.15 * pw)), int(max(0, y1 - 0.10 * ph))
+        X2, Y2 = int(min(src.shape[1], x2 + 0.15 * pw)), int(min(src.shape[0], y1 + 1.05 * ph))
+        if X2 - X1 < 4 or Y2 - Y1 < 4:
+            continue
+        d = detection_array(model.infer(src[Y1:Y2, X1:X2]))
+        wins.append([X1 / k, Y1 / k, X2 / k, Y2 / k])
+        if not len(d):
+            continue
+        d = d.copy()
+        d[:, [0, 2]] = (d[:, [0, 2]] + X1) / k
+        d[:, [1, 3]] = (d[:, [1, 3]] + Y1) / k
+        heads = [r for r in d if int(r[5]) in (0, 1)]
+        for r in heads:
+            if any(o is not r and o[4] > r[4] and calculate_iou(r[:4], o[:4]) > 0.3 for o in heads):
+                continue   # 같은 머리에 점수 높은 다른 쪽(안전모↔맨머리)이 있음
+            helm.append([*r[:5], 0 if int(r[5]) == 0 else 1])
+        vest += [[*r[:5], vest_id] for r in d if int(r[5]) == 2]
+    as_arr = lambda rows: np.array(rows, dtype=float).reshape(-1, 6)
+    return as_arr(helm), as_arr(vest), wins
 
 
 def format_ai_fps_log(cam):
@@ -9964,11 +10012,18 @@ def main():
                     cam.last_topdown_res = detection_array(model.infer(fr))
                 # 안전모 머리는 사람과 같은 프레임(같은 프레임의 원본 source_fr)에서 사람 머리 둘레만 잘라 찾습니다.
                 # 같은 워커 스레드에서 바로 run_logic이 읽습니다(last_topdown_res와 같음).
-                if NO_HELMET_EVENT in cam.events:
+                crop = event_models.get(PPE_CROP_MODEL)
+                if crop is not None and (NO_HELMET_EVENT in cam.events or NO_VEST_EVENT in cam.events):
+                    # 사람 크롭 PPE 모델(12/07): 한 번 돌려 안전모·조끼를 같이 봅니다(매 프레임, 옛 조끼 0.5초 간격 없음).
+                    hres, vres, wins = ppe_crop_detections(crop, fr, source_fr, cam.last_topdown_res)
+                    cam.last_helmet_res = hres if NO_HELMET_EVENT in cam.events else None
+                    if NO_VEST_EVENT in cam.events:
+                        cam.last_vest_res, cam.last_vest_windows, cam.last_vest_fresh = vres, wins, True
+                elif NO_HELMET_EVENT in cam.events:
                     helmet = event_models.get(HELMET_MODEL)
                     cam.last_helmet_res = helmet_on_person_crops(helmet, fr, source_fr, cam.last_topdown_res) \
                         if helmet is not None else None
-                if NO_VEST_EVENT in cam.events:
+                if NO_VEST_EVENT in cam.events and crop is None:
                     # 조끼는 천천히 바뀌어 vest_infer_interval_sec마다만 돌리고 그 사이 프레임은 미착용을 세지 않습니다(사람 몸 가운데 크롭).
                     vest, h = event_models.get(VEST_MODEL), cam.handlers.get(NO_VEST_EVENT)
                     interval = float(h.config.get("vest_infer_interval_sec", 0.5)) if h is not None else 0.5
