@@ -338,13 +338,15 @@ def load_system_config():
             # 가운데 60%)에서 형광 조끼 색(vest_color_hsv [H 최소, H 최대, S 최소, V 최소], OpenCV HSV)인 화소 비율을 보고,
             # vest_color_min_ratio 이상이면 입은 것으로 봅니다(조끼 모델 상자와 둘 중 하나만 맞아도 입음). 비율 0이면 색 판정 끔.
             # 기본값은 11/29~30 2호기 220·222 no_vest 140건(640x360)의 몸통 색 분포로 정한 처음 값입니다.
+            # 12/07 주황을 [2, 16, 110, 60] → [2, 22, 80, 60]으로 넓힘(사용자 요청): 관제 사진 판독(11/30~12/04)에서 조끼 입은
+            # 136명 중 몸통 색으로 입었다고 본 사람 40 → 49, 진짜 안 입은 22명은 넓혀도 0(H 0부터·V 50까지 넓히면 1~2명이 입음으로 바뀜).
             # 12/03 기본값을 2호기 시험 설정으로(판정 시간 1초/2초, 몸통 색 판정 높이 0.055, 원본에서 색 보기). 착용 기억 60초는 그대로.
             NO_VEST_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": None, "blur_face": True,
                             "blur_plate": True, "min_streak_sec": 1.0, "trigger_total_sec": 2.0, "max_gap_sec": 1.5,
                             "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55,
                             "vest_min_ioa": 0.5, "vest_infer_interval_sec": 0.5,
                             "vest_color_min_height_ratio": 0.055, "vest_color_min_ratio": 0.15,
-                            "vest_color_hsv": [[25, 60, 100, 80], [2, 16, 110, 60]], "color_on_source": True, "min_box_hw_ratio": 1.4,
+                            "vest_color_hsv": [[25, 60, 100, 80], [2, 22, 80, 60]], "color_on_source": True, "min_box_hw_ratio": 1.4,
                             "worn_confirm_sec": 1.0, "worn_memory_sec": 60.0, "groups": {}, "group_cooldown_sec": 30.0},
             # PPE 묶음(12/02): groups {"묶음 이름": [카메라 키, ...]}(콘 카메라 + PPE 카메라, 안전모·조끼 같은 묶음을 적음).
             # 묶음 안 한 대가 안전모(또는 조끼) 이벤트를 내면 group_cooldown_sec 동안 묶음의 다른 카메라는 같은 이벤트를 안 냄
@@ -6532,19 +6534,24 @@ class NoHelmetDetector(BaseEventDetector):
         return roi.copy() if roi.size else None
 
     @staticmethod
-    def _is_red_helmet(crops):
-        """크롭 평균 색의 중앙값이 H 10~40(OpenCV)·S 60 이상·R 100 이상이면 True(hai 기준 그대로)."""
-        h_means, s_means, r_means = [], [], []
+    def _is_color_helmet(crops):
+        """머리 크롭 평균 색의 중앙값이 안전모 색이면 True: 주황·노랑(H 10~40(OpenCV)·S 60 이상·R 100 이상, hai 기준 그대로)
+        또는 파랑(H 95~130·S 80 이상·B 100 이상, 12/07 사용자 "파란 안전모도"). 파랑은 밝기(B)·채도를 같이 봐 남색 모자·후드·
+        검은 머리는 넘기지 않습니다."""
+        h_means, s_means, r_means, b_means = [], [], [], []
         for roi in crops:
             if roi is None or roi.size == 0:
                 continue
             hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
             r_means.append(float(np.mean(roi[:, :, 2])))
+            b_means.append(float(np.mean(roi[:, :, 0])))
             h_means.append(float(np.mean(hsv[:, :, 0])))
             s_means.append(float(np.mean(hsv[:, :, 1])))
         if not h_means:
             return False
-        return 10 <= np.median(h_means) <= 40 and np.median(s_means) >= 60 and np.median(r_means) >= 100
+        h, s = np.median(h_means), np.median(s_means)
+        return bool((10 <= h <= 40 and s >= 60 and np.median(r_means) >= 100)
+                    or (95 <= h <= 130 and s >= 80 and np.median(b_means) >= 100))
 
     STATS_TAG, REASON = "HELMET", "no_helmet_duration_exceeded"
 
@@ -6626,8 +6633,8 @@ class NoHelmetDetector(BaseEventDetector):
                 "color_worn": self._color_worn, "color_none": self._color_none}
 
     def _veto(self, session):
-        """주황·노랑 안전모 색이면 내지 않고 그 사람을 더 보지 않음(hai)."""
-        return self._is_red_helmet(session['crops'])
+        """주황·노랑·파랑 안전모 색이면 내지 않고 그 사람을 더 보지 않음(hai, 파랑은 12/07)."""
+        return self._is_color_helmet(session['crops'])
 
     def process(self, tracks, track_map, frame, fid, **kwargs):
         """tracks·track_map(메인 모델)은 쓰지 않습니다. topdown_tracks·helmet_tracks는 [x1, y1, x2, y2, 추적 번호, 점수, 클래스]."""
