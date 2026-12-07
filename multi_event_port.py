@@ -335,11 +335,7 @@ def load_system_config():
                               "helmet_color_min_height_ratio": 0.075, "helmet_color_min_ratio": 0.25,
                               "helmet_color_hsv": [[0, 180, 0, 60, 170], [20, 35, 90, 255, 120],
                                                    [0, 20, 140, 255, 120], [95, 130, 90, 255, 70]],
-                              "color_on_source": True, "min_box_hw_ratio": 1.4, "groups": {}, "group_cooldown_sec": 30.0,
-                              # 12/08 PPE만 쓰는 사람 점수 기준(모델 기준과 따로라 얼굴 가리기는 그대로, 0이면 끔): 유리 너머 사람 오탐용.
-                              # 4호기 22·23시 녹화 판독에서 0.6이면 창 너머 형체 20장 중 19장·부스 안 27장 중 11장이 빠지지만
-                              # 검은 비옷 미착용 추적 23명 중 2명이 통째로 빠져(0.55여도 2명) 기본은 끔. 1·2호기는 모델 기준이 0.7
-                              "min_person_score": 0.0},
+                              "color_on_source": True, "min_box_hw_ratio": 1.4, "groups": {}, "group_cooldown_sec": 30.0},
             # 안전조끼 미착용(11/29): 안전모와 같은 시간 규칙. 사람 몸(위 10~80%) 안에 조끼 상자가 조끼 면적의 vest_min_ioa 넘게
             # 들어가면 입은 것. 조끼 모델은 vest_infer_interval_sec마다만 돌림(NPU 아낌). 관제 번호 없음 = 단말에만 저장
             # (관제 PPE_DETECT 16은 안전모와 같이 쓰도록 준비됐지만 조끼는 보내지 않음, 11/30 사용자 결정).
@@ -353,7 +349,7 @@ def load_system_config():
             NO_VEST_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": None, "blur_face": True,
                             "blur_plate": True, "min_streak_sec": 1.0, "trigger_total_sec": 2.0, "max_gap_sec": 1.5,
                             "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55,
-                            "vest_min_ioa": 0.5, "vest_infer_interval_sec": 0.5, "min_person_score": 0.0,
+                            "vest_min_ioa": 0.5, "vest_infer_interval_sec": 0.5,
                             "vest_color_min_height_ratio": 0.055, "vest_color_min_ratio": 0.15,
                             "vest_color_hsv": [[25, 60, 100, 80], [2, 22, 80, 60]], "color_on_source": True, "min_box_hw_ratio": 1.4,
                             # 12/07 밤 범위: 4호기 녹화 20·21시 몸통 판독(주황 조끼 30·노랑 조끼 34·검은·회색 우비 23)에서 입은 사람
@@ -6568,8 +6564,6 @@ class NoHelmetDetector(BaseEventDetector):
         # 사람 상자 높이/폭이 이보다 작으면 판정 안 함: 창문 너머 상반신(1.0~1.3)·다리만 잡힌 상자(중앙 1.1)를 뺌.
         # 허리 숙인 작업자도 빠짐(12/01 2호기 조끼 입은 사람 68명 중 9명이 1.4 미만). 0이면 끔
         self.min_box_hw_ratio = float(config.get("min_box_hw_ratio", 0.0))
-        # 사람 점수(추적의 이번 검출 점수)가 이보다 낮으면 판정 안 함(12/08, 유리 너머·창 너머 사람). 0이면 끔
-        self.min_person_score = float(config.get("min_person_score", 0.0))
         self.red_helmet_tids = set()
         self.in_vehicle_tids = set()   # 차량 안에서 본 사람 추적 번호(차량 검출이 깜빡여도 계속 뺌)
         self._stats = None
@@ -6758,7 +6752,6 @@ class NoHelmetDetector(BaseEventDetector):
             if (p_tid in self.red_helmet_tids or p_tid in self.in_vehicle_tids or py1 <= ignore_y
                     or (w_img is not None and (px1 <= EDGE_PX or px2 >= w_img - EDGE_PX))
                     or py2 - py1 < self.min_box_hw_ratio * (px2 - px1)
-                    or float(p[5]) < self.min_person_score
                     or not self._in_roi(((px1 + px2) / 2, py2))):
                 continue
             hit = self._match(p_tid, (px1, py1, px2, py2))
