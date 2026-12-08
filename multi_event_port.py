@@ -5008,7 +5008,11 @@ YT_DEFAULT_CONFIG = {
     "static_person_px": 1.5,
     # 위험구역(노랑) 가로 = 빈 샤시 높이(차선 방향 길이) × 이 값, 샤시 가운데 기준입니다. 높이는 빈 샤시 그대로입니다.
     # 예: 1.5면 가로가 샤시 높이의 1.5배. 사람 진입(yt_zone_person) 설정에 적습니다. 12/03 기본 1.0 → 0.42(2호기 226 시험 설정).
-    "danger_zone_width_ratio": 1.3,  # 12/08 사용자 "1호기처럼": 작업 차선 + 좌우 2차선(샤시 길이 × 1.3 / 2 = 가운데에서 ±2.5차선, 차선 약 112px)
+    "danger_zone_width_ratio": 1.3,
+    # 스프레더 방식(spreader_proxy) 카메라는 위험구역을 착지 지점(F) 기준으로(12/09 사용자: 20ft는 샤시 가운데가 아니라 착지 지점,
+    # 2호기 PLC 방식과 같은 모양): 차선 방향은 F 길이 + 양 끝 F 길이 × hds_landing_margin_l(2호기 hds_margin_l 0.15), 가로 폭은 그대로.
+    "hds_at_landing": True,
+    "hds_landing_margin_l": 0.15,  # 12/08 사용자 "1호기처럼": 작업 차선 + 좌우 2차선(샤시 길이 × 1.3 / 2 = 가운데에서 ±2.5차선, 차선 약 112px)
     # 운전자 하차 구역(주황, 11/30 요청): 위 위험구역이 켜진 동안 감시 중인 YT 헤드 상자를 x축 양쪽으로 헤드 폭 × 이 값씩
     # 키운 구역을 하나 더 두고, 사람이 있으면 같은 사람 진입 이벤트(reason driver_alighting_zone)로 알람합니다
     # (머무름·제자리 빼기 기준도 같음). 0이면 끔. 현장 보정 전 처음 값이고, 사람 진입(yt_zone_person) 설정에 적습니다.
@@ -5106,16 +5110,32 @@ def _yt_boxes_touch(a, b):
     return a[0] <= b[2] and b[0] <= a[2] and a[1] <= b[3] and b[1] <= a[3]
 
 
-def yt_danger_zone(chassis_box, axis, width_ratio):
+def yt_danger_zone(chassis_box, axis, width_ratio, chassis_length=None, landing_box=None, landing_margin_l=0.15):
     """빈 샤시 박스로 만든 위험구역(노랑) [x1, y1, x2, y2].
 
-    높이(차선 방향)는 샤시 박스 그대로이고, 가로(차선을 가로지르는 방향)는 샤시 높이 × width_ratio를
-    샤시 가운데에 둡니다. axis는 차선 방향("y" 세로 차선, "x" 가로 차선)입니다."""
+    높이(차선 방향)는 샤시 박스 그대로이고, 가로(차선을 가로지르는 방향)는 샤시 길이 × width_ratio를
+    샤시 가운데에 둡니다. axis는 차선 방향("y" 세로 차선, "x" 가로 차선)입니다.
+    chassis_length: 샤시 전체 길이(YTUnit.length, 반 샤시는 상자 2배). 주면 폭을 이 길이로 잡습니다(12/09: 20ft 하나 실린
+      트윈 샤시가 반 샤시로 잡히면 상자가 빈 절반만이라 폭이 절반이 되던 것). 없으면 상자 길이(예전과 같음).
+    landing_box: 스프레더가 내려앉을 자리 F(spreader_proxy). 주면 2호기 PLC 방식처럼 착지 지점 기준으로 잡습니다(12/09 사용자:
+      20ft는 샤시 가운데가 아니라 착지 지점): 차선 방향은 F 길이 + 양 끝 F 길이 × landing_margin_l, 가로는 F 가운데에 같은 폭."""
     x1, y1, x2, y2 = chassis_box
-    if axis == "y":
-        half, center = (y2 - y1) * width_ratio / 2.0, (x1 + x2) / 2.0
+    along = 1 if axis == "y" else 0
+    length = float(chassis_length) if chassis_length else (y2 - y1 if along else x2 - x1)
+    half = length * width_ratio / 2.0
+    if landing_box is not None:
+        fx1, fy1, fx2, fy2 = [float(v) for v in landing_box[:4]]
+        if along:
+            grow = (fy2 - fy1) * landing_margin_l
+            center = (fx1 + fx2) / 2.0
+            return [center - half, fy1 - grow, center + half, fy2 + grow]
+        grow = (fx2 - fx1) * landing_margin_l
+        center = (fy1 + fy2) / 2.0
+        return [fx1 - grow, center - half, fx2 + grow, center + half]
+    if along:
+        center = (x1 + x2) / 2.0
         return [center - half, y1, center + half, y2]
-    half, center = (x2 - x1) * width_ratio / 2.0, (y1 + y2) / 2.0
+    center = (y1 + y2) / 2.0
     return [x1, center - half, x2, center + half]
 
 
@@ -6320,7 +6340,10 @@ class YTZonePersonDetector(_YTDetectorBase):
                                                   "approach", "lane_t", "t_drop", "lane")}}
             return [(where, drop["hds_zone"])] if drop["hds_open"] else []
         ratio = float(self.config["danger_zone_width_ratio"])
-        return [(unit, yt_danger_zone(unit["chassis_box"], unit["axis"], ratio))
+        at_landing = bool(self.config.get("hds_at_landing", True))
+        margin_l = float(self.config.get("hds_landing_margin_l", 0.15))
+        return [(unit, yt_danger_zone(unit["chassis_box"], unit["axis"], ratio, unit.get("chassis_length"),
+                                      ((unit.get("proxy") or {}).get("box") if at_landing else None), margin_l))
                 for unit in snapshot.get("units", [])
                 # 스프레더 방식이면 스프레더 바닥면이 그 YT 자리에 닿아 있는 동안만(spreader_over, 방식을 안 쓰면 None)
                 if unit["armed"] and (unit["plc"] is None or unit["plc"]["over"]) and unit.get("spreader_over") is not False]
