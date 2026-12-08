@@ -5179,7 +5179,7 @@ class _YTUnit:
         self.drop_since = None
         self.drop_logged = None   # "헤드를 못 봄" 로그를 남긴 창 번호(창마다 한 번)
         self.loaded_seen = None   # 이 YT 샤시 위에 컨테이너가 마지막으로 잡힌 시각(선적 건너뛰기, loaded_pass_sec)
-        self.loaded_box = None    # 그때 컨테이너 상자
+        self.loaded_boxes = []    # 그때 컨테이너 상자들(트윈 20ft는 둘)
         self.pass_logged = None   # "선적이라 건너뜀" 로그를 남긴 창 번호
         # 스프레더 방식(spreader_proxy): F가 이 YT 자리에 닿아 있는지(None = 방식 안 씀), 마지막으로 닿은 시각, 화면·기록용 값
         self.spreader_over = None
@@ -5419,7 +5419,7 @@ class _YTUnit:
         헤드를 못 봤으면 F가 샤시 앞뒤 끝 밖으로 overhang_px 넘게 나감(head_unseen_overhang: 안 보이는 헤드가 그 끝에 있을 수 있음)."""
         self.container = self.container_seen = self.evaluation = self.dev_since = None   # 이 방식에서는 컨테이너 이탈을 안 셈
         hit = None
-        if drop["open"] and drop.get("kind") != "carry" and float(cfg.get("loaded_pass_sec") or 0) > 0                 and self.loaded_seen is not None and self.loaded_seen >= self.stop_since                 and t - self.loaded_seen <= float(cfg["loaded_pass_sec"]) and drop.get("box")                 and _yt_point_in_box(_yt_center(drop["box"]), self.loaded_box):
+        if drop["open"] and drop.get("kind") != "carry" and float(cfg.get("loaded_pass_sec") or 0) > 0                 and self.loaded_seen is not None and self.loaded_seen >= self.stop_since                 and t - self.loaded_seen <= float(cfg["loaded_pass_sec"]) and drop.get("box")                 and any(_yt_point_in_box(_yt_center(drop["box"]), b) for b in self.loaded_boxes):
             # 샤시에 짐이 있는 YT로 빈 스프레더가 내려옴 = 그 짐을 집는 선적(스프레더는 짐 위에 내려앉음)
             if self.pass_logged != drop["carry"]:
                 self.pass_logged = drop["carry"]
@@ -5653,11 +5653,12 @@ class YTDischargeMonitor:
                 # 윗면이 원근으로 샤시 상자보다 크고 비켜 보여(226 04:55 컨테이너 [295,110,440,519] 대 샤시 [387,282,468,548])
                 # 상자 겹침 비율로는 못 셈. 옆 차선(약 116px) 짐은 구역 밖.
                 zone = unit.container_search_zone(cfg)
-                if any(_yt_point_in_box(_yt_center(c.box), zone)
-                       and not any(_yt_intersection(c.box, sp.box) >= 0.3 * min(_yt_box_area(c.box), _yt_box_area(sp.box))
-                                   for sp in spreaders) for c in containers):
+                loaded = [list(c.box) for c in containers if _yt_point_in_box(_yt_center(c.box), zone)
+                          and not any(_yt_intersection(c.box, sp.box) >= 0.3 * min(_yt_box_area(c.box), _yt_box_area(sp.box))
+                                      for sp in spreaders)]
+                if loaded:
                     unit.loaded_seen = t
-                    unit.loaded_box = list(next(c.box for c in containers if _yt_point_in_box(_yt_center(c.box), zone)))
+                    unit.loaded_boxes = loaded
                 unit.update_arming(t, cfg)
                 unit.plc = None if target is None else {
                     "over": yt_plc_over(target, unit.chassis_box, unit.axis, frame_size), "size": target["size"],
