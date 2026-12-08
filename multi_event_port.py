@@ -4828,6 +4828,19 @@ YT_DEFAULT_CONFIG = {
     # YT가 이 시간 동안 보이지 않으면 감시를 끝냅니다. 감시 전에는 헤드나 샤시, 감시 중에는 그 자리의 헤드·빈 샤시·컨테이너·스프레더·
     # 차량 중 하나라도 보이면 YT가 있는 것으로 봅니다(하역 중 헤드·샤시가 짐에 가려지는 건 괜찮음, _YTUnit.keep_alive).
     "release_sec": 3.0,
+    # 선적 건너뛰기(12/08 체크리스트 2번, 사용자: 컨테이너가 샤시에 있고 빈 스프레더가 잡힌 이벤트):
+    #  loaded_pass_sec: 운반 창이 아닌 창(PLC 적하 창·스프레더 방식)에서 그 YT 위에 이 초 안에 컨테이너가 잡혔으면(가운데가 YT 구역 안,
+    #   스프레더와 안 겹침) 빈 스프레더가 그 짐을 집으러 오는 것으로 보고 헤드압착을 안 셈. 0이면 끔. 2-2 226 12/08 적하 창 알람 9건 중 7건이 이 모양.
+    #  pickup_lock_h: PLC로 차선(plc_lanes 트롤리 범위 ± pickup_lane_margin_mm) 안 이 높이 이상(샤시 높이)에서 잠그면 YT에서 짐을 집어
+    #   올리는 선적으로 보고, 트롤리가 잠근 자리에서 pickup_move_mm 넘게 움직이거나 짐이 가장 높이 올라간 곳에서 pickup_descend_mm 넘게
+    #   다시 내려올 때까지 운반 창을 안 엶(짐이 헤드에서 멀어지는 중). 0이면 끔. 12/08 03:20·04:41 운반 창 알람 2건은 H 2837·2873 차선
+    #   잠김 뒤 그 자리에서 들어 올리는 중. 12/01 15:17 실제 압착 시험은 차선 A(T 3184)에서 집어 T 6269까지 갔다 돌아와 내린 것이라
+    #   트롤리가 움직인 뒤로는 보통 운반으로 봐 그대로 잡음.
+    "loaded_pass_sec": 10.0,
+    "pickup_lock_h": 2650,
+    "pickup_lane_margin_mm": 150,
+    "pickup_move_mm": 300,
+    "pickup_descend_mm": 100,
     # 낙하 위치·스프레더 방식에서 헤드가 지금 안 보일 때 마지막으로 본 헤드 상자를 쓰는 조건(12/08, _YTUnit.check_drop):
     # 본 지 head_memory_sec 안이고 그 상자가 F에 head_memory_min_ioa 넘게 들 때(가장자리에 걸친 정도로는 안 셈).
     # 헤드가 보이면 지금 상자만 씁니다. 전에는 기억한 헤드·이번 정차의 가장 큰 헤드를 min_ioa(0.2)로 써서 F 가장자리에 걸린
@@ -5160,6 +5173,8 @@ class _YTUnit:
         self.drop = None          # PLC 낙하 위치 방식(plc_drop)에서 이 YT가 낙하 바닥면에 걸린 상태(check_drop)
         self.drop_since = None
         self.drop_logged = None   # "헤드를 못 봄" 로그를 남긴 창 번호(창마다 한 번)
+        self.loaded_seen = None   # 이 YT 샤시 위에 컨테이너가 마지막으로 잡힌 시각(선적 건너뛰기, loaded_pass_sec)
+        self.pass_logged = None   # "선적이라 건너뜀" 로그를 남긴 창 번호
         # 스프레더 방식(spreader_proxy): F가 이 YT 자리에 닿아 있는지(None = 방식 안 씀), 마지막으로 닿은 시각, 화면·기록용 값
         self.spreader_over = None
         self.spreader_seen = None
@@ -5398,6 +5413,14 @@ class _YTUnit:
         헤드를 못 봤으면 F가 샤시 앞뒤 끝 밖으로 overhang_px 넘게 나감(head_unseen_overhang: 안 보이는 헤드가 그 끝에 있을 수 있음)."""
         self.container = self.container_seen = self.evaluation = self.dev_since = None   # 이 방식에서는 컨테이너 이탈을 안 셈
         hit = None
+        if drop["open"] and drop.get("kind") != "carry" and float(cfg.get("loaded_pass_sec") or 0) > 0                 and self.loaded_seen is not None and self.loaded_seen >= self.stop_since                 and t - self.loaded_seen <= float(cfg["loaded_pass_sec"]):
+            # 샤시에 짐이 있는 YT로 빈 스프레더가 내려옴 = 그 짐을 집는 선적(스프레더는 짐 위에 내려앉음)
+            if self.pass_logged != drop["carry"]:
+                self.pass_logged = drop["carry"]
+                logger.info(f"[YT] {self.name} YT{self.uid} 샤시 위 컨테이너({t - self.loaded_seen:.1f}초 전에 봄)를 집으러 오는 빈 스프레더라 "
+                            f"헤드압착 판정 건너뜀(창 {drop.get('kind') or 'spreader'})")
+            self.drop = self.drop_since = None
+            return
         if drop["open"]:
             F = drop["box"]
             if self.head is not None and self.head_seen >= self.stop_since:
@@ -5620,6 +5643,14 @@ class YTDischargeMonitor:
             proxy = self._usable_proxy(frame_size) if drop is None and target is None and frame_size else None
             locked = cfg["keep_while_locked"] and plc is not None and plc["spreader_twistLock"] is True
             for unit in self.units:
+                # 샤시 위 컨테이너(선적 건너뛰기): 가운데가 이 YT 구역(container_search_zone) 안이고 스프레더와 안 겹침(매달린 짐 아님).
+                # 윗면이 원근으로 샤시 상자보다 크고 비켜 보여(226 04:55 컨테이너 [295,110,440,519] 대 샤시 [387,282,468,548])
+                # 상자 겹침 비율로는 못 셈. 옆 차선(약 116px) 짐은 구역 밖.
+                zone = unit.container_search_zone(cfg)
+                if any(_yt_point_in_box(_yt_center(c.box), zone)
+                       and not any(_yt_intersection(c.box, sp.box) >= 0.3 * min(_yt_box_area(c.box), _yt_box_area(sp.box))
+                                   for sp in spreaders) for c in containers):
+                    unit.loaded_seen = t
                 unit.update_arming(t, cfg)
                 unit.plc = None if target is None else {
                     "over": yt_plc_over(target, unit.chassis_box, unit.axis, frame_size), "size": target["size"],
@@ -5739,11 +5770,25 @@ class YTDischargeMonitor:
             self._t_prev, self._t_last = self._t_last, T
         locked = plc["spreader_twistLock"] is True
         if not locked:
-            self._lock_h, self._lifted = None, False
+            self._lock_h, self._lifted, self._pickup = None, False, False
         elif self._lock_prev is False:
             # 잠긴 순간의 높이. 앱을 켠 뒤·PLC가 끊겼다 돌아왔을 때 이미 잠겨 있으면 이번 운반은 안 봅니다.
             self._lock_h = H
-        if self._lock_h is not None and self._lock_h - H >= pd["lock_lift"]:
+            margin = float(self.config.get("pickup_lane_margin_mm", 150))
+            low = float(self.config.get("pickup_lock_h") or 0)
+            self._pickup = bool(low) and H >= low and any(
+                row["trolley_mm"][0] - margin <= T <= row["trolley_mm"][1] + margin for row in self.config.get("plc_lanes") or [])
+            self._pickup_at = (T, H)
+            if self._pickup:
+                logger.info(f"[YT] {self.name} 차선 샤시 높이에서 잠김(H={H}, T={T}): YT에서 짐을 집어 올리는 선적으로 보고 "
+                            f"트롤리가 움직이거나 다시 내려올 때까지 운반 창 안 엶")
+        if locked and getattr(self, "_pickup", False):
+            t0, top = self._pickup_at[0], min(self._pickup_at[1], H)
+            self._pickup_at = (t0, top)
+            if abs(T - t0) > float(self.config.get("pickup_move_mm", 300)) or H - top > float(self.config.get("pickup_descend_mm", 100)):
+                self._pickup = False
+                logger.info(f"[YT] {self.name} 선적 들어 올림 끝(트롤리 {T - t0:+d}mm, 가장 높이 {top}에서 {H - top:+d}): 운반으로 봄")
+        if self._lock_h is not None and self._lock_h - H >= pd["lock_lift"] and not getattr(self, "_pickup", False):
             self._lifted = True
         self._lock_prev = locked
         hist, span = self._plc_hist, float(pd["t_still_sec"])
