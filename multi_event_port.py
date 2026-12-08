@@ -5844,7 +5844,9 @@ class YTDischargeMonitor:
     def _spreader_drop(unit, spreaders, t, proxy, frame_size, cfg):
         """스프레더 방식(spreader_proxy, 12/01): 이 YT 자리(container_search_zone)에 닿은 스프레더 상자를 offset_px만큼 옮긴
         바닥면 F로 check_drop이 받는 값을 만듭니다. 스프레더가 lost_grace_sec 안에 안 보이면 마지막 F로 이어 봅니다."""
-        offset = proxy.get("offset_px") or (0.0, 0.0)   # 높이 보정(height)을 쓰면 없어도 됨
+        # offset_px: 높이 보정(height)을 쓸 때도 줄인 뒤 더합니다(12/08: 226 세로 맞춤에서 PLC F와 남는 쏠림 (−16, 6)px,
+        # 빼면 가운데 오차 중앙 23 → 13px). 높이 보정에 offset_px가 없으면 전과 같습니다.
+        offset = proxy.get("offset_px") or (0.0, 0.0)
         dx = offset[0] * frame_size[0] / proxy["ref_w"]
         dy = offset[1] * frame_size[1] / proxy["ref_h"]
         zone, centre = unit.container_search_zone(cfg), _yt_center(unit.chassis_box)
@@ -5854,10 +5856,14 @@ class YTDischargeMonitor:
             feet = (yt_height_footprint(s.box, hcfg, proxy, frame_size) for s in spreaders)
             boxes = [f[1] for f in feet if f is not None and f[0] <= float(hcfg.get("max_scale", 1.25))]
         else:
-            boxes = [[s.box[0] + dx, s.box[1] + dy, s.box[2] + dx, s.box[3] + dy] for s in spreaders]
+            boxes = [s.box for s in spreaders]
+        boxes = [[b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy] for b in boxes]
         boxes = [b for b in boxes if _yt_boxes_touch(b, zone)]
         if boxes:
             unit.spreader_seen = t
+            # 짐(F)이 이 YT 위에 있는 동안은 헤드·샤시가 가려져 안 보여도 YT가 있는 것으로 봅니다(12/08 YT 추적 완화:
+            # PLC 없이는 헤드가 가려지고 release_sec 3초 뒤 감시가 끝나 12/01 15:17 실제 압착을 놓침. PLC 방식은 잠김 동안 유지).
+            unit.last_seen = t
             box = min(boxes, key=lambda b: math.dist(_yt_center(b), centre))
         else:
             box = (unit.drop_box if unit.spreader_seen is not None and t - unit.spreader_seen <= cfg["lost_grace_sec"]
