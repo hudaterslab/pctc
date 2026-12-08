@@ -4854,6 +4854,13 @@ YT_DEFAULT_CONFIG = {
     # 위험구역(노랑) 가로 = 빈 샤시 높이(차선 방향 길이) × 이 값, 샤시 가운데 기준입니다. 높이는 빈 샤시 그대로입니다.
     # 예: 1.5면 가로가 샤시 높이의 1.5배. 사람 진입(yt_zone_person) 설정에 적습니다. 12/03 기본 1.0 → 0.42(2호기 226 시험 설정).
     "danger_zone_width_ratio": 0.42,
+    # 차선 수로 위험구역 폭 정하기(12/08 사용자: 작업 차선 좌우로 2차선씩): hds_lane_px(이 카메라 차선 하나 폭, 앱 처리 화면
+    # 1280 기준 px)를 적으면 위 비율·plc_drop hds_margin_w 대신 가운데에서 (0.5 + hds_side_lanes) 차선씩 폭을 줍니다.
+    # 가운데·길이: PLC 낙하 자리나 스프레더 F가 있으면 F(20ft·40ft·트윈 길이가 다름, 실린 자리를 따라감) ± F 길이 × hds_len_margin,
+    # 없으면(컨테이너 추적) 샤시 전체(20ft가 앞뒤 어디 실릴지 모름). 226 차선 116px(PLC CPS 차선 3·1 트롤리 822 × 0.2826 ÷ 2).
+    "hds_lane_px": None,
+    "hds_side_lanes": 2.0,
+    "hds_len_margin": 0.15,
     # 운전자 하차 구역(주황, 11/30 요청): 위 위험구역이 켜진 동안 감시 중인 YT 헤드 상자를 x축 양쪽으로 헤드 폭 × 이 값씩
     # 키운 구역을 하나 더 두고, 사람이 있으면 같은 사람 진입 이벤트(reason driver_alighting_zone)로 알람합니다
     # (머무름·제자리 빼기 기준도 같음). 0이면 끔. 현장 보정 전 처음 값이고, 사람 진입(yt_zone_person) 설정에 적습니다.
@@ -5801,6 +5808,10 @@ class YTDischargeMonitor:
             half_l, half_w = length * sy / 2.0, pd["width_px"] * sx / 2.0
             box = [cx - half_w, cy - half_l, cx + half_w, cy + half_l]
             zone = _yt_expand(box, pd["hds_margin_w"] * pd["width_px"] * sx, pd["hds_margin_l"] * length * sy)
+            lane_px = self.config.get("hds_lane_px")
+            if lane_px:   # 차선 수로 폭(가운데 F에서 좌우 (0.5 + hds_side_lanes) 차선, 12/08)
+                half = (0.5 + float(self.config.get("hds_side_lanes", 2.0))) * float(lane_px) * frame_size[0] / 1280.0
+                zone = [cx - half, zone[1], cx + half, zone[3]]
             if all(k in pd for k in ("ground_x0", "ground_q", "ground_y")):
                 # 위험구역은 짐 높이(F)가 아니라 작업자 발이 있는 바닥 높이 자리로 옮깁니다(크기는 그대로, 바닥 자리보다 조금 큼).
                 # 226: 바닥 x = 216 + 0.187 × (T − 3195)(차선 페인트), y 400(소실점·위아래 배율). 11/28
@@ -6124,10 +6135,28 @@ class YTZonePersonDetector(_YTDetectorBase):
                                                   "approach", "lane_t", "t_drop", "lane")}}
             return [(where, drop["hds_zone"])] if drop["hds_open"] else []
         ratio = float(self.config["danger_zone_width_ratio"])
-        return [(unit, yt_danger_zone(unit["chassis_box"], unit["axis"], ratio))
-                for unit in snapshot.get("units", [])
-                # 스프레더 방식이면 스프레더 바닥면이 그 YT 자리에 닿아 있는 동안만(spreader_over, 방식을 안 쓰면 None)
-                if unit["armed"] and (unit["plc"] is None or unit["plc"]["over"]) and unit.get("spreader_over") is not False]
+        lane_px = self.config.get("hds_lane_px")
+        out = []
+        for unit in snapshot.get("units", []):
+            # 스프레더 방식이면 스프레더 바닥면이 그 YT 자리에 닿아 있는 동안만(spreader_over, 방식을 안 쓰면 None)
+            if not (unit["armed"] and (unit["plc"] is None or unit["plc"]["over"]) and unit.get("spreader_over") is not False):
+                continue
+            if not lane_px:
+                out.append((unit, yt_danger_zone(unit["chassis_box"], unit["axis"], ratio)))
+                continue
+            # 차선 수로 폭(12/08): 가운데·길이는 스프레더 F가 있으면 F(실린 자리·크기를 따라감), 없으면 샤시 전체.
+            # shortcut: 앱 처리 화면 가로 1280 기준 px로 봄(YT 카메라 모두 1280x720), 다른 크기면 비율을 넣을 것
+            F = (unit.get("proxy") or {}).get("box")
+            base = F or unit["chassis_box"]
+            ax = 1 if unit["axis"] == "y" else 0
+            half = (0.5 + float(self.config.get("hds_side_lanes", 2.0))) * float(lane_px)
+            grow = float(self.config.get("hds_len_margin", 0.15)) * (base[ax + 2] - base[ax]) if F else 0.0
+            mid = (base[1 - ax] + base[3 - ax]) / 2.0
+            zone = [0.0] * 4
+            zone[1 - ax], zone[3 - ax] = mid - half, mid + half
+            zone[ax], zone[ax + 2] = base[ax] - grow, base[ax + 2] + grow
+            out.append((unit, zone))
+        return out
 
     def driver_zones(self, snapshot, zones):
         """운전자 하차 구역(driver_zone_ratio): 위험구역(zones = danger_zones)이 켜진 동안, 헤드를 본 감시 중 YT마다
