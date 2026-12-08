@@ -246,7 +246,12 @@ def load_system_config():
         # stale_sec: plc_update_at(차선은 lane_updated_at)이 이 시간(초) 넘게 안 바뀌면 끊긴 것으로 보고 영상만으로 판정합니다.
         #   PLC가 값이 그대로여도 주기적으로 보낸다고 보고 정한 값입니다(보내는 주기 확인 필요).
         "plc_cps": {"url": "http://localhost:24000/api/v1/edge/cpsPlc", "interval_sec": 1.0, "timeout_sec": 3.0,
-                    "use_for_events": True, "stale_sec": 5.0},
+                    "use_for_events": True, "stale_sec": 5.0,
+                    # 공중 잠김(12/08): 마지막 착지 신호(spreader_landPin)에서 이 초 넘게 지나 잠기면 짐 없는 잠김으로 보고, 풀릴 때까지
+                    # 판정에는 안 잠긴 것으로 줍니다(낙하 자리 운반 창·HDS 잠김 구역·잠김 동안 감시 유지·작업중 출발). 0이면 끔.
+                    # 2호기 12/07~08 잠김 263회 중 정상 257회는 착지 신호와 같은 초(최대 1초)에 잠겼고, 공중 6회는 10~55초 전이거나
+                    # 10분 안에 없었음(12/07 12:58 잠근 채 들어 올려 42초 운반, 15:44 잠근 채 17분 움직임).
+                    "air_lock_land_sec": 3.0},
         # 크레인 상태(CraneState, 12/03 그림자 단계): PLC 값만으로 크레인 상태 하나를 정해 [CRANE] 로그와 이벤트 기록에 남깁니다.
         # 판정에는 아직 안 씁니다. lanes: 차선 이름·트롤리 범위(2호기 11/28~12/03 PLC 기록에서 잠김·풀림이 몰린 곳,
         # A 3150~3250·B 3950~4050). ship_t 이상은 배 쪽. low_h: hoist_pos가 이 값 이상(이보다 낮음)이면 "낮음"(사용자 12/03).
@@ -4955,6 +4960,24 @@ YT_DEFAULT_CONFIG = {
     # YT가 이 시간 동안 보이지 않으면 감시를 끝냅니다. 감시 전에는 헤드나 샤시, 감시 중에는 그 자리의 헤드·빈 샤시·컨테이너·스프레더·
     # 차량 중 하나라도 보이면 YT가 있는 것으로 봅니다(하역 중 헤드·샤시가 짐에 가려지는 건 괜찮음, _YTUnit.keep_alive).
     "release_sec": 3.0,
+    # 선적 건너뛰기(12/08 체크리스트 2번, 사용자: 컨테이너가 샤시에 있고 빈 스프레더가 잡힌 이벤트):
+    #  loaded_pass_sec: 운반 창이 아닌 창(PLC 적하 창·스프레더 방식)에서 그 YT 위에 이 초 안에 컨테이너가 잡혔고(가운데가 YT 구역 안,
+    #   스프레더와 안 겹침) 스프레더가 내려앉을 자리 F의 가운데가 그 컨테이너 상자 안이면 짐을 집는 것으로 보고 헤드압착을 안 셈. F 가운데가
+    #   헤드 쪽이면(스프레더가 비켜 헤드로 내려옴) 그대로 판정(12/08 사용자: 선적에서 스프레더가 YT로 올 때 헤드압착이 필요). 0이면 끔.
+    #   2-2 226 12/08 적하 창 알람 9건 중 7건이 짐 위로 내려오는 모양(05:16:19 F는 컨테이너 두 개 위, 헤드 겹침 0.21).
+    #  hds_on_loading: PLC 적하 창(빈 스프레더가 YT 짐을 집으러 내려옴)에도 HDS 구역을 켤지. 기본 끔(12/08 사용자: 선적은 짐을 집어
+    #   올려 떠날 때 일정 높이까지 HDS = 잠김 + hds_lock_h). 226 12/07~08 HDS 193건 중 122건이 선적 접근.
+    #  pickup_lock_h: PLC로 차선(plc_lanes 트롤리 범위 ± pickup_lane_margin_mm) 안 이 높이 이상(샤시 높이)에서 잠그면 YT에서 짐을 집어
+    #   올리는 선적으로 보고, 트롤리가 잠근 자리에서 pickup_move_mm 넘게 움직이거나 짐이 가장 높이 올라간 곳에서 pickup_descend_mm 넘게
+    #   다시 내려올 때까지 운반 창을 안 엶(짐이 헤드에서 멀어지는 중). 0이면 끔. 12/08 03:20·04:41 운반 창 알람 2건은 H 2837·2873 차선
+    #   잠김 뒤 그 자리에서 들어 올리는 중. 12/01 15:17 실제 압착 시험은 차선 A(T 3184)에서 집어 T 6269까지 갔다 돌아와 내린 것이라
+    #   트롤리가 움직인 뒤로는 보통 운반으로 봐 그대로 잡음.
+    "loaded_pass_sec": 10.0,
+    "hds_on_loading": False,
+    "pickup_lock_h": 2650,
+    "pickup_lane_margin_mm": 150,
+    "pickup_move_mm": 300,
+    "pickup_descend_mm": 100,
     # 낙하 위치·스프레더 방식에서 헤드가 지금 안 보일 때 마지막으로 본 헤드 상자를 쓰는 조건(12/08, _YTUnit.check_drop):
     # 본 지 head_memory_sec 안이고 그 상자가 F에 head_memory_min_ioa 넘게 들 때(가장자리에 걸친 정도로는 안 셈).
     # 헤드가 보이면 지금 상자만 씁니다. 전에는 기억한 헤드·이번 정차의 가장 큰 헤드를 min_ioa(0.2)로 써서 F 가장자리에 걸린
@@ -5287,6 +5310,9 @@ class _YTUnit:
         self.drop = None          # PLC 낙하 위치 방식(plc_drop)에서 이 YT가 낙하 바닥면에 걸린 상태(check_drop)
         self.drop_since = None
         self.drop_logged = None   # "헤드를 못 봄" 로그를 남긴 창 번호(창마다 한 번)
+        self.loaded_seen = None   # 이 YT 샤시 위에 컨테이너가 마지막으로 잡힌 시각(선적 건너뛰기, loaded_pass_sec)
+        self.loaded_boxes = []    # 그때 컨테이너 상자들(트윈 20ft는 둘)
+        self.pass_logged = None   # "선적이라 건너뜀" 로그를 남긴 창 번호
         # 스프레더 방식(spreader_proxy): F가 이 YT 자리에 닿아 있는지(None = 방식 안 씀), 마지막으로 닿은 시각, 화면·기록용 값
         self.spreader_over = None
         self.spreader_seen = None
@@ -5525,6 +5551,14 @@ class _YTUnit:
         헤드를 못 봤으면 F가 샤시 앞뒤 끝 밖으로 overhang_px 넘게 나감(head_unseen_overhang: 안 보이는 헤드가 그 끝에 있을 수 있음)."""
         self.container = self.container_seen = self.evaluation = self.dev_since = None   # 이 방식에서는 컨테이너 이탈을 안 셈
         hit = None
+        if drop["open"] and drop.get("kind") != "carry" and float(cfg.get("loaded_pass_sec") or 0) > 0                 and self.loaded_seen is not None and self.loaded_seen >= self.stop_since                 and t - self.loaded_seen <= float(cfg["loaded_pass_sec"]) and drop.get("box")                 and any(_yt_point_in_box(_yt_center(drop["box"]), b) for b in self.loaded_boxes):
+            # 샤시에 짐이 있는 YT로 빈 스프레더가 내려옴 = 그 짐을 집는 선적(스프레더는 짐 위에 내려앉음)
+            if self.pass_logged != drop["carry"]:
+                self.pass_logged = drop["carry"]
+                logger.info(f"[YT] {self.name} YT{self.uid} 샤시 위 컨테이너({t - self.loaded_seen:.1f}초 전에 봄)를 집으러 오는 빈 스프레더라 "
+                            f"헤드압착 판정 건너뜀(창 {drop.get('kind') or 'spreader'})")
+            self.drop = self.drop_since = None
+            return
         if drop["open"]:
             F = drop["box"]
             if self.head is not None and self.head_seen >= self.stop_since:
@@ -5747,6 +5781,16 @@ class YTDischargeMonitor:
             proxy = self._usable_proxy(frame_size) if drop is None and target is None and frame_size else None
             locked = cfg["keep_while_locked"] and plc is not None and plc["spreader_twistLock"] is True
             for unit in self.units:
+                # 샤시 위 컨테이너(선적 건너뛰기): 가운데가 이 YT 구역(container_search_zone) 안이고 스프레더와 안 겹침(매달린 짐 아님).
+                # 윗면이 원근으로 샤시 상자보다 크고 비켜 보여(226 04:55 컨테이너 [295,110,440,519] 대 샤시 [387,282,468,548])
+                # 상자 겹침 비율로는 못 셈. 옆 차선(약 116px) 짐은 구역 밖.
+                zone = unit.container_search_zone(cfg)
+                loaded = [list(c.box) for c in containers if _yt_point_in_box(_yt_center(c.box), zone)
+                          and not any(_yt_intersection(c.box, sp.box) >= 0.3 * min(_yt_box_area(c.box), _yt_box_area(sp.box))
+                                      for sp in spreaders)]
+                if loaded:
+                    unit.loaded_seen = t
+                    unit.loaded_boxes = loaded
                 unit.update_arming(t, cfg)
                 unit.plc = None if target is None else {
                     "over": yt_plc_over(target, unit.chassis_box, unit.axis, frame_size), "size": target["size"],
@@ -5866,11 +5910,25 @@ class YTDischargeMonitor:
             self._t_prev, self._t_last = self._t_last, T
         locked = plc["spreader_twistLock"] is True
         if not locked:
-            self._lock_h, self._lifted = None, False
+            self._lock_h, self._lifted, self._pickup = None, False, False
         elif self._lock_prev is False:
             # 잠긴 순간의 높이. 앱을 켠 뒤·PLC가 끊겼다 돌아왔을 때 이미 잠겨 있으면 이번 운반은 안 봅니다.
             self._lock_h = H
-        if self._lock_h is not None and self._lock_h - H >= pd["lock_lift"]:
+            margin = float(self.config.get("pickup_lane_margin_mm", 150))
+            low = float(self.config.get("pickup_lock_h") or 0)
+            self._pickup = bool(low) and H >= low and any(
+                row["trolley_mm"][0] - margin <= T <= row["trolley_mm"][1] + margin for row in self.config.get("plc_lanes") or [])
+            self._pickup_at = (T, H)
+            if self._pickup:
+                logger.info(f"[YT] {self.name} 차선 샤시 높이에서 잠김(H={H}, T={T}): YT에서 짐을 집어 올리는 선적으로 보고 "
+                            f"트롤리가 움직이거나 다시 내려올 때까지 운반 창 안 엶")
+        if locked and getattr(self, "_pickup", False):
+            t0, top = self._pickup_at[0], min(self._pickup_at[1], H)
+            self._pickup_at = (t0, top)
+            if abs(T - t0) > float(self.config.get("pickup_move_mm", 300)) or H - top > float(self.config.get("pickup_descend_mm", 100)):
+                self._pickup = False
+                logger.info(f"[YT] {self.name} 선적 들어 올림 끝(트롤리 {T - t0:+d}mm, 가장 높이 {top}에서 {H - top:+d}): 운반으로 봄")
+        if self._lock_h is not None and self._lock_h - H >= pd["lock_lift"] and not getattr(self, "_pickup", False):
             self._lifted = True
         self._lock_prev = locked
         hist, span = self._plc_hist, float(pd["t_still_sec"])
@@ -5974,7 +6032,8 @@ class YTDischargeMonitor:
                 note(False)
                 self._drop_held = self._grace_since = None
         # 잠김 기준이 켜졌으면 실제 T 자리, 아니면 창(운반·적하)이 열린 동안 그 창의 구역
-        hds_open, hds_zone = (True, lock_zone) if hds_lock else (open_ and (hds_lock is None or kind == "loading"), zone)
+        # 적하 창(빈 스프레더가 YT 짐을 집으러 내려옴)은 hds_on_loading일 때만(12/08 사용자: 선적은 들어 올려 떠날 때 일정 높이까지)
+        hds_open, hds_zone = (True, lock_zone) if hds_lock else             (open_ and (hds_lock is None or (kind == "loading" and bool(self.config.get("hds_on_loading", False)))), zone)
         if hds_open != self._hds_open:
             self._hds_open = hds_open
             if "hds_lock_h" in pd:
@@ -9365,6 +9424,34 @@ def get_npu_usage():
 # crane: 크레인 상태 요약(CraneState.snapshot, PlcCpsPoller가 PLC를 받을 때마다 통째로 바꿔 넣음, 12/03 그림자 단계)
 PLC_CPS_LATEST = {"data": None, "received_at": None, "plc_changed_at": None, "lane_changed_at": None,
                   "plc_bad": None, "lane_bad": None, "crane": None}
+class PlcAirLock:
+    """착지 신호 없이 잠긴 잠김(공중 잠김, 짐 없는 스프레더)을 가려 판정에 줄 PLC 값을 안 잠긴 것으로 바꿉니다(12/08).
+    update(plc, now, limit)를 PLC 값을 받을 때마다 부르고, 바꾼(또는 그대로인) 값을 돌려받습니다. 앱을 켰을 때 이미 잠겨 있으면
+    잠긴 순간을 못 봐 그대로 둡니다. 재생 스크립트도 이 클래스로 같은 판단을 합니다."""
+
+    def __init__(self):
+        self.land_at = self.prev = None
+        self.air = False
+
+    def update(self, plc, now, limit):
+        if plc is None:
+            return None
+        if plc.get("spreader_landPin") is True:
+            self.land_at = now
+        locked = plc.get("spreader_twistLock") is True
+        if locked and self.prev is False:
+            self.air = bool(limit) and (self.land_at is None or now - self.land_at > float(limit))
+            if self.air:
+                ago = "없음" if self.land_at is None else f"{now - self.land_at:.0f}초 전"
+                logger.info(f"[PLC_CPS] 착지 신호 없이 잠김(마지막 착지 {ago}, 기준 {float(limit):g}초): 짐 없는 잠김으로 보고 "
+                            f"풀릴 때까지 판정에는 안 잠긴 것으로 씀. H={plc.get('hoist_pos')} T={plc.get('trolley_pos')}")
+        elif not locked:
+            self.air = False
+        self.prev = locked
+        return dict(plc, spreader_twistLock=False, air_lock=True) if locked and self.air else plc
+
+
+PLC_AIR_LOCK = PlcAirLock()
 PLC_FLAG_KEYS = ("hoist_cmd", "trolley_cmd", "gantry_cmd", "spreader_landPin", "spreader_twistLock",
                  "spreader_twinMode", "hatchCover_mode")
 PLC_INT_KEYS = ("hoist_pos", "trolley_pos", "gantry_pos", "spreader_length")
@@ -9392,6 +9479,8 @@ def plc_cps_ingest(data, now):
         if changed[key] and bads[key] and bads[key] != PLC_CPS_LATEST[key + "_bad"]:
             logger.warning(f"[PLC_CPS] {name} 값 이상이라 판정에 안 씀: {bads[key]}")
     PLC_CPS_LATEST.update(data=data, received_at=time.time(), plc_bad=bads["plc"], lane_bad=bads["lane"])
+    if not bads["plc"]:
+        PLC_AIR_LOCK.update(data, now, SYS_CFG["plc_cps"].get("air_lock_land_sec"))
     for key in ("plc", "lane"):
         if changed[key]:
             PLC_CPS_LATEST[key + "_changed_at"] = now
@@ -9418,6 +9507,8 @@ def plc_cps_now(now=None):
     data = latest["data"]
     if "plc" not in out["why"]:
         out["plc"] = {k: data[k] for k in PLC_FLAG_KEYS + PLC_INT_KEYS}
+        if PLC_AIR_LOCK.air and out["plc"]["spreader_twistLock"] is True:
+            out["plc"].update(spreader_twistLock=False, air_lock=True)   # 공중 잠김: 짐 없는 잠김(PlcAirLock)
     if "lane" not in out["why"]:
         out["lane"] = data["lane"]
     return out
