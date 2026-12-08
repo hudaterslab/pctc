@@ -4972,6 +4972,14 @@ YT_DEFAULT_CONFIG = {
     #   다시 내려올 때까지 운반 창을 안 엶(짐이 헤드에서 멀어지는 중). 0이면 끔. 12/08 03:20·04:41 운반 창 알람 2건은 H 2837·2873 차선
     #   잠김 뒤 그 자리에서 들어 올리는 중. 12/01 15:17 실제 압착 시험은 차선 A(T 3184)에서 집어 T 6269까지 갔다 돌아와 내린 것이라
     #   트롤리가 움직인 뒤로는 보통 운반으로 봐 그대로 잡음.
+    # 헤드를 못 본 YT의 헤드 쪽을 진입 방향으로 추정(12/09, 기본 끔): 샤시만 보인 YT도 감시 전 달려온 방향(샤시 길이 4분의 1 이상)을
+    # 남겨 그쪽을 헤드로 봅니다(YT는 헤드가 앞). 진입을 못 봤으면 이 카메라에서 헤드를 본 감시 YT가 entry_prior_min_count대 이상이고
+    # entry_prior_min_ratio 넘게 한쪽이면 그쪽. 켜면 컨테이너 추적의 end(어느 끝인지 모름)를 head·tail로 나누고, 낙하 위치·스프레더 방식은
+    # 헤드를 못 본 YT도 헤드 쪽 끝 넘침(head_unseen_overhang)으로 판정합니다(스프레더 방식은 overhang_px가 없어도).
+    # 12/09 기록 검증: 진입이 보인 YT 29대 중 26대(90%)가 실제 헤드 쪽과 맞음(틀린 3대 중 2대는 추적 번호가 다른 YT로 넘어간 큰 이동).
+    "head_from_entry": False,
+    "entry_prior_min_ratio": 0.8,
+    "entry_prior_min_count": 5,
     "loaded_pass_sec": 10.0,
     "hds_on_loading": False,
     "pickup_lock_h": 2650,
@@ -5320,6 +5328,7 @@ class _YTUnit:
         self.head = head
         self.chassis = chassis   # 마지막으로 본 빈·반 샤시(샤시만 보인 YT에 헤드를 짝지을 때, view의 헤드 대신)
         self.travel = None       # 헤드가 마지막으로 달려온 (dx, dy). 가상 샤시를 그 반대쪽(지나온 쪽)에 둡니다.
+        self.prior_side = 0      # 이 카메라에서 헤드를 본 YT의 헤드 쪽(head_from_entry 기본값, 모니터가 채움)
         # 헤드를 봤으면 헤드 가운데로, 샤시만 봤으면 샤시 가운데로 정지를 잽니다.
         self.anchor = _yt_center((head or chassis).box)
         self.drive_from = self.anchor   # travel을 재는 기준점(헤드가 헤드 길이 이상 달릴 때마다, 갠트리 이동 중에 옮김)
@@ -5444,6 +5453,14 @@ class _YTUnit:
                 elif abs(drive[self.axis]) >= head.box[self.axis + 2] - head.box[self.axis]:
                     self.travel = drive
                     self.drive_from = center
+            elif chassis is not None:
+                # 샤시만 보인 YT도 달려온 방향을 남깁니다(head_from_entry: 헤드 쪽 추정). 샤시 길이 4분의 1 이상 달렸을 때만.
+                drive = (center[0] - self.drive_from[0], center[1] - self.drive_from[1])
+                if gantry:
+                    self.drive_from = center
+                elif abs(drive[self.axis]) >= 0.25 * self.length:
+                    self.travel = drive
+                    self.drive_from = center
             self.anchor = center
             self.stop_since = t
             self.waited = False
@@ -5563,6 +5580,15 @@ class _YTUnit:
             self.evaluation = None
             self.dev_since = None
 
+    def entry_side(self, cfg):
+        """헤드 쪽(1 = 큰 좌표, -1 = 작은 좌표, 0 = 모름). 헤드를 봤으면 그 자리, 못 봤으면(head_from_entry) 달려온 방향,
+        그것도 없으면 이 카메라 기본(prior_side)."""
+        if self.head_side or not cfg.get("head_from_entry"):
+            return self.head_side
+        if self.travel and self.travel[self.axis]:
+            return 1 if self.travel[self.axis] > 0 else -1
+        return self.prior_side
+
     def check_drop(self, drop, t, cfg):
         """PLC 낙하 위치 방식(plc_drop, 11/28): 창이 열린 동안 짐이 내려앉을 바닥면 F(drop["box"])에 걸린 시간을 셉니다.
         이번 정차에서 헤드를 봤으면 헤드 상자가 F에 min_ioa 넘게 들어감(head_under_load). 헤드가 지금 보이면 지금 상자만 쓰고,
@@ -5596,7 +5622,9 @@ class _YTUnit:
                 # "top"(11/29 재생 746/746). 양쪽을 보면 40ft 샤시 뒤에 내린 20ft가 샤시 뒤쪽을 가려 샤시가 짧게 잡힐 때 뒤 끝으로
                 # 오알람(11/29 02:45). 반대 방향 YT가 나오면 다시 봄(사용자 11/29).
                 top, bottom = self.chassis_box[1] - F[1], F[3] - self.chassis_box[3]
-                over = {"top": top, "bottom": bottom}.get(drop.get("head_end"), max(top, bottom))
+                side = self.entry_side(cfg)
+                end = {1: "bottom", -1: "top"}.get(side) if side and self.axis == 1 else drop.get("head_end")
+                over = {"top": top, "bottom": bottom}.get(end, max(top, bottom))
                 if self.drop_logged != drop["carry"]:
                     self.drop_logged = drop["carry"]
                     logger.info(f"[YT] {self.name} YT{self.uid} 낙하 위치가 샤시에 걸리는데 헤드를 못 봐 헤드압착 판정 못 함: "
@@ -5629,9 +5657,10 @@ class _YTUnit:
         over_high = max(0.0, high - (end + margin))
         cross_offset = center[cross] - _yt_center(self.chassis_box)[cross]
         cross_out = abs(cross_offset) > cfg["cross_offset_ratio"] * self.width
-        head_over = over_high if self.head_side > 0 else over_low
-        tail_over = over_low if self.head_side > 0 else over_high
-        if self.head_side == 0 and max(over_low, over_high) > 0:
+        side = self.entry_side(cfg)   # 헤드를 못 본 YT는 head_from_entry일 때 진입 방향·카메라 기본으로
+        head_over = over_high if side > 0 else over_low
+        tail_over = over_low if side > 0 else over_high
+        if side == 0 and max(over_low, over_high) > 0:
             direction = "end"   # 샤시만 보인 YT: 헤드를 못 봐 어느 끝으로 넘쳤는지 모름
         elif head_over > 0:
             direction = "head"
@@ -5671,7 +5700,7 @@ class _YTUnit:
             "chassis_source": self.chassis_source,
             "head_tid": head.tid, "head_score": head.score,
             "head_label": head.name, "head_class_id": head.cls,
-            "axis": "y" if self.axis == 1 else "x", "head_side": self.head_side,
+            "axis": "y" if self.axis == 1 else "x", "head_side": self.head_side, "entry_side": self.entry_side(cfg),
             "stopped_sec": round(t - self.stop_since, 2),
             "load_area": self.load_area(cfg),
             "container": container, "evaluation": copy.deepcopy(self.evaluation),
@@ -5714,6 +5743,7 @@ class YTDischargeMonitor:
         self._t_last = self._t_prev = None   # 마지막 T와 그 전에 다른 값이었던 T(다가옴 판단)
         self._drop_held = None     # 열려 있는 창의 종류·F·위험구역·T(닫힐 때 close_grace_sec 동안 이어 씀)
         self._grace_since = None   # 열린 창이 닫힐 조건이 된 시각
+        self._side_seen, self._side_count = set(), Counter()   # 헤드를 본 감시 YT의 헤드 쪽 수(head_from_entry 카메라 기본)
         self._hds_open = False     # 사람 진입 위험구역이 켜져 있는지(바뀔 때 로그)
         self.carry = 0             # 낙하 위치 창이 열린 횟수
         # 화면 속 차선 방향(단위 벡터, 앞뒤 구별 없음): 헤드가 헤드 길이 이상 실제로 달린 이동(_YTUnit.travel)을 모아 정합니다
@@ -5801,6 +5831,10 @@ class YTDischargeMonitor:
             proxy = self._usable_proxy(frame_size) if drop is None and target is None and frame_size else None
             locked = cfg["keep_while_locked"] and plc is not None and plc["spreader_twistLock"] is True
             for unit in self.units:
+                if unit.armed and unit.head_side and (unit.uid, unit.cycle) not in self._side_seen:
+                    self._side_seen.add((unit.uid, unit.cycle))
+                    self._side_count[unit.head_side] += 1
+                unit.prior_side = self._prior_side()
                 # 샤시 위 컨테이너(선적 건너뛰기): 가운데가 이 YT 구역(container_search_zone) 안이고 스프레더와 안 겹침(매달린 짐 아님).
                 # 윗면이 원근으로 샤시 상자보다 크고 비켜 보여(226 04:55 컨테이너 [295,110,440,519] 대 샤시 [387,282,468,548])
                 # 상자 겹침 비율로는 못 셈. 옆 차선(약 116px) 짐은 구역 밖.
@@ -5842,6 +5876,14 @@ class YTDischargeMonitor:
             self.snapshot = {"timestamp": t, "units": [unit.view(t, cfg) for unit in self.units], "drop": drop,
                              "lane_dir": self.lane_dir}
             return self.snapshot
+
+    def _prior_side(self):
+        """헤드를 본 감시 YT가 entry_prior_min_count대 이상이고 entry_prior_min_ratio 넘게 한쪽이면 그쪽(head_from_entry 기본값), 아니면 0."""
+        total = sum(self._side_count.values())
+        if total < int(self.config.get("entry_prior_min_count", 5)):
+            return 0
+        side, n = self._side_count.most_common(1)[0]
+        return side if n / total >= float(self.config.get("entry_prior_min_ratio", 0.8)) else 0
 
     def _usable_proxy(self, frame_size):
         """스프레더 방식 설정(spreader_proxy)을 쓸 수 있으면 그 값, 아니면 None. 설정 기준 화면(ref_w × ref_h)과 지금 화면(가로, 세로)의
@@ -5901,7 +5943,8 @@ class YTDischargeMonitor:
         # 헤드를 못 본 YT(샤시만)는 overhang_px를 적은 카메라만 판정합니다: 높이 있는 스프레더는 상자가 길게 보이고, 짐에 가려 짧게 잡힌
         # 샤시만 남은 YT에서 F가 샤시 끝 밖으로 나간 것으로 보입니다(12/01 236 재생, 정상 양하에서 4.4초).
         judged = "overhang_px" in proxy or (unit.head is not None and unit.head_seen is not None
-                                            and unit.head_seen >= unit.stop_since)
+                                            and unit.head_seen >= unit.stop_since) \
+            or (bool(cfg.get("head_from_entry")) and unit.entry_side(cfg) != 0)
         return dict(unit.proxy, open=box is not None and judged, head_end=proxy.get("head_end"), carry=unit.cycle)
 
     def _plc_drop(self, t, plc, frame_size):
