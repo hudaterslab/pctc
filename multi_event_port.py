@@ -5920,7 +5920,12 @@ class YTDischargeMonitor:
         key = "400" if plc["spreader_twinMode"] or plc["spreader_length"] == 400 else str(plc["spreader_length"])
         length = pd["len_px"].get(key)
         sx, sy = frame_size[0] / pd["ref_w"], frame_size[1] / pd["ref_h"]
-        cx, cy = (pd["land_x0"] + pd["land_q"] * (t_drop - pd["land_t0"])) * sx, pd["land_y"] * sy
+        # 차선마다 원근으로 길이·세로 자리가 다름(226 12/07~08: 차선 B 40ft 컨테이너 윗면이 차선 A보다 약 8% 짧고 가운데가 9px
+        # 헤드 쪽): len_q(트롤리 1mm당 길이 비율)·land_yq(1mm당 세로 px). 없으면 0 = 모든 차선 같은 길이·land_y(예전과 같음).
+        if length is not None and pd.get("len_q"):
+            length = length * (1.0 + float(pd["len_q"]) * (t_drop - pd["land_t0"]))
+        cx = (pd["land_x0"] + pd["land_q"] * (t_drop - pd["land_t0"])) * sx
+        cy = (pd["land_y"] + float(pd.get("land_yq") or 0.0) * (t_drop - pd["land_t0"])) * sy
         box = zone = None
         if length is not None:
             # shortcut: 세로 차선(226, 트롤리가 x로 움직임)만 됩니다. 가로 차선 카메라는 가운데 식부터 y로 바꿔야 합니다.
