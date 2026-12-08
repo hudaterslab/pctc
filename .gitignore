@@ -31,3 +31,6 @@ tests/
 
 # 앱 중복 실행 막는 잠금 파일(단말마다 생김)
 .multi_event_port.lock
+
+# 관제 전송 대기열(단말마다 따로)
+send_queue.sqlite3*

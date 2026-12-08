@@ -28,6 +28,7 @@ import concurrent.futures
 import re
 import requests
 import socket
+import sqlite3
 import pytz
 from urllib.parse import urlsplit, quote
 from logging.handlers import TimedRotatingFileHandler, QueueHandler, QueueListener
@@ -228,6 +229,10 @@ def load_system_config():
         "health_check": {"interval_sec": 60, "verify_tls": True},
         "event_api": {"verify_tls": True},
         "video_api": {"verify_tls": True, "timeout_sec": 60},
+        # 관제 전송 대기열(send_queue_*, 12/08). enabled: 끄면 예전처럼 한 번만 보냄. drain_batch: 헬스체크 성공 한 번에 다시 보낼 최대 건수.
+        # retry_read_timeout: 응답을 기다리다 시간이 넘은 건도 다시 보냄. 관제가 이미 저장했을 수 있어 두 번 들어갈 수 있음
+        #   (관제에 중복 거르기 없음, 12/03 7일간 2호기 17건·4호기 2건). 끄면 그런 건은 held로 남기고 다시 안 보냄.
+        "send_queue": {"enabled": True, "drain_batch": 10, "retry_read_timeout": True},
         # timeout_sec: 업로드가 느린 현장(4호기 11/27, 1080p 한 장 12~15초)에서 15초면 화면이 복잡한 카메라 사진이 잘려 20초로 둡니다.
         "roi_snapshot": {"interval_sec": 3600, "verify_tls": True, "timeout_sec": 20},
         # PCTC 인터페이스 서버의 크레인 PLC·CPS 최신 값(문서: http://<단말>:24000/docs). PCTC 단말마다 이 서버가 docker로
@@ -521,7 +526,18 @@ IMAGE_SAVER_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1)
 # 관제 전송(이벤트 사진·영상, ROI 사진) 전용. 관제가 느려도 사진 저장(IMAGE_SAVER_POOL)을 막지 않고, 줄에는 파일 경로만
 # 쌓입니다(사진은 저장한 파일을 읽어 보냄). 일꾼이 1개라 사진 → 영상 순서로 보냅니다.
 EVENT_SEND_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="event-send")
+# shortcut: 이 1000건은 메모리 줄이라 넘치면 대기열(SQLite)에 적기 전에 버려짐. 관제가 막혀도 보내기가 바로 실패해 줄이 잘 안 차서
+#   그대로 둠. 넘쳤다는 경고가 실제로 나오면 넘친 건도 대기열에 적을 것.
 EVENT_SEND_MAX_PENDING = 1000
+# 관제 전송 대기열(12/08 사용자 "SQLite 적용 구현", 12/03 검토): 이벤트 사진·영상을 보내기 직전에 단말 SQLite에 한 줄 적고, 관제가
+# 200·success true를 주면 지웁니다. 끊김·연결 시간 초과·5xx·408·429는 pending으로 남겨 헬스체크가 성공할 때(send_queue_kick)
+# 오래된 것부터 다시 보내고, 앱을 다시 켜도 남습니다. 4xx·success false는 다시 보내도 같아 held, 보관 기간(14일)이 지나 파일이
+# 지워졌으면 expired로 남기고 다시 안 보냅니다(지난 7일 사진 전송 실패 4호기 35%·2호기 13%가 다시 안 보내져 빠졌음, 12/03).
+# ROI 사진·헬스체크는 넣지 않습니다(다음 정기 전송이 대신함). 앱 폴더마다 따로(~/pctc, ~/pctc_ppe), 보관 정리 밖(PROJECT_ROOT).
+SEND_QUEUE_DB = os.path.join(PROJECT_ROOT, "send_queue.sqlite3")
+SEND_QUEUE_LOCK = threading.Lock()
+SEND_QUEUE_DRAINING = threading.Event()   # 다시 보내기가 전송 줄에 하나만 있게
+SEND_QUEUE_META_KEYS = ("event_id", "event_name", "crane_id", "cctv_id", "api_event_type", "collected_at")
 # 녹화가 끝난 영상의 H.264 변환·meta 저장·전송 예약. 카메라 녹화 스레드가 변환(1~2초)을 기다리며 화면을 쌓지 않게 따로 둡니다.
 VIDEO_FINISH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-finish")
 
@@ -1088,6 +1104,102 @@ def receiver_event_type(event_name, configured=None):
     return int(configured) if configured is not None else None
 
 
+def send_queue_exec(sql, args=()):
+    """대기열 DB 한 문장(SELECT면 줄 목록, 아니면 (lastrowid, rowcount)). 꺼져 있거나 DB 오류면 None: 대기열 없이 예전처럼 한 번 보냅니다."""
+    if not SYS_CFG["send_queue"].get("enabled", True):
+        return None
+    try:
+        with SEND_QUEUE_LOCK:
+            conn = sqlite3.connect(SEND_QUEUE_DB, timeout=5)
+            try:
+                with conn:
+                    conn.execute("CREATE TABLE IF NOT EXISTS send_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at REAL, "
+                                 "kind TEXT, file_path TEXT, config_key TEXT, event_meta TEXT, extra_fields TEXT, status TEXT, "
+                                 "attempts INTEGER DEFAULT 0, last_try REAL, last_error TEXT)")
+                    cur = conn.execute(sql, args)
+                    return cur.fetchall() if sql.lstrip().upper().startswith("SELECT") else (cur.lastrowid, cur.rowcount)
+            finally:
+                conn.close()
+    except Exception as error:
+        logger.warning(f"[SEND QUEUE] DB 오류(이번 건은 대기열 없이 보냄): {error}")
+        return None
+
+
+def send_queue_outcome(response=None, error=None):
+    """보내기 결과 → done(지움) / pending(다시 보냄) / held(다시 안 보냄, 업무상 거절) / expired(파일 없음)."""
+    if response is not None:
+        if receiver_response_ok(response):
+            return "done"
+        return "pending" if response.status_code >= 500 or response.status_code in (408, 429) else "held"
+    if isinstance(error, requests.exceptions.ReadTimeout):
+        return "pending" if SYS_CFG["send_queue"].get("retry_read_timeout", True) else "held"
+    if isinstance(error, requests.exceptions.RequestException):
+        return "pending"   # 연결 실패·연결 시간 초과 등: 관제가 못 받음
+    return "expired" if isinstance(error, FileNotFoundError) else "held"
+
+
+def send_queue_finish(queue_id, outcome, reason=""):
+    if queue_id is None:
+        return
+    if outcome == "done":
+        send_queue_exec("DELETE FROM send_queue WHERE id=?", (queue_id,))
+    else:
+        send_queue_exec("UPDATE send_queue SET status=?, attempts=attempts+1, last_try=?, last_error=? WHERE id=?",
+                        (outcome, time.time(), str(reason)[:500], queue_id))
+
+
+def send_queue_recover(retention_days):
+    """앱을 켤 때: 보내던 중 꺼진 건(sending)을 다시 pending으로, 보관 기간이 지난 held·expired 줄은 지우고 남은 건수를 적습니다."""
+    send_queue_exec("UPDATE send_queue SET status='pending' WHERE status='sending'")
+    if retention_days and retention_days > 0:
+        send_queue_exec("DELETE FROM send_queue WHERE status IN ('held', 'expired') AND created_at < ?",
+                        (time.time() - float(retention_days) * 86400.0,))
+    rows = send_queue_exec("SELECT status, COUNT(*) FROM send_queue GROUP BY status")
+    if rows:
+        logger.info(f"[SEND QUEUE] 관제 전송 대기열 {SEND_QUEUE_DB}: {dict(rows)} (pending은 헬스체크 성공 때 다시 보냄)")
+
+
+def send_queue_kick():
+    """헬스체크가 성공할 때 부릅니다: 다시 보낼 건이 있으면 다시 보내기를 전송 줄(EVENT_SEND_POOL)에 하나만 넣습니다."""
+    if SEND_QUEUE_DRAINING.is_set():
+        return
+    rows = send_queue_exec("SELECT COUNT(*) FROM send_queue WHERE status='pending'")
+    if rows and rows[0][0]:
+        SEND_QUEUE_DRAINING.set()
+        if submit_event_send(_send_queue_drain) is None:
+            SEND_QUEUE_DRAINING.clear()
+
+
+def _send_queue_drain():
+    """전송 일꾼(EVENT_SEND_POOL): pending을 오래된 것부터 drain_batch건까지 다시 보냅니다. 다시 실패해 pending으로 남으면(관제가
+    아직 안 됨) 거기서 멈추고 다음 헬스체크 성공을 기다립니다. 영상은 관제 activeStreaming이 true일 때만 보냅니다."""
+    try:
+        batch = max(1, int(SYS_CFG["send_queue"].get("drain_batch", 10)))
+        rows = send_queue_exec("SELECT id, kind, file_path, config_key, event_meta, extra_fields FROM send_queue "
+                               "WHERE status='pending' ORDER BY id LIMIT ?", (batch,)) or []
+        sent = failed = 0
+        for queue_id, kind, path, config_key, meta, extra in rows:
+            if kind == "video" and RECEIVER_ACTIVE_STREAMING is not True:
+                continue
+            claimed = send_queue_exec("UPDATE send_queue SET status='sending' WHERE id=? AND status='pending'", (queue_id,))
+            if not claimed or claimed[1] != 1:
+                continue
+            if _send_receiver_file(path, kind, config_key, json.loads(meta), json.loads(extra), queue_id=queue_id):
+                sent += 1
+                continue
+            failed += 1
+            still = send_queue_exec("SELECT status FROM send_queue WHERE id=?", (queue_id,))
+            if still and still[0][0] == "pending":
+                break
+        left = send_queue_exec("SELECT COUNT(*) FROM send_queue WHERE status='pending'")
+        if sent or failed:
+            logger.info(f"[SEND QUEUE] 다시 보냄 성공 {sent}건, 실패 {failed}건, 남은 pending {left[0][0] if left else '?'}건")
+    except Exception as error:
+        logger.error(f"[SEND QUEUE] 다시 보내기 오류: {error}")
+    finally:
+        SEND_QUEUE_DRAINING.clear()
+
+
 def receiver_response_ok(response):
     if not 200 <= response.status_code < 300:
         return False
@@ -1644,8 +1756,9 @@ def send_cps_alarm(event_name, event_id):
     return True
 
 
-def _send_receiver_file(file_path, file_field, config_key, event_meta, extra_fields=None):
-    """녹화/저장이 완료된 파일만 보내고 HTTP 및 업무 처리 결과를 함께 확인합니다."""
+def _send_receiver_file(file_path, file_field, config_key, event_meta, extra_fields=None, queue_id=None):
+    """녹화/저장이 완료된 파일만 보내고 HTTP 및 업무 처리 결과를 함께 확인합니다. 보내기 직전에 관제 전송 대기열에 적고
+    결과대로 지우거나 남깁니다(send_queue_*). queue_id는 대기열에서 다시 보낼 때의 줄 번호입니다."""
     config = SYS_CFG[config_key]
     event_id = event_meta.get("event_id", "-")
     audit = dict(event_meta, **{file_field + "_path": str(file_path)})
@@ -1667,6 +1780,8 @@ def _send_receiver_file(file_path, file_field, config_key, event_meta, extra_fie
     if reason:
         logger.info("[API SKIP] event_id=%s kind=%s reason=%s", event_id, file_field, reason)
         append_event_audit_record(audit, stage=stage, status="skipped", extra={"reason": reason})
+        if queue_id is not None:   # 다시 보내려던 건인데 그 사이 끈 이벤트·근무 외 등: 보내지 않기로 한 것이라 지움
+            send_queue_finish(queue_id, "done")
         return False
     try:
         data = {"craneId": str(event_meta["crane_id"]), "cctvId": int(event_meta["cctv_id"]),
@@ -1676,7 +1791,17 @@ def _send_receiver_file(file_path, file_field, config_key, event_meta, extra_fie
             raise ValueError("cctvId and eventType must be positive integers")
         data.update(extra_fields or {})
         if not os.path.isfile(file_path) or os.path.getsize(file_path) == 0:
-            raise ValueError(f"{file_field} file is missing or empty")
+            raise FileNotFoundError(f"{file_field} file is missing or empty")
+        if queue_id is None:
+            row = send_queue_exec(
+                "INSERT INTO send_queue (created_at, kind, file_path, config_key, event_meta, extra_fields, status) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'sending')",
+                (time.time(), file_field, str(file_path), config_key,
+                 json.dumps(to_json_safe({k: event_meta.get(k) for k in SEND_QUEUE_META_KEYS}), ensure_ascii=False),
+                 json.dumps(to_json_safe(extra_fields or {}), ensure_ascii=False)))
+            queue_id = row[0] if row else None
+        else:
+            audit["resend_queue_id"] = queue_id
         started = time.monotonic()
         mime = "image/jpeg" if file_field == "image" else "video/mp4"
         with open(file_path, "rb") as handle:
@@ -1685,6 +1810,7 @@ def _send_receiver_file(file_path, file_field, config_key, event_meta, extra_fie
                 verify=config["verify_tls"], timeout=config.get("timeout_sec", 10),
             )
         success = receiver_response_ok(response)
+        send_queue_finish(queue_id, send_queue_outcome(response=response), f"HTTP {response.status_code}")
         try:
             payload = response.json()
         except ValueError:
@@ -1702,6 +1828,7 @@ def _send_receiver_file(file_path, file_field, config_key, event_meta, extra_fie
         logger.error("[API SEND FAIL] kind=%s event_id=%s error=%s", file_field, event_id, error)
         append_event_audit_record(audit, stage=stage, status="failed", extra={"reason": str(error)})
         record_api_send_state(False, event_id)
+        send_queue_finish(queue_id, send_queue_outcome(error=error), error)
         return False
 
 
@@ -9825,6 +9952,7 @@ class HealthCheckDaemon:
                     if self._consecutive_failures > 0:
                         api_status = f"RECOVERED({self._consecutive_failures})"
                     self._consecutive_failures = 0
+                    send_queue_kick()   # 관제가 받으니 대기열에 남은 건을 다시 보냄
 
                     try:
                         payload = response.json()
@@ -10072,6 +10200,7 @@ def main():
     if url_warning:
         logger.warning(url_warning)
     plc_cps = PlcCpsPoller(SYS_CFG["plc_cps"])
+    send_queue_recover(SYS_CFG.get("OUTPUT_RETENTION_DAYS", 14))
     health_daemon = HealthCheckDaemon(
         crane_id,
         version=software_version,
