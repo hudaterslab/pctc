@@ -238,7 +238,12 @@ def load_system_config():
         # stale_sec: plc_update_at(차선은 lane_updated_at)이 이 시간(초) 넘게 안 바뀌면 끊긴 것으로 보고 영상만으로 판정합니다.
         #   PLC가 값이 그대로여도 주기적으로 보낸다고 보고 정한 값입니다(보내는 주기 확인 필요).
         "plc_cps": {"url": "http://localhost:24000/api/v1/edge/cpsPlc", "interval_sec": 1.0, "timeout_sec": 3.0,
-                    "use_for_events": True, "stale_sec": 5.0},
+                    "use_for_events": True, "stale_sec": 5.0,
+                    # 공중 잠김(12/08): 마지막 착지 신호(spreader_landPin)에서 이 초 넘게 지나 잠기면 짐 없는 잠김으로 보고, 풀릴 때까지
+                    # 판정에는 안 잠긴 것으로 줍니다(낙하 자리 운반 창·HDS 잠김 구역·잠김 동안 감시 유지·작업중 출발). 0이면 끔.
+                    # 2호기 12/07~08 잠김 263회 중 정상 257회는 착지 신호와 같은 초(최대 1초)에 잠겼고, 공중 6회는 10~55초 전이거나
+                    # 10분 안에 없었음(12/07 12:58 잠근 채 들어 올려 42초 운반, 15:44 잠근 채 17분 움직임).
+                    "air_lock_land_sec": 3.0},
         # 크레인 상태(CraneState, 12/03 그림자 단계): PLC 값만으로 크레인 상태 하나를 정해 [CRANE] 로그와 이벤트 기록에 남깁니다.
         # 판정에는 아직 안 씁니다. lanes: 차선 이름·트롤리 범위(2호기 11/28~12/03 PLC 기록에서 잠김·풀림이 몰린 곳,
         # A 3150~3250·B 3950~4050). ship_t 이상은 배 쪽. low_h: hoist_pos가 이 값 이상(이보다 낮음)이면 "낮음"(사용자 12/03).
@@ -9233,6 +9238,34 @@ def get_npu_usage():
 # crane: 크레인 상태 요약(CraneState.snapshot, PlcCpsPoller가 PLC를 받을 때마다 통째로 바꿔 넣음, 12/03 그림자 단계)
 PLC_CPS_LATEST = {"data": None, "received_at": None, "plc_changed_at": None, "lane_changed_at": None,
                   "plc_bad": None, "lane_bad": None, "crane": None}
+class PlcAirLock:
+    """착지 신호 없이 잠긴 잠김(공중 잠김, 짐 없는 스프레더)을 가려 판정에 줄 PLC 값을 안 잠긴 것으로 바꿉니다(12/08).
+    update(plc, now, limit)를 PLC 값을 받을 때마다 부르고, 바꾼(또는 그대로인) 값을 돌려받습니다. 앱을 켰을 때 이미 잠겨 있으면
+    잠긴 순간을 못 봐 그대로 둡니다. 재생 스크립트도 이 클래스로 같은 판단을 합니다."""
+
+    def __init__(self):
+        self.land_at = self.prev = None
+        self.air = False
+
+    def update(self, plc, now, limit):
+        if plc is None:
+            return None
+        if plc.get("spreader_landPin") is True:
+            self.land_at = now
+        locked = plc.get("spreader_twistLock") is True
+        if locked and self.prev is False:
+            self.air = bool(limit) and (self.land_at is None or now - self.land_at > float(limit))
+            if self.air:
+                ago = "없음" if self.land_at is None else f"{now - self.land_at:.0f}초 전"
+                logger.info(f"[PLC_CPS] 착지 신호 없이 잠김(마지막 착지 {ago}, 기준 {float(limit):g}초): 짐 없는 잠김으로 보고 "
+                            f"풀릴 때까지 판정에는 안 잠긴 것으로 씀. H={plc.get('hoist_pos')} T={plc.get('trolley_pos')}")
+        elif not locked:
+            self.air = False
+        self.prev = locked
+        return dict(plc, spreader_twistLock=False, air_lock=True) if locked and self.air else plc
+
+
+PLC_AIR_LOCK = PlcAirLock()
 PLC_FLAG_KEYS = ("hoist_cmd", "trolley_cmd", "gantry_cmd", "spreader_landPin", "spreader_twistLock",
                  "spreader_twinMode", "hatchCover_mode")
 PLC_INT_KEYS = ("hoist_pos", "trolley_pos", "gantry_pos", "spreader_length")
@@ -9260,6 +9293,8 @@ def plc_cps_ingest(data, now):
         if changed[key] and bads[key] and bads[key] != PLC_CPS_LATEST[key + "_bad"]:
             logger.warning(f"[PLC_CPS] {name} 값 이상이라 판정에 안 씀: {bads[key]}")
     PLC_CPS_LATEST.update(data=data, received_at=time.time(), plc_bad=bads["plc"], lane_bad=bads["lane"])
+    if not bads["plc"]:
+        PLC_AIR_LOCK.update(data, now, SYS_CFG["plc_cps"].get("air_lock_land_sec"))
     for key in ("plc", "lane"):
         if changed[key]:
             PLC_CPS_LATEST[key + "_changed_at"] = now
@@ -9286,6 +9321,8 @@ def plc_cps_now(now=None):
     data = latest["data"]
     if "plc" not in out["why"]:
         out["plc"] = {k: data[k] for k in PLC_FLAG_KEYS + PLC_INT_KEYS}
+        if PLC_AIR_LOCK.air and out["plc"]["spreader_twistLock"] is True:
+            out["plc"].update(spreader_twistLock=False, air_lock=True)   # 공중 잠김: 짐 없는 잠김(PlcAirLock)
     if "lane" not in out["why"]:
         out["lane"] = data["lane"]
     return out
