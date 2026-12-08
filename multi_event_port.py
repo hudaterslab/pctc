@@ -4823,6 +4823,14 @@ YT_DEFAULT_CONFIG = {
     # YT가 이 시간 동안 보이지 않으면 감시를 끝냅니다. 감시 전에는 헤드나 샤시, 감시 중에는 그 자리의 헤드·빈 샤시·컨테이너·스프레더·
     # 차량 중 하나라도 보이면 YT가 있는 것으로 봅니다(하역 중 헤드·샤시가 짐에 가려지는 건 괜찮음, _YTUnit.keep_alive).
     "release_sec": 3.0,
+    # 낙하 위치·스프레더 방식에서 헤드가 지금 안 보일 때 마지막으로 본 헤드 상자를 쓰는 조건(12/08, _YTUnit.check_drop):
+    # 본 지 head_memory_sec 안이고 그 상자가 F에 head_memory_min_ioa 넘게 들 때(가장자리에 걸친 정도로는 안 셈).
+    # 헤드가 보이면 지금 상자만 씁니다. 전에는 기억한 헤드·이번 정차의 가장 큰 헤드를 min_ioa(0.2)로 써서 F 가장자리에 걸린
+    # 오탐이 났습니다(2-2 226 12/08 05:16 기억한 헤드 겹침 0.21~0.25). 12/01 15:17 실제 압착은 기억한 헤드(본 지 3~5초) 겹침 0.65.
+    # 스프레더·컨테이너가 헤드를 덮었는지로 가르는 방식은 버림: 226은 매달린 짐을 못 잡고 높이 뜬 스프레더는 화면에서
+    # 바닥 자리와 다른 곳에 보여, 15:17 실제 압착에서 덮은 비율이 0이었음.
+    "head_memory_sec": 10.0,
+    "head_memory_min_ioa": 0.5,
     # 스프레더가 잠겨 있는 동안(PLC를 쓸 때만)에는 감시 중인 YT가 안 보여도 감시를 끝내지 않고 마지막으로 본 헤드·샤시 자리로
     # 판정합니다(12/01). 226은 잠근 짐이 YT 옆에 매달리면 헤드·샤시 점수가 0.05 밑으로 떨어져 80초 동안 안 잡혔고, 그동안 헤드가
     # 낙하 자리에 55% 들어가 있었는데 감시가 3초 만에 끝나 알람이 없었습니다(12/01 15:17). 풀리면 release_sec 규칙으로 돌아갑니다.
@@ -5137,7 +5145,6 @@ class _YTUnit:
         self.head = head
         self.chassis = chassis   # 마지막으로 본 빈·반 샤시(샤시만 보인 YT에 헤드를 짝지을 때, view의 헤드 대신)
         self.travel = None       # 헤드가 마지막으로 달려온 (dx, dy). 가상 샤시를 그 반대쪽(지나온 쪽)에 둡니다.
-        self.head_max = None     # 이번 정차에서 본 가장 큰 헤드 상자(observe)
         # 헤드를 봤으면 헤드 가운데로, 샤시만 봤으면 샤시 가운데로 정지를 잽니다.
         self.anchor = _yt_center((head or chassis).box)
         self.drive_from = self.anchor   # travel을 재는 기준점(헤드가 헤드 길이 이상 달릴 때마다, 갠트리 이동 중에 옮김)
@@ -5228,7 +5235,6 @@ class _YTUnit:
                 dx, dy = shift
                 self.anchor = (self.anchor[0] + dx, self.anchor[1] + dy)
                 self.stop_since = t
-                self.head_max = None
                 self.waited = False
                 self.disarm()
                 self.chassis_source = "detected"
@@ -5262,7 +5268,6 @@ class _YTUnit:
                     self.drive_from = center
             self.anchor = center
             self.stop_since = t
-            self.head_max = None   # 새 정차: 이전 자리에서 본 헤드로 낙하 판정하지 않음
             self.waited = False
             self.empty_seen = None
             self.disarm()
@@ -5280,8 +5285,6 @@ class _YTUnit:
         if head is not None:
             self.head = head
             self.head_seen = t
-            if self.head_max is None or _yt_box_area(head.box) > _yt_box_area(self.head_max):
-                self.head_max = list(head.box)   # 이번 정차에서 본 가장 큰 헤드 상자(짐에 반쯤 가려지면 작아짐, check_drop)
         self.last_seen = t
         if chassis is not None and chassis.name in cfg["empty_chassis_classes"]:
             self.empty_seen = t
@@ -5382,22 +5385,24 @@ class _YTUnit:
             self.evaluation = None
             self.dev_since = None
 
-    def check_drop(self, drop, t):
+    def check_drop(self, drop, t, cfg):
         """PLC 낙하 위치 방식(plc_drop, 11/28): 창이 열린 동안 짐이 내려앉을 바닥면 F(drop["box"])에 걸린 시간을 셉니다.
-        이번 정차에서 헤드를 봤으면 헤드 상자가 F에 min_ioa 넘게 들어감(head_under_load). 지금 짐에 가려졌으면 마지막으로 본
-        헤드 상자를 씁니다. 가로로 비켜 내리는 건 정상 작업이라 헤드가 F 밖이면 안 셉니다. 헤드를 못 봤으면 F가 샤시 앞뒤 끝
-        밖으로 overhang_px 넘게 나감(head_unseen_overhang: 안 보이는 헤드가 그 끝에 있을 수 있음)."""
+        이번 정차에서 헤드를 봤으면 헤드 상자가 F에 min_ioa 넘게 들어감(head_under_load). 헤드가 지금 보이면 지금 상자만 쓰고,
+        안 보이면(짐에 가려졌을 때 대비) 마지막으로 본 헤드 상자를 본 지 head_memory_sec 안이고 F에 head_memory_min_ioa 넘게
+        들 때만 씁니다(12/08). 가로로 비켜 내리는 건 정상 작업이라 헤드가 F 밖이면 안 셉니다.
+        헤드를 못 봤으면 F가 샤시 앞뒤 끝 밖으로 overhang_px 넘게 나감(head_unseen_overhang: 안 보이는 헤드가 그 끝에 있을 수 있음)."""
         self.container = self.container_seen = self.evaluation = self.dev_since = None   # 이 방식에서는 컨테이너 이탈을 안 셈
         hit = None
         if drop["open"]:
             F = drop["box"]
             if self.head is not None and self.head_seen >= self.stop_since:
-                # 지금(가려졌으면 마지막으로) 본 헤드와 이번 정차에서 본 가장 큰 헤드 중 F에 더 많이 든 쪽.
-                # 짐에 반쯤 가려지면 헤드 상자가 작아져 IoA가 기준 밑으로 떨어지고 시간이 처음부터 다시 세지기 때문입니다.
-                ioa, source, box = max(((_yt_intersection(b, F) / max(1.0, _yt_box_area(b)), s, b) for b, s in (
-                    (self.head.box, "current" if self.head_seen == t else "remembered"), (self.head_max, "remembered"))),
-                    key=lambda c: c[0])
-                if ioa >= drop["min_ioa"]:
+                box = self.head.box
+                source = "current" if self.head_seen == t else "remembered"
+                ioa = _yt_intersection(box, F) / max(1.0, _yt_box_area(box))
+                need = drop["min_ioa"] if source == "current" else max(drop["min_ioa"], cfg["head_memory_min_ioa"])
+                if source == "remembered" and t - self.head_seen > cfg["head_memory_sec"]:
+                    need = float("inf")   # 오래전에 본 헤드는 그 자리에 아직 있다고 보지 않음
+                if ioa >= need:
                     hit = {"reason": "head_under_load", "box": list(box), "ioa": round(ioa, 3), "source": source}
             elif _yt_intersection(self.chassis_box, F) > 0:
                 # shortcut: 세로 차선(226)만 봅니다(F와 같음). 가로 차선 카메라에 쓰려면 x 끝으로 바꿉니다.
@@ -5616,9 +5621,9 @@ class YTDischargeMonitor:
                     "cps_lane": target["cps_lane"], "trolley_lane": target["trolley_lane"]}
                 unit.spreader_over = unit.proxy = None
                 if unit.armed and drop is not None:
-                    unit.check_drop(drop, t)
+                    unit.check_drop(drop, t, cfg)
                 elif unit.armed and proxy:
-                    unit.check_drop(self._spreader_drop(unit, spreaders, t, proxy, frame_size, cfg), t)
+                    unit.check_drop(self._spreader_drop(unit, spreaders, t, proxy, frame_size, cfg), t, cfg)
                 elif unit.armed:
                     unit.track_container(containers, spreaders, t, cfg)
                 if unit.armed:
