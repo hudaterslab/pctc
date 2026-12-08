@@ -4829,14 +4829,19 @@ YT_DEFAULT_CONFIG = {
     # 차량 중 하나라도 보이면 YT가 있는 것으로 봅니다(하역 중 헤드·샤시가 짐에 가려지는 건 괜찮음, _YTUnit.keep_alive).
     "release_sec": 3.0,
     # 선적 건너뛰기(12/08 체크리스트 2번, 사용자: 컨테이너가 샤시에 있고 빈 스프레더가 잡힌 이벤트):
-    #  loaded_pass_sec: 운반 창이 아닌 창(PLC 적하 창·스프레더 방식)에서 그 YT 위에 이 초 안에 컨테이너가 잡혔으면(가운데가 YT 구역 안,
-    #   스프레더와 안 겹침) 빈 스프레더가 그 짐을 집으러 오는 것으로 보고 헤드압착을 안 셈. 0이면 끔. 2-2 226 12/08 적하 창 알람 9건 중 7건이 이 모양.
+    #  loaded_pass_sec: 운반 창이 아닌 창(PLC 적하 창·스프레더 방식)에서 그 YT 위에 이 초 안에 컨테이너가 잡혔고(가운데가 YT 구역 안,
+    #   스프레더와 안 겹침) 스프레더가 내려앉을 자리 F의 가운데가 그 컨테이너 상자 안이면 짐을 집는 것으로 보고 헤드압착을 안 셈. F 가운데가
+    #   헤드 쪽이면(스프레더가 비켜 헤드로 내려옴) 그대로 판정(12/08 사용자: 선적에서 스프레더가 YT로 올 때 헤드압착이 필요). 0이면 끔.
+    #   2-2 226 12/08 적하 창 알람 9건 중 7건이 짐 위로 내려오는 모양(05:16:19 F는 컨테이너 두 개 위, 헤드 겹침 0.21).
+    #  hds_on_loading: PLC 적하 창(빈 스프레더가 YT 짐을 집으러 내려옴)에도 HDS 구역을 켤지. 기본 끔(12/08 사용자: 선적은 짐을 집어
+    #   올려 떠날 때 일정 높이까지 HDS = 잠김 + hds_lock_h). 226 12/07~08 HDS 193건 중 122건이 선적 접근.
     #  pickup_lock_h: PLC로 차선(plc_lanes 트롤리 범위 ± pickup_lane_margin_mm) 안 이 높이 이상(샤시 높이)에서 잠그면 YT에서 짐을 집어
     #   올리는 선적으로 보고, 트롤리가 잠근 자리에서 pickup_move_mm 넘게 움직이거나 짐이 가장 높이 올라간 곳에서 pickup_descend_mm 넘게
     #   다시 내려올 때까지 운반 창을 안 엶(짐이 헤드에서 멀어지는 중). 0이면 끔. 12/08 03:20·04:41 운반 창 알람 2건은 H 2837·2873 차선
     #   잠김 뒤 그 자리에서 들어 올리는 중. 12/01 15:17 실제 압착 시험은 차선 A(T 3184)에서 집어 T 6269까지 갔다 돌아와 내린 것이라
     #   트롤리가 움직인 뒤로는 보통 운반으로 봐 그대로 잡음.
     "loaded_pass_sec": 10.0,
+    "hds_on_loading": False,
     "pickup_lock_h": 2650,
     "pickup_lane_margin_mm": 150,
     "pickup_move_mm": 300,
@@ -5174,6 +5179,7 @@ class _YTUnit:
         self.drop_since = None
         self.drop_logged = None   # "헤드를 못 봄" 로그를 남긴 창 번호(창마다 한 번)
         self.loaded_seen = None   # 이 YT 샤시 위에 컨테이너가 마지막으로 잡힌 시각(선적 건너뛰기, loaded_pass_sec)
+        self.loaded_box = None    # 그때 컨테이너 상자
         self.pass_logged = None   # "선적이라 건너뜀" 로그를 남긴 창 번호
         # 스프레더 방식(spreader_proxy): F가 이 YT 자리에 닿아 있는지(None = 방식 안 씀), 마지막으로 닿은 시각, 화면·기록용 값
         self.spreader_over = None
@@ -5413,7 +5419,7 @@ class _YTUnit:
         헤드를 못 봤으면 F가 샤시 앞뒤 끝 밖으로 overhang_px 넘게 나감(head_unseen_overhang: 안 보이는 헤드가 그 끝에 있을 수 있음)."""
         self.container = self.container_seen = self.evaluation = self.dev_since = None   # 이 방식에서는 컨테이너 이탈을 안 셈
         hit = None
-        if drop["open"] and drop.get("kind") != "carry" and float(cfg.get("loaded_pass_sec") or 0) > 0                 and self.loaded_seen is not None and self.loaded_seen >= self.stop_since                 and t - self.loaded_seen <= float(cfg["loaded_pass_sec"]):
+        if drop["open"] and drop.get("kind") != "carry" and float(cfg.get("loaded_pass_sec") or 0) > 0                 and self.loaded_seen is not None and self.loaded_seen >= self.stop_since                 and t - self.loaded_seen <= float(cfg["loaded_pass_sec"]) and drop.get("box")                 and _yt_point_in_box(_yt_center(drop["box"]), self.loaded_box):
             # 샤시에 짐이 있는 YT로 빈 스프레더가 내려옴 = 그 짐을 집는 선적(스프레더는 짐 위에 내려앉음)
             if self.pass_logged != drop["carry"]:
                 self.pass_logged = drop["carry"]
@@ -5651,6 +5657,7 @@ class YTDischargeMonitor:
                        and not any(_yt_intersection(c.box, sp.box) >= 0.3 * min(_yt_box_area(c.box), _yt_box_area(sp.box))
                                    for sp in spreaders) for c in containers):
                     unit.loaded_seen = t
+                    unit.loaded_box = list(next(c.box for c in containers if _yt_point_in_box(_yt_center(c.box), zone)))
                 unit.update_arming(t, cfg)
                 unit.plc = None if target is None else {
                     "over": yt_plc_over(target, unit.chassis_box, unit.axis, frame_size), "size": target["size"],
@@ -5892,7 +5899,8 @@ class YTDischargeMonitor:
                 note(False)
                 self._drop_held = self._grace_since = None
         # 잠김 기준이 켜졌으면 실제 T 자리, 아니면 창(운반·적하)이 열린 동안 그 창의 구역
-        hds_open, hds_zone = (True, lock_zone) if hds_lock else (open_ and (hds_lock is None or kind == "loading"), zone)
+        # 적하 창(빈 스프레더가 YT 짐을 집으러 내려옴)은 hds_on_loading일 때만(12/08 사용자: 선적은 들어 올려 떠날 때 일정 높이까지)
+        hds_open, hds_zone = (True, lock_zone) if hds_lock else             (open_ and (hds_lock is None or (kind == "loading" and bool(self.config.get("hds_on_loading", False)))), zone)
         if hds_open != self._hds_open:
             self._hds_open = hds_open
             if "hds_lock_h" in pd:
