@@ -227,7 +227,9 @@ def load_system_config():
         "cctv_server_id": "1",
         "receiver": {"enabled": False, "cctv_ids": [], "base_url": RECEIVER_DEFAULT_URL},
         "health_check": {"interval_sec": 60, "verify_tls": True},
-        "event_api": {"verify_tls": True},
+        # timeout_sec(사진·영상·ROI 사진 전송): 모두 60초(12/08 사용자). 업로드가 느린 현장(4호기 11/27, 1080p 한 장 12~15초)에서
+        #   ROI 사진 20초가 잘리는 일이 있었습니다(1-2 12/08).
+        "event_api": {"verify_tls": True, "timeout_sec": 60},
         "video_api": {"verify_tls": True, "timeout_sec": 60},
         # 관제 전송 대기열(send_queue_*, 12/08). enabled: 끄면 예전처럼 한 번만 보냄. drain_batch: 헬스체크 성공 한 번에 다시 보낼 최대 건수.
         # retry_read_timeout: 응답을 기다리다 시간이 넘은 건도 다시 보냄. 관제가 이미 저장했을 수 있어 두 번 들어갈 수 있음
@@ -235,8 +237,7 @@ def load_system_config():
         # max_attempts: 한 줄을 이만큼 보내도(헬스체크가 성공하는 동안) 안 되면 held로 두고 그만 보냄. 1호기 탑은 올리는 속도가
         #   초당 6~10KB라 500KB 넘는 사진은 60초 안에 못 보내(12/08), 끝없이 다시 보내며 관제에 겹쳐 쌓이지 않게.
         "send_queue": {"enabled": True, "drain_batch": 10, "retry_read_timeout": True, "max_attempts": 10},
-        # timeout_sec: 업로드가 느린 현장(4호기 11/27, 1080p 한 장 12~15초)에서 15초면 화면이 복잡한 카메라 사진이 잘려 20초로 둡니다.
-        "roi_snapshot": {"interval_sec": 3600, "verify_tls": True, "timeout_sec": 20},
+        "roi_snapshot": {"interval_sec": 3600, "verify_tls": True, "timeout_sec": 60},
         # PCTC 인터페이스 서버의 크레인 PLC·CPS 최신 값(문서: http://<단말>:24000/docs). PCTC 단말마다 이 서버가 docker로
         # 같이 떠 있어(포트 24000) 자기 자신에게 묻습니다.
         # use_for_events: 받은 값을 판정에 씁니다(YT 헤드압착·위험구역 사람
@@ -336,7 +337,7 @@ def load_system_config():
             # color_on_source: 색을 추론 프레임(640) 대신 수신 원본(1920)에서 봅니다(사람이 작은 화면용, 조끼도 같은 키).
             # shortcut: 색 범위·비율은 맨머리 표본 없이 정한 처음 값, 첫 운영 로그의 helmet_color_ratio 분포로 다시 정함
             # 12/03 기본값을 2호기 시험 설정으로(판정 시간 1초/2초, 색 판정 높이 0.075, 원본에서 색 보기).
-            NO_HELMET_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": 16, "blur_face": True,
+            NO_HELMET_EVENT: {"enabled": True, "cooldown_sec": 30, "api_event_type": 16, "blur_face": True,
                               "blur_plate": True, "min_streak_sec": 1.0, "trigger_total_sec": 2.0, "max_gap_sec": 1.5,
                               "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55,
                               "helmet_color_min_height_ratio": 0.075, "helmet_color_min_ratio": 0.25,
@@ -353,7 +354,7 @@ def load_system_config():
             # 12/07 주황을 [2, 16, 110, 60] → [2, 22, 80, 60]으로 넓힘(사용자 요청): 관제 사진 판독(11/30~12/04)에서 조끼 입은
             # 136명 중 몸통 색으로 입었다고 본 사람 40 → 49, 진짜 안 입은 22명은 넓혀도 0(H 0부터·V 50까지 넓히면 1~2명이 입음으로 바뀜).
             # 12/03 기본값을 2호기 시험 설정으로(판정 시간 1초/2초, 몸통 색 판정 높이 0.055, 원본에서 색 보기). 착용 기억 60초는 그대로.
-            NO_VEST_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": None, "blur_face": True,
+            NO_VEST_EVENT: {"enabled": True, "cooldown_sec": 30, "api_event_type": None, "blur_face": True,
                             "blur_plate": True, "min_streak_sec": 1.0, "trigger_total_sec": 2.0, "max_gap_sec": 1.5,
                             "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55,
                             "vest_min_ioa": 0.5, "vest_infer_interval_sec": 0.5,
@@ -366,7 +367,7 @@ def load_system_config():
             # PPE 묶음(12/02): groups {"묶음 이름": [카메라 키, ...]}(콘 카메라 + PPE 카메라, 안전모·조끼 같은 묶음을 적음).
             # 묶음 안 한 대가 안전모(또는 조끼) 이벤트를 내면 group_cooldown_sec 동안 묶음의 다른 카메라는 같은 이벤트를 안 냄
             # (같은 사람이 여러 화면에 잡혀 2~3건으로 나가지 않게, 같은 사람인지는 따지지 않음).
-            # 12/03부터 안전모·조끼는 쿨다운 하나(cooldown_sec, 기본 600초)를 모든 카메라가 같이 씁니다(ppe_shared_claim, 사용자 결정).
+            # 12/03부터 안전모·조끼는 쿨다운 하나(cooldown_sec, 기본 30초, 12/08 사용자 결정으로 600 → 30)를 모든 카메라가 같이 씁니다(ppe_shared_claim, 사용자 결정).
             # 그래서 묶음 쿨다운은 사실상 쓰이지 않고 묶음은 나머지 카메라 사진을 남기는 데만 씁니다.
             # 작업중 트럭출발 감지(관제 17 EARLY_DEPART). PLC가 꼭 있어야 하고(plc_cps.use_for_events, 값이 끊기면 판정 안 함),
             # 판정 기준값은 EARLY_DEPART_DEFAULTS이고 바꿀 것만 logic에 적습니다(감시 높이 hoist_min_pos, 트롤리 범위 등).
@@ -4944,7 +4945,7 @@ YT_DEFAULT_CONFIG = {
     # 차선 폭 방향으로 컨테이너 중심이 샤시 중심에서 샤시 폭 × 이 비율 넘게 어긋나면 이탈입니다.
     "cross_offset_ratio": 0.5,
     # 하락 예측 지점이 적재영역을 벗어난 상태가 이 시간 이상 이어지면 알람합니다(협의안 5초).
-    "deviation_hold_sec": 5.0,
+    "deviation_hold_sec": 3.0,  # 12/08 팀장 지시 5초 → 3초(영상 방식, spreader_proxy hold_sec가 없을 때도 이 값)
     # 컨테이너 추적 방식에서 헤드압착으로 알람할 이탈 방향(12/07): head(헤드 쪽 끝 넘침), end(헤드를 못 봐 어느 끝인지 모름),
     # tail(헤드 반대쪽 끝), cross(옆으로 비켜 내림). 기본은 지금처럼 넷 다. 낙하 위치·스프레더 방식은 헤드가 F에 들 때만 세므로
     # 그와 맞추려면 카메라 설정에 ["head", "end"]를 적습니다(3호기 236: 뒤쪽 끝 넘침 76~84px로 헤드압착 오탐).
@@ -4972,7 +4973,7 @@ YT_DEFAULT_CONFIG = {
     "danger_margin_ratio": 0.5,
     # 위험구역(노랑) 안에 사람이 이 시간 이상 있으면 알람합니다(사람마다 따로, 구역을 나가면 다시 0초). 0이면 바로 알람합니다.
     # 사람 진입(yt_zone_person) 설정에 적습니다.
-    "person_hold_sec": 3.0,
+    "person_hold_sec": 1.0,  # 12/08 팀장 지시 3초 → 1초(작업 차선·양하 위험구역·운전자 하차 구역 같은 값)
     # 사람이 구역 안으로 안 잡힌 프레임(검출이 끊기거나 박스가 경계 밖으로 잠깐 흔들림)이 연속 이 수 이하면
     # 머문 시간을 이어 셉니다. 이보다 길면 구역을 나간 것으로 보고 다시 0초부터입니다. 사람 진입(yt_zone_person) 설정에 적습니다.
     "person_miss_frames": 3,
