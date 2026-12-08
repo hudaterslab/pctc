@@ -232,7 +232,9 @@ def load_system_config():
         # 관제 전송 대기열(send_queue_*, 12/08). enabled: 끄면 예전처럼 한 번만 보냄. drain_batch: 헬스체크 성공 한 번에 다시 보낼 최대 건수.
         # retry_read_timeout: 응답을 기다리다 시간이 넘은 건도 다시 보냄. 관제가 이미 저장했을 수 있어 두 번 들어갈 수 있음
         #   (관제에 중복 거르기 없음, 12/03 7일간 2호기 17건·4호기 2건). 끄면 그런 건은 held로 남기고 다시 안 보냄.
-        "send_queue": {"enabled": True, "drain_batch": 10, "retry_read_timeout": True},
+        # max_attempts: 한 줄을 이만큼 보내도(헬스체크가 성공하는 동안) 안 되면 held로 두고 그만 보냄. 1호기 탑은 올리는 속도가
+        #   초당 6~10KB라 500KB 넘는 사진은 60초 안에 못 보내(12/08), 끝없이 다시 보내며 관제에 겹쳐 쌓이지 않게.
+        "send_queue": {"enabled": True, "drain_batch": 10, "retry_read_timeout": True, "max_attempts": 10},
         # timeout_sec: 업로드가 느린 현장(4호기 11/27, 1080p 한 장 12~15초)에서 15초면 화면이 복잡한 카메라 사진이 잘려 20초로 둡니다.
         "roi_snapshot": {"interval_sec": 3600, "verify_tls": True, "timeout_sec": 20},
         # PCTC 인터페이스 서버의 크레인 PLC·CPS 최신 값(문서: http://<단말>:24000/docs). PCTC 단말마다 이 서버가 docker로
@@ -1144,8 +1146,10 @@ def send_queue_finish(queue_id, outcome, reason=""):
     if outcome == "done":
         send_queue_exec("DELETE FROM send_queue WHERE id=?", (queue_id,))
     else:
-        send_queue_exec("UPDATE send_queue SET status=?, attempts=attempts+1, last_try=?, last_error=? WHERE id=?",
-                        (outcome, time.time(), str(reason)[:500], queue_id))
+        cap = int(SYS_CFG["send_queue"].get("max_attempts", 10) or 0)
+        send_queue_exec("UPDATE send_queue SET status=CASE WHEN ?='pending' AND ?>0 AND attempts+1>=? THEN 'held' ELSE ? END, "
+                        "attempts=attempts+1, last_try=?, last_error=? WHERE id=?",
+                        (outcome, cap, cap, outcome, time.time(), str(reason)[:500], queue_id))
 
 
 def send_queue_recover(retention_days):
@@ -1171,16 +1175,16 @@ def send_queue_kick():
 
 
 def _send_queue_drain():
-    """전송 일꾼(EVENT_SEND_POOL): pending을 오래된 것부터 drain_batch건까지 다시 보냅니다. 다시 실패해 pending으로 남으면(관제가
-    아직 안 됨) 거기서 멈추고 다음 헬스체크 성공을 기다립니다. 영상은 관제 activeStreaming이 true일 때만 보냅니다."""
+    """전송 일꾼(EVENT_SEND_POOL): pending을 drain_batch건까지 다시 보냅니다. 아직 안 해 본 것부터 오래된 순, 그다음 마지막으로
+    해 본 지 오래된 순이라 늘 실패하는 한 줄(예: 큰 영상에 504)이 뒤 줄을 막지 않습니다. 다시 실패해 pending으로 남으면(관제가
+    아직 안 됨) 거기서 멈추고 다음 헬스체크 성공을 기다립니다. 영상은 관제 activeStreaming이 true일 때만 고릅니다."""
     try:
         batch = max(1, int(SYS_CFG["send_queue"].get("drain_batch", 10)))
         rows = send_queue_exec("SELECT id, kind, file_path, config_key, event_meta, extra_fields FROM send_queue "
-                               "WHERE status='pending' ORDER BY id LIMIT ?", (batch,)) or []
+                               "WHERE status='pending' AND (kind != 'video' OR ?) ORDER BY COALESCE(last_try, 0), id LIMIT ?",
+                               (RECEIVER_ACTIVE_STREAMING is True, batch)) or []
         sent = failed = 0
         for queue_id, kind, path, config_key, meta, extra in rows:
-            if kind == "video" and RECEIVER_ACTIVE_STREAMING is not True:
-                continue
             claimed = send_queue_exec("UPDATE send_queue SET status='sending' WHERE id=? AND status='pending'", (queue_id,))
             if not claimed or claimed[1] != 1:
                 continue
@@ -9952,7 +9956,6 @@ class HealthCheckDaemon:
                     if self._consecutive_failures > 0:
                         api_status = f"RECOVERED({self._consecutive_failures})"
                     self._consecutive_failures = 0
-                    send_queue_kick()   # 관제가 받으니 대기열에 남은 건을 다시 보냄
 
                     try:
                         payload = response.json()
@@ -9963,6 +9966,7 @@ class HealthCheckDaemon:
                             self.request_roi_snapshot_refresh(updated_ids, reason="roi_settings_applied_from_health_response")
                     except Exception:
                         logger.exception("[Health Check] response settings could not be applied")
+                    send_queue_kick()   # 관제가 받으니 대기열에 남은 건을 다시 보냄(activeStreaming을 받은 뒤)
                 elif response is not None:
                     self._consecutive_failures += 1
                     api_status = f"FAIL({response.status_code})"
