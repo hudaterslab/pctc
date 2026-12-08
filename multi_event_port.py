@@ -667,6 +667,15 @@ LOG_LISTENER.start()
 
 def graceful_shutdown():
     """시스템 종료 시 스레드 풀과 로거를 안전하게 정리합니다."""
+    # 방송 중인 스피커 통화부터 끊습니다(BYE). 방송 스레드는 앱과 함께 사라져, 안 끊으면 스피커가 통화를 붙잡고
+    # 다음 방송을 486 Busy로 거절합니다(3호기 12/08, 방송 중에 GUI 앱을 껐을 때).
+    # shortcut: SIGTERM(systemctl stop)·SIGKILL·전원 끊김은 이 함수를 거치지 않아 못 끊음, 그때 생기면 SIGTERM 처리를 넣을 것
+    for speaker, hang_up in list(SITE_SOUND_ACTIVE.items()):
+        try:
+            hang_up()
+            logger.info(f"[SITE SOUND] 앱을 끄며 방송 중인 통화를 끊었습니다(BYE). speaker={speaker}")
+        except Exception as error:
+            logger.warning(f"[SITE SOUND] 앱을 끄며 통화 끊기 실패: {error}. speaker={speaker}")
     logger.info("[SYSTEM] Waiting for background I/O tasks to finish.")
     # 영상 마무리·사진 저장이 전송을 예약하므로, 전송 풀은 마지막에 닫습니다.
     for pool in (VIDEO_FINISH_POOL, IMAGE_SAVER_POOL, EVENT_SEND_POOL):
@@ -1186,6 +1195,7 @@ SITE_SOUND_LOW_PRIORITY = (NO_HELMET_EVENT, NO_VEST_EVENT)
 SITE_SOUND_GATHER_SEC = 0.5     # 첫 방송이 PPE뿐이면 이만큼 기다려, 같이 난 콘이 있으면 콘부터 냅니다
 SITE_SOUND_MAX_WAIT_SEC = 60.0  # 앞 방송을 이보다 오래 기다린 방송은 늦은 알람이라 내지 않습니다
 SITE_SOUND_LOCK = threading.Lock()
+SITE_SOUND_ACTIVE = {}          # {스피커 주소: 통화 끊기(BYE) 함수} — 지금 통화 중인 방송. 앱을 끌 때 끊습니다(graceful_shutdown)
 # 판정 순간에 방송하는 이벤트. 안전모·조끼 미착용은 육측 스피커로 안내합니다(12/01).
 SITE_SOUND_DETECT_EVENTS = (CONE_NG_EVENT, SEASIDE_PERSON_EVENT, YT_HEAD_CRUSH_EVENT, YT_ZONE_PERSON_EVENT, NO_HELMET_EVENT,
                             NO_VEST_EVENT,
@@ -1359,6 +1369,7 @@ def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
         dialog_uri = contact.group(1) if contact else uri
         ack_branch = os.urandom(6).hex()
         request("ACK", 1, dialog_uri, to_header, ack_branch)
+        SITE_SOUND_ACTIVE[speaker] = lambda: request("BYE", 2, dialog_uri, to_header, os.urandom(6).hex())
         audio = re.search(r"^m=audio (\d+) ", body, re.M)
         address = re.search(r"^c=IN IP4 (\S+)", body, re.M)
         if not audio:
@@ -1408,6 +1419,7 @@ def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
         logger.warning(f"[SITE SOUND] 방송 실패: {error}. {tag}")
         return False
     finally:
+        SITE_SOUND_ACTIVE.pop(speaker, None)
         if player is not None and player.poll() is None:
             player.kill()
         sock.close()
