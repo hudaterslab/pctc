@@ -5012,6 +5012,11 @@ YT_DEFAULT_CONFIG = {
     # 헤드가 화면 밖, 09:29~11:05 감시 7번 켬·131번 못 켬). 켜면 정차 arm_reseen_sec 뒤 그 자리(container_search_zone)에
     # 컨테이너·스프레더·차량이 보여도 샤시를 다시 본 것으로 칩니다(헤드를 다시 본 YT는 원래대로 켜짐). 카메라·단말 설정으로 켭니다.
     "arm_on_cover": False,
+    # 정차한 컨테이너로 위험구역 켜기(12/09 4-2 사용자 "그냥 정차한 컨테이너 있으면 위험구역 활성화"): 컨테이너 상자가
+    # arm_stop_sec 동안 서 있으면(정차 arm_reseen_sec 뒤에도 보임) 그 상자를 샤시로 보는 YT로 감시를 켜고 HDS 구역만 씁니다
+    # (헤드 쪽을 몰라 헤드압착은 안 셈). 감시 중에는 그 상자와 겹침 0.5 이상인 컨테이너만 그 YT로 봐서, 옆으로 지나가는 차·짐이
+    # 감시를 옮기거나 끝내지 못하게 합니다. 헤드로 감시 중인 YT도 이 값을 켜면 헤드 겹침 0.3 미만인 헤드로는 안 바뀝니다.
+    "container_units": False,
     # 샤시 길이 대비 이 비율보다 많이 움직이면 정지 시간을 처음부터 다시 잽니다.
     "stop_move_ratio": 0.05,
     # 감시 중에는 컨테이너가 헤드를 일부 가려 박스가 흔들리므로, 이 비율 넘게 움직여야 출발로 봅니다.
@@ -5387,6 +5392,7 @@ def _yt_pair_heads(heads, chassis, half_classes=()):
 class _YTUnit:
     """한 자리에 멈춘 YT 한 대의 양하 감시 상태. 헤드+샤시, 헤드만(헤드 뒤에 가상 샤시), 샤시만 보인 YT가 있습니다(11/28).
     head나 chassis 중 하나는 None일 수 있습니다(chassis가 None이면 hint로 가상 샤시를 만듦)."""
+    from_container = False   # 정차한 컨테이너로 만든 YT(container_units): HDS 구역만, 헤드압착 안 셈
     kept_cycle = kept_until = None   # 잠김 동안 감시 유지(keep_while_locked): 로그를 남긴 감시 회차, 유지한 마지막 프레임 시각
 
     def __init__(self, uid, head, chassis, t, half=False, name="", hint=None):
@@ -5882,6 +5888,23 @@ class YTDischargeMonitor:
                     continue
                 matched.add(unit.uid)
                 unit.observe(None, ch, t, cfg, self.hint)
+            if cfg["container_units"]:
+                for c in containers:
+                    # 컨테이너로 만든 YT끼리만 짝지음. 감시 중이면 겹침 0.5 이상만(옆 차선으로 지나가는 짐이 갱신 못 하게).
+                    unit = next((u for u in self.units if u.from_container and u.uid not in matched and (
+                        calculate_iou(c.box, u.chassis_box) >= 0.5 if u.armed
+                        else _yt_point_in_box(_yt_center(c.box), u.chassis_box))), None)
+                    if unit is None:
+                        if any(u.from_container and u.armed and _yt_point_in_box(_yt_center(c.box), u.chassis_box)
+                               for u in self.units):
+                            continue   # 감시 중인 자리 위를 지나가는 짐: 새 YT도 만들지 않음
+                        unit = _YTUnit(self.next_uid, None, c, t, False, self.name)
+                        unit.from_container = True
+                        self.next_uid += 1
+                        self.units.append(unit)
+                    matched.add(unit.uid)
+                    unit.observe(None, c, t, cfg, self.hint)
+                    unit.cover_seen = t
             target = yt_plc_target(plc, lane, cfg) if frame_size else None
             drop = self._plc_drop(t, plc, frame_size)
             proxy = self._usable_proxy(frame_size) if drop is None and target is None and frame_size else None
@@ -5912,13 +5935,17 @@ class YTDischargeMonitor:
                     "over": yt_plc_over(target, unit.chassis_box, unit.axis, frame_size), "size": target["size"],
                     "cps_lane": target["cps_lane"], "trolley_lane": target["trolley_lane"]}
                 unit.spreader_over = unit.proxy = None
-                if unit.armed and drop is not None:
+                if unit.from_container:
+                    # 짐을 집거나 내릴 때 스프레더에 가려도 감시 유지. 다른 물체로는 유지하지 않음(지나가는 차).
+                    if unit.armed and any(_yt_point_in_box(_yt_center(sp.box), unit.chassis_box) for sp in spreaders):
+                        unit.last_seen = t
+                elif unit.armed and drop is not None:
                     unit.check_drop(drop, t, cfg)
                 elif unit.armed and proxy:
                     unit.check_drop(self._spreader_drop(unit, spreaders, t, proxy, frame_size, cfg), t, cfg)
                 elif unit.armed:
                     unit.track_container(containers, spreaders, t, cfg)
-                if unit.armed:
+                if unit.armed and not unit.from_container:
                     unit.keep_alive(heads + chassis + containers + spreaders + vehicles, t, cfg)
                     if locked and t - unit.last_seen > cfg["release_sec"]:
                         if unit.kept_cycle != unit.cycle:
@@ -6216,6 +6243,8 @@ class YTDischargeMonitor:
         for unit in self.units:
             if unit.uid in exclude or unit.head is None:
                 continue
+            if unit.armed and self.config["container_units"] and calculate_iou(head_box, unit.head.box) < 0.3:
+                continue   # 감시 중에는 옆으로 지나가는 다른 YT 헤드로 자리를 옮기지 않음(12/09)
             # 감시 중 고정한 박스가 아니라 마지막으로 본 헤드 위치와 비교해야 출발하는 YT를 따라갑니다.
             dist = math.dist(center, _yt_center(unit.head.box))
             if dist <= max(limit, unit.width) and (best_dist is None or dist < best_dist):
