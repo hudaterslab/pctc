@@ -5008,6 +5008,10 @@ YT_DEFAULT_CONFIG = {
     # 켜면 헤드압착 오탐이 납니다. 감시 시작 3초만 쓰면 226 재생(이벤트 구간 230개)에서 헤드압착이 0 → 14건(모두 오탐)이었고,
     # 이 값 2초를 함께 쓰면 0건(사람 진입 343 → 344건)이었습니다. 5초 시절에는 release_sec 3초 때문에 저절로 이렇게 동작했습니다.
     "arm_reseen_sec": 2.0,
+    # 헤드를 못 본 YT(샤시만 봄)는 서고 나면 내려오는 짐·스프레더에 샤시가 가려 다시 못 봐 감시를 못 켰다(12/09 4호기 246:
+    # 헤드가 화면 밖, 09:29~11:05 감시 7번 켬·131번 못 켬). 켜면 정차 arm_reseen_sec 뒤 그 자리(container_search_zone)에
+    # 컨테이너·스프레더·차량이 보여도 샤시를 다시 본 것으로 칩니다(헤드를 본 YT는 그대로). 카메라·단말 설정으로 켭니다.
+    "arm_on_cover": False,
     # 샤시 길이 대비 이 비율보다 많이 움직이면 정지 시간을 처음부터 다시 잽니다.
     "stop_move_ratio": 0.05,
     # 감시 중에는 컨테이너가 헤드를 일부 가려 박스가 흔들리므로, 이 비율 넘게 움직여야 출발로 봅니다.
@@ -5395,6 +5399,7 @@ class _YTUnit:
         self.armed_at = None
         self.stop_since = t
         self.empty_seen = None
+        self.cover_seen = None   # 샤시만 본 YT 자리에 짐·스프레더가 보인 시각(arm_on_cover)
         self.head_seen = None if head is None else t
         self.last_seen = t
         self.head = head
@@ -5571,7 +5576,8 @@ class _YTUnit:
         # 226은 빈·반 샤시를 20%만 잡음). 짐 실은 YT도 켜지지만 스프레더에 매달린 컨테이너가 없으면 알람할 것이 없습니다.
         # 본 시각은 정차 시작 + arm_reseen_sec 뒤여야 합니다(정차 첫 순간에만 본 지나간 자리 유닛 막기, 12/03).
         reseen_from = self.stop_since + float(cfg.get("arm_reseen_sec", 0.0))
-        seen = [f"{what} {t - at:.1f}초 전" for what, at in (("헤드", self.head_seen), ("빈·반 샤시", self.empty_seen))
+        seen = [f"{what} {t - at:.1f}초 전" for what, at in (("헤드", self.head_seen), ("빈·반 샤시", self.empty_seen),
+                                                                      ("그 자리 짐·스프레더", self.cover_seen))
                 if at is not None and at >= reseen_from and t - at <= cfg["release_sec"]]
         if t - self.stop_since < cfg["arm_stop_sec"]:
             return
@@ -5891,6 +5897,9 @@ class YTDischargeMonitor:
                 if loaded:
                     unit.loaded_seen = t
                     unit.loaded_boxes = loaded
+                if (cfg["arm_on_cover"] and not unit.armed and unit.head is None
+                        and any(_yt_point_in_box(_yt_center(o.box), zone) for o in containers + spreaders + vehicles)):
+                    unit.cover_seen = unit.last_seen = t
                 unit.update_arming(t, cfg)
                 unit.plc = None if target is None else {
                     "over": yt_plc_over(target, unit.chassis_box, unit.axis, frame_size), "size": target["size"],
