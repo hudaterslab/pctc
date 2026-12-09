@@ -5015,7 +5015,8 @@ YT_DEFAULT_CONFIG = {
     # 정차한 컨테이너로 위험구역 켜기(12/09 4-2 사용자 "그냥 정차한 컨테이너 있으면 위험구역 활성화"): 컨테이너 상자가
     # arm_stop_sec 동안 서 있으면(정차 arm_reseen_sec 뒤에도 보임) 그 상자를 샤시로 보는 YT로 감시를 켜고 HDS 구역만 씁니다
     # (헤드 쪽을 몰라 헤드압착은 안 셈). 감시 중에는 그 상자와 겹침 0.5 이상인 컨테이너만 그 YT로 봐서, 옆으로 지나가는 차·짐이
-    # 감시를 옮기거나 끝내지 못하게 합니다. 헤드로 감시 중인 YT도 이 값을 켜면 헤드 겹침 0.3 미만인 헤드로는 안 바뀝니다.
+    # 감시를 옮기거나 끝내지 못하게 합니다. 이 값을 켜면 다른 감시 중 YT도 같습니다(빈 샤시 겹침 0.5·헤드 겹침 0.3 미만은 무시,
+    # 샤시만 보던 YT에 새 헤드를 붙이지 않음).
     "container_units": False,
     # 샤시 길이 대비 이 비율보다 많이 움직이면 정지 시간을 처음부터 다시 잽니다.
     "stop_move_ratio": 0.05,
@@ -5880,6 +5881,9 @@ class YTDischargeMonitor:
                     continue
                 # 헤드와 짝이 안 된 빈·반 샤시: 그 자리(샤시 박스 안)에 YT가 있으면 그 YT가 본 것으로, 없으면 샤시만 보인 YT로 감시합니다.
                 unit = next((u for u in self.units if _yt_point_in_box(_yt_center(ch.box), u.chassis_box)), None)
+                if (unit is not None and unit.armed and cfg["container_units"]
+                        and calculate_iou(ch.box, unit.chassis_box) < 0.5):
+                    continue   # 감시 중인 자리를 지나가는 다른 차 샤시: 그 YT를 옮기거나 끝내지 않음(12/09 4-2 11:29:48)
                 if unit is None:
                     unit = _YTUnit(self.next_uid, None, ch, t, ch.name in half_classes, self.name)
                     self.next_uid += 1
@@ -6257,6 +6261,8 @@ class YTDischargeMonitor:
         for unit in self.units:
             if unit.head is not None or unit.uid in exclude:
                 continue
+            if unit.armed and self.config["container_units"]:
+                continue   # 감시 중에는 지나가는 다른 YT 헤드를 붙이지 않음(12/09)
             if (_yt_point_in_box(_yt_center(ch.box), unit.chassis_box) if ch is not None
                     else _yt_pair_heads([head], [unit.chassis], half_classes)[0][1] is not None):
                 return unit
