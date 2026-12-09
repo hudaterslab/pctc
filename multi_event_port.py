@@ -5104,6 +5104,17 @@ YT_DEFAULT_CONFIG = {
     # 바닥 자리와 다른 곳에 보여, 15:17 실제 압착에서 덮은 비율이 0이었음.
     "head_memory_sec": 10.0,
     "head_memory_min_ioa": 0.5,
+    # 영상 크레인 상태(VisionCraneState, 12/09 사용자 설계): PLC를 못 쓰고 이 값이 true이며 vision_map(녹화로 배운 카메라별
+    # 차선·착지 지도)이 있으면, 스프레더 상태로 HDS 위험구역·헤드압착을 판정합니다. 스프레더를 vision_lost_sec 넘게 못 보면
+    # 상태 UNKNOWN(구역·헤드압착 없음). vision_min_ioa: 헤드가 예상 착지 자리에 이만큼 들어가면 헤드압착 시간을 셈(12/09 재생:
+    # 216은 정상 하역에서도 차선 아래 헤드가 착지 상자 끝과 원근으로 약 0.4 겹쳐 0.3이면 오알람). vision_min_shift: 착지 자리가
+    # 그 차선에 선 샤시·컨테이너보다 헤드 쪽으로 착지 길이 × 이 비율 넘게 나가야 셈. vision_head_score: 이 점수 미만 헤드는 안 씀.
+    "yt_vision_state": False,
+    "vision_map": None,
+    "vision_lost_sec": 1.5,
+    "vision_min_ioa": 0.6,
+    "vision_head_score": 0.5,
+    "vision_min_shift": 0.1,
     # 스프레더가 잠겨 있는 동안(PLC를 쓸 때만)에는 감시 중인 YT가 안 보여도 감시를 끝내지 않고 마지막으로 본 헤드·샤시 자리로
     # 판정합니다(12/01). 226은 잠근 짐이 YT 옆에 매달리면 헤드·샤시 점수가 0.05 밑으로 떨어져 80초 동안 안 잡혔고, 그동안 헤드가
     # 낙하 자리에 55% 들어가 있었는데 감시가 3초 만에 끝나 알람이 없었습니다(12/01 15:17). 풀리면 release_sec 규칙으로 돌아갑니다.
@@ -5806,6 +5817,217 @@ class _YTUnit:
         }
 
 
+class VisionCraneState:
+    """영상 크레인 상태(12/09 사용자 설계, 카메라 설정 yt_vision_state + vision_map): PLC 없이 스프레더 상자만으로 CraneState와 같은
+    이름의 상태를 정하고, PLC 낙하 위치 방식(_plc_drop)과 같은 모양의 drop(open·box·hds_open·hds_zone…)을 냅니다. 그래서 HDS·화면은
+    고치지 않고 쓰고, 헤드압착은 감시 켠 YT 없이 이 상태가 기억한 차선 헤드로 셉니다(vision_hit).
+    카메라는 크레인 몸체에 달려 갠트리가 움직여도 차선·착지 자리가 화면에서 같습니다(12/09 녹화: 226·246 2시간 넘게 5px 안).
+    vision_map은 녹화로 배운 값입니다(docs/deliverables/YT비전모드_20261209/yt_map_learn.py의 config): fixed(고정물 SPREADER 상자),
+    parking(세워 두는 자리), lanes[{id, x_band, landing{크기: 착지 컨테이너 상자}, L0{크기: 착지 높이 스프레더 길이},
+    sp_to_ground{크기: 착지 스프레더 가운데 → 컨테이너 가운데 dx·dy}, aspect{크기: 길이/폭}, descent{bx·by: (s−1)당 가운데 밀림,
+    res_p90, s_max}}]. s = 스프레더 길이 ÷ L0(1 = 샤시 높이). 차선은 지금 (가운데, s)가 그 차선 내려오는 길(착지 가운데 +
+    (bx, by) × (s − 1)) 가까이일 때만 고릅니다(상자 가운데를 띠에 바로 넣는 방식은 높이에 따른 화면 밀림으로 12/09 버림).
+    스프레더가 vision_lost_sec 넘게 안 보이면 UNKNOWN(구역·헤드압착 없음). 지금 영상 방식으로 돌아가지 않는 것은 그 방식이 거른
+    고정물(236 구조물)을 스프레더로 써서 구역을 켜기 때문입니다(12/09 재생: 236 UNKNOWN 동안 642초 켜짐)."""
+    (UNKNOWN, HIGH, EMPTY_DOWN, EMPTY_HOVER, LANDED, LOAD_LIFT, CARRY_HIGH, DISCHARGE_DOWN, AFTER_DISCHARGE) = (
+        "UNKNOWN", "HIGH", "EMPTY_DOWN", "EMPTY_HOVER", "LANDED", "LOAD_LIFT", "CARRY_HIGH", "DISCHARGE_DOWN", "AFTER_DISCHARGE")
+    HDS_ZONE = frozenset((EMPTY_DOWN, LANDED, LOAD_LIFT, DISCHARGE_DOWN))      # CraneState와 같음(12/03 사용자 결정)
+    HEAD_CRUSH = frozenset((EMPTY_DOWN, DISCHARGE_DOWN, LOAD_LIFT))
+    ACTIVE = frozenset((EMPTY_DOWN, EMPTY_HOVER, LANDED, LOAD_LIFT, DISCHARGE_DOWN, AFTER_DISCHARGE))   # 매 프레임 추론
+    # 헤드압착 시간을 세는 상태: HEAD_CRUSH + 착지·차선 위 멈춤(내려오는 3~4초 안에 다 못 세면 헤드 위에 내려앉은 것을 놓침)
+    HIT_COUNT = HEAD_CRUSH | frozenset((LANDED, EMPTY_HOVER))
+
+    def __init__(self, vmap, cfg, name=""):
+        self.cfg, self.name = cfg, name
+        self.lanes = [ln for ln in vmap.get("lanes") or [] if ln.get("L0") and ln.get("descent")]
+        self.fixed, self.parking = vmap.get("fixed") or [], vmap.get("parking") or []
+        self.hist = deque()   # (t, cx, cy, 길이, 길이/폭, 상자), 3초
+        self.state, self.since, self.lane, self.size, self.s = self.UNKNOWN, None, None, None, None
+        self.last_sp = self.loaded_at = self.land_since = self.hit_since = None
+        self.pending = None   # (바꿀 상태, 처음 본 시각): 0.5초 이어져야 바꿈(LANDED는 land_since로 1.5초)
+        self.heads = {}       # 차선 id → [그 자리에 처음 본 시각, 마지막으로 본 시각, 헤드 상자, 처음 본 자리 상자]
+        self.bases = {}       # 차선 id → 같은 꼴: 그 차선에 선 샤시·컨테이너(헤드압착 기준 자리)
+        self.f_box = None
+        self.carry = 0        # 위험구역·헤드압착 창이 열린 횟수(로그·HDS 기록의 cycle)
+
+    def _clean(self, box):
+        """고정물과 0.5 넘게 겹치면 버리고, 고정물을 거의 품은 상자(합쳐짐, 236)는 고정물 쪽을 잘라 냅니다(지도 학습과 같음)."""
+        b = list(box)
+        for q in self.fixed:
+            if calculate_iou(b, q) >= 0.5:
+                return None
+            if _yt_intersection(b, q) >= 0.6 * _yt_box_area(q) and b[2] - b[0] > q[2] - q[0]:
+                if _yt_center(q)[0] > _yt_center(b)[0]:
+                    b[2] = q[0]
+                else:
+                    b[0] = q[2]
+                if b[2] - b[0] < 20:
+                    return None
+        return b
+
+    def _set(self, state, t, note=""):
+        if state == self.state:
+            self.pending = None
+            return
+        if state not in (self.LANDED, self.UNKNOWN):
+            if self.pending is None or self.pending[0] != state:
+                self.pending = (state, t)
+                return
+            if t - self.pending[1] < 0.5:
+                return
+        if state in self.HDS_ZONE | self.HEAD_CRUSH and self.state not in self.HDS_ZONE | self.HEAD_CRUSH:
+            self.carry += 1
+        logger.info(f"[YT] vision {self.name} {self.state} → {state} (차선 {self.lane}, {self.size}ft, "
+                    f"s {self.s if self.s is None else round(self.s, 2)}){note}")
+        self.state, self.since, self.pending = state, t, None
+        if state != self.LANDED:
+            self.land_since = None
+
+    @staticmethod
+    def _remember(store, lane_id, t, box):
+        """차선마다 같은 자리(처음 본 자리와 IoU 0.5)에 보인 상자를 [처음 본 시각, 마지막 시각, 지금 상자, 처음 자리]로 기억."""
+        old = store.get(lane_id)   # 처음 본 자리와 견줌(앞 프레임과 견주면 천천히 지나가는 것도 선 것으로 봄)
+        keep = old is not None and calculate_iou(old[3], box) >= 0.5
+        store[lane_id] = [old[0] if keep else t, t, list(box), old[3] if keep else list(box)]
+
+    def _standing(self, store, lane_id, t):
+        """지금(0.5초 안) 보이거나, 같은 자리에 2초 넘게 서 있다 head_memory_sec 안에 사라진 상자."""
+        seen = store.get(lane_id)
+        if seen is None:
+            return None
+        if t - seen[1] <= 0.5 or (seen[1] - seen[0] >= 2.0 and t - seen[1] <= float(self.cfg["head_memory_sec"])):
+            return seen[2]
+        return None
+
+    def update(self, t, spreaders, containers, heads, frame_size, bases=()):
+        cfg = self.cfg
+        cands = [(o.score, self._clean(o.box)) for o in spreaders]
+        cands = [c for c in cands if c[1] is not None]
+        if cands:
+            box = max(cands, key=lambda c: c[0])[1]
+            w, h = box[2] - box[0], box[3] - box[1]
+            self.hist.append((t, *_yt_center(box), max(w, h), max(w, h) / max(min(w, h), 1e-6), box))
+            self.last_sp = t
+        while self.hist and t - self.hist[0][0] > 3.0:
+            self.hist.popleft()
+        # 차선 띠(폭의 절반씩 넓힘) 안 헤드를 차선마다 기억(같은 자리 IoU 0.5면 처음 본 시각 유지). 점수 vision_head_score 미만은
+        # 안 씀(12/09 216 09:56: 컨테이너 앞 끝을 0.25~0.40 헤드로 잡아 정상 하역에 헤드압착, 실제 헤드는 0.8대).
+        for store, objs in ((self.heads, [h for h in heads if h.score >= float(cfg["vision_head_score"])]),
+                            (self.bases, [b for b in bases if b.score >= 0.4])):
+            for o in objs:
+                cx = _yt_center(o.box)[0]
+                for ln in self.lanes:
+                    x1, x2 = ln["x_band"]
+                    if x1 - 0.5 * (x2 - x1) <= cx <= x2 + 0.5 * (x2 - x1):
+                        self._remember(store, ln["id"], t, o.box)
+        if self.last_sp is None or t - self.last_sp > float(cfg["vision_lost_sec"]) or not self.hist:
+            self.lane = self.size = self.s = None
+            self._set(self.UNKNOWN, t, " 스프레더 안 보임")
+            return self._drop(t, frame_size)
+        now = [x for x in self.hist if t - x[0] <= 1.0] or [self.hist[-1]]
+        cx, cy, L, asp = (float(np.median([x[i] for x in now])) for i in (1, 2, 3, 4))
+        box = now[-1][5]
+        if any(calculate_iou(box, p) >= 0.6 for p in self.parking):
+            self.lane = self.size = self.s = None
+            self._set(self.HIGH, t, " 세워 두는 자리")
+            return self._drop(t, frame_size)
+        best = None
+        for ln in self.lanes:
+            d = ln["descent"]
+            for size, L0 in ln["L0"].items():
+                s = L / float(L0)
+                if not 0.85 <= s <= float(d.get("s_max", 1.6)) + 0.1:
+                    continue
+                land, g = ln["landing"][size], ln["sp_to_ground"][size]
+                ex = (land[0] + land[2]) / 2.0 - g["dx"] + d["bx"] * (s - 1)
+                ey = (land[1] + land[3]) / 2.0 - g["dy"] + d["by"] * (s - 1)
+                # 차선을 가로지르는 쪽은 좁게(내려오는 길 오차 p90 + 5%), 차선 따라는 착지 길이 절반까지: YT가 차선 어디에 서느냐로
+                # 착지 자리가 차선 방향으로 달라지고, 그 비켜 온 값이 예상 착지 자리(헤드압착)에 들어감
+                vertical = land[3] - land[1] >= land[2] - land[0]
+                cross, along = (abs(cx - ex), abs(cy - ey)) if vertical else (abs(cy - ey), abs(cx - ex))
+                tol = max(0.15 * L0, float(d.get("res_p90", 0.0)) + 0.05 * L0)
+                a0 = float((ln.get("aspect") or {}).get(size) or asp)
+                score = cross / L0 + 0.3 * along / L0 + abs(asp - a0) / a0
+                if cross <= tol and along <= 0.5 * L0 and (best is None or score < best[0]):
+                    best = (score, ln, size, s, cx - ex, cy - ey)
+        if any(_yt_point_in_box(_yt_center(c.box), box) for c in containers):
+            self.loaded_at = t
+        loaded = self.loaded_at is not None and t - self.loaded_at <= 3.0
+        if best is None:
+            self.lane = self.size = self.s = None
+            self._set(self.CARRY_HIGH if loaded else self.HIGH, t)
+            return self._drop(t, frame_size)
+        _, ln, size, s, ox, oy = best
+        self.lane, self.size, self.s = ln["id"], size, s
+        land = ln["landing"][size]
+        self.f_box = [land[0] + ox, land[1] + oy, land[2] + ox, land[3] + oy]
+        old = [x for x in self.hist if 1.5 <= t - x[0] <= 2.5]
+        rate = ((L - float(np.median([x[3] for x in old]))) / float(ln["L0"][size]) / 2.0) if old else 0.0
+        if self.state == self.LANDED and rate > 0.02:
+            stays = any(calculate_iou(c.box, land) >= 0.5 for c in containers)
+            self._set(self.AFTER_DISCHARGE if stays else self.LOAD_LIFT, t)
+        elif self.state in (self.LOAD_LIFT, self.AFTER_DISCHARGE) and s <= 1.3:
+            pass   # 착지 자리에서 올라가는 중: 1.3 넘거나 차선을 벗어날 때까지 유지
+        elif abs(s - 1.0) <= 0.08 and abs(rate) <= 0.015:
+            self.land_since = self.land_since if self.land_since is not None else t
+            if t - self.land_since >= 1.5:
+                self._set(self.LANDED, t)
+        elif rate < -0.02:
+            self._set(self.DISCHARGE_DOWN if loaded else self.EMPTY_DOWN, t)
+        elif s > 1.3:
+            self._set(self.CARRY_HIGH if loaded else self.HIGH, t)
+        elif self.state not in (self.DISCHARGE_DOWN, self.EMPTY_DOWN, self.LANDED):
+            self._set(self.EMPTY_HOVER, t)
+        if abs(s - 1.0) > 0.08:
+            self.land_since = None
+        return self._drop(t, frame_size)
+
+    def _drop(self, t, frame_size):
+        cfg = self.cfg
+        ln = next((x for x in self.lanes if x["id"] == self.lane), None)
+        f = self.f_box if ln is not None else None
+        hds_open = ln is not None and self.state in self.HDS_ZONE
+        zone, hit, driver = None, None, []
+        if ln is not None:
+            chassis = ln["landing"].get("40") or next(iter(ln["landing"].values()))
+            axis = "y" if chassis[3] - chassis[1] >= chassis[2] - chassis[0] else "x"
+            zone = yt_danger_zone(chassis, axis, float(cfg["danger_zone_width_ratio"]),
+                                  max(chassis[2] - chassis[0], chassis[3] - chassis[1]), f,
+                                  float(cfg.get("hds_landing_margin_l", 0.15)))
+            # 헤드: 지금 보이거나 같은 자리에 2초 넘게 선(정차한 YT) 것만(12/09 216 09:56: 들어오며 지나간 헤드를 기억해 오알람).
+            # 기준 자리 R: 그 차선에 선 샤시·컨테이너, 없으면 배운 착지 상자. 예상 착지 자리 F가 R보다 헤드 쪽으로 착지 길이 ×
+            # vision_min_shift 넘게 나가고 헤드와 vision_min_ioa 넘게 겹칠 때만 셈. 겹침만 보면 원근으로 샤시 끝에 걸쳐 잡힌 헤드가
+            # 정상 하역에서도 F 안에 들어감(12/09 236 09:03 샤시 위 끝 헤드 상자 겹침 0.98, 216 차선 아래 헤드 0.4).
+            head = self._standing(self.heads, ln["id"], t)
+            base = self._standing(self.bases, ln["id"], t) or (ln["landing"].get(self.size) or chassis)
+            driver = [head] if head is not None else []
+            shift, ioa = 0.0, 0.0
+            if head is not None:
+                a = 1 if axis == "y" else 0
+                shift = (base[a] - f[a]) if _yt_center(head)[a] < _yt_center(base)[a] else (f[a + 2] - base[a + 2])
+                ioa = _yt_intersection(head, f) / max(_yt_box_area(head), 1e-6)
+            L0 = float(ln["L0"].get(self.size) or next(iter(ln["L0"].values())))
+            if (self.state in self.HIT_COUNT and ioa >= float(cfg["vision_min_ioa"])
+                    and shift >= float(cfg["vision_min_shift"]) * L0):
+                self.hit_since = self.hit_since if self.hit_since is not None else t
+                hit = {"sec": t - self.hit_since, "box": list(f), "head_box": head, "ioa": round(ioa, 3),
+                       "shift_px": round(shift, 1), "base_box": [round(v, 1) for v in base], "reason": "head_under_load"}
+            else:
+                self.hit_since = None
+        else:
+            self.hit_since = None
+        return {"open": ln is not None and self.state in self.HEAD_CRUSH,
+                "kind": "carry" if self.state in (self.DISCHARGE_DOWN, self.LOAD_LIFT, self.CARRY_HIGH) else "loading",
+                "box": f, "hds_zone": zone, "hds_open": hds_open, "carry": self.carry,
+                "size": f"{self.size}ft" if self.size else None, "hold_sec": float(cfg["deviation_hold_sec"]),
+                "min_ioa": float(cfg["vision_min_ioa"]), "overhang_px": 0.0,
+                "T": None, "H": None, "lock_H": None, "spreader_length": self.size, "twin": False, "approach": None,
+                "lane_t": None, "t_drop": None, "lane": self.lane,
+                "vision": {"state": self.state, "s": None if self.s is None else round(self.s, 3), "lane": self.lane,
+                           "size": self.size, "since": self.since},
+                "vision_hit": hit, "driver_heads": driver}
+
+
 class YTDischargeMonitor:
     """카메라 한 대의 YT 양하 감시 상태(Camera.yt_monitor). 같은 프레임은 한 번만 계산합니다."""
 
@@ -5834,6 +6056,11 @@ class YTDischargeMonitor:
             logger.warning(f"[YT] {name} plc_drop에 {', '.join(missing)} 값이 없어 PLC 낙하 위치 판정을 안 씀(컨테이너 추적으로 판정)")
         if self.config.get("spreader_proxy"):
             logger.info(f"[YT] {name} 스프레더 방식 켬(PLC를 못 쓸 때): {self.config['spreader_proxy']}")
+        vmap = self.config.get("vision_map")
+        self.vision = VisionCraneState(vmap, self.config, name) if self.config.get("yt_vision_state") and vmap else None
+        if self.config.get("yt_vision_state"):
+            logger.info(f"[YT] {name} 영상 크레인 상태 {'켬' if self.vision else '못 켬(vision_map 없음)'}: "
+                        f"차선 {len(self.vision.lanes) if self.vision else 0}개")
         self._proxy_off_logged = False   # 스프레더 방식 설정이 화면 방향과 안 맞아 끈 것을 한 번만 남김(_usable_proxy)
         self._lock_prev, self._lock_h, self._lifted = None, None, False
         self._came_down = False    # 마지막 잠김 뒤 안 잠긴 빈 스프레더가 내려온 적 있음(적하 창 조건)
@@ -5949,6 +6176,9 @@ class YTDischargeMonitor:
                 self._spreader_units(spreaders, t, frame_size, matched, cfg)
             target = yt_plc_target(plc, lane, cfg) if frame_size else None
             drop = self._plc_drop(t, plc, frame_size)
+            if drop is None and target is None and self.vision is not None and frame_size:
+                # 영상 크레인 상태: 이 카메라는 늘 이 상태로 판정(UNKNOWN이면 구역·헤드압착 없음)
+                drop = self.vision.update(t, spreaders, containers, heads, frame_size, bases=chassis + containers)
             proxy = self._usable_proxy(frame_size) if drop is None and target is None and frame_size else None
             locked = cfg["keep_while_locked"] and plc is not None and plc["spreader_twistLock"] is True
             for unit in self.units:
@@ -5989,7 +6219,8 @@ class YTDischargeMonitor:
                     if unit.armed and any(_yt_point_in_box(_yt_center(sp.box), unit.chassis_box) for sp in spreaders):
                         unit.last_seen = t
                 elif unit.armed and drop is not None:
-                    unit.check_drop(drop, t, cfg)
+                    if drop.get("vision") is None:   # 영상 크레인 상태는 헤드압착을 상태가 직접 셈(vision_hit)
+                        unit.check_drop(drop, t, cfg)
                 elif unit.armed and proxy:
                     unit.check_drop(self._spreader_drop(unit, spreaders, t, proxy, frame_size, cfg), t, cfg)
                 elif unit.armed:
@@ -6368,7 +6599,9 @@ class YTDischargeMonitor:
 
     def armed(self):
         """양하 감시 중인 YT가 있는지. 있으면 topdown을 매 프레임 추론합니다(Camera.backreach_inference_due)."""
-        return any(unit["armed"] for unit in self.snapshot["units"])
+        vision = (self.snapshot.get("drop") or {}).get("vision") or {}
+        return (any(unit["armed"] for unit in self.snapshot["units"])
+                or vision.get("state") in VisionCraneState.ACTIVE)
 
 
 class _YTDetectorBase(BaseEventDetector):
@@ -6393,6 +6626,23 @@ class YTHeadCrushDetector(_YTDetectorBase):
         hold = float(self.config["deviation_hold_sec"])
         triggered = _yt_reported_events(self, YT_HEAD_CRUSH_EVENT, frame, fid, kwargs)
         drop = snapshot.get("drop")
+        vhit = (drop or {}).get("vision_hit")
+        if vhit is not None and vhit["sec"] >= drop["hold_sec"]:
+            # 영상 크레인 상태(VisionCraneState): 내려오는 짐의 예상 착지 자리에 그 차선 헤드가 hold_sec 넘게 들어감
+            head_id = TOPDOWN_CLASS_NAMES.index("YT_HEADER")
+            alarm = _yt_event_object("YT_HEADER", vhit["head_box"], 1.0, 0, head_id)
+            vs = drop["vision"]
+            triggered.append({
+                'tid': alarm['tid'], 'bbox': [float(v) for v in vhit["box"]],
+                'frame': frame.copy() if frame is not None else None, 'fid': fid,
+                'privacy_tracks': kwargs.get('privacy_tracks', []), 'privacy_fid': fid, 'objects': [alarm],
+                'decision_trace': {
+                    'detector': 'YTHeadCrushDetector', 'reason': vhit["reason"], 'direction': vhit["reason"],
+                    'unit': None, 'cycle': drop["carry"], 'window': 'vision', 'hit': vhit, 'hold_sec': drop["hold_sec"],
+                    'min_ioa': drop["min_ioa"], 'footprint': vhit["box"], 'head_box': vhit["head_box"],
+                    'vision_state': vs["state"], 'lane': vs["lane"], 'size': vs["size"], 's': vs["s"], 'plc': None,
+                },
+            })
         for unit in snapshot.get("units", []):
             hit = unit["drop"]
             proxy = unit.get("proxy") if drop is None else None
@@ -6581,8 +6831,13 @@ class YTZonePersonDetector(_YTDetectorBase):
         if ratio <= 0 or not zones:
             return []
         drop = snapshot.get("drop")
-        units = [u for u in snapshot.get("units", []) if u["armed"] and _yt_intersection(u["chassis_box"], drop["box"]) > 0] \
-            if drop is not None else [u for u, _ in zones]
+        if drop is not None and drop.get("vision") is not None:
+            # 영상 크레인 상태: 감시 켠 YT 대신 상태가 기억한 그 차선 헤드
+            units = [{"uid": None, "cycle": drop["carry"], "chassis_box": drop["box"], "head_box": hb,
+                      "chassis_source": "detected", "plc": None} for hb in drop.get("driver_heads") or []]
+        else:
+            units = [u for u in snapshot.get("units", []) if u["armed"] and _yt_intersection(u["chassis_box"], drop["box"]) > 0] \
+                if drop is not None else [u for u, _ in zones]
         out = []
         for unit in units:
             if unit["chassis_source"] == "chassis_only":
@@ -6730,6 +6985,12 @@ def yt_draw_overlay(image, snapshot, scale=(1.0, 1.0), ui=1.0):
         # PLC 낙하 바닥면(plc_drop, 자홍). 위험구역(노랑)은 Camera.draw가 danger_zones로 그립니다.
         rect(drop["box"], (255, 0, 255), 2)
         label(f"DROP {drop['size']}", drop["box"], (255, 0, 255), 0.45)
+    vision = (drop or {}).get("vision")
+    if vision is not None:
+        # 영상 크레인 상태(글꼴이 한글을 못 그려 영어로): 상태·차선·s, 화면 왼쪽 위
+        s = "-" if vision["s"] is None else f"{vision['s']:.2f}"
+        cv2.putText(image, f"CRANE {vision['state']} lane {vision['lane']} s {s}", (th(10), th(24)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6 * ui, (255, 0, 255), th(2))
     return image
 # ============================================================================
 # [YT 헤드압착 모듈 끝]
