@@ -1318,6 +1318,9 @@ SITE_SOUND_PENDING = {}
 SITE_SOUND_LOW_PRIORITY = (NO_HELMET_EVENT, NO_VEST_EVENT)
 SITE_SOUND_GATHER_SEC = 0.5     # 첫 방송이 PPE뿐이면 이만큼 기다려, 같이 난 콘이 있으면 콘부터 냅니다
 SITE_SOUND_MAX_WAIT_SEC = 60.0  # 앞 방송을 이보다 오래 기다린 방송은 늦은 알람이라 내지 않습니다
+# 스피커가 다른 단말 방송 중(SIP 486 Busy, 4호기 248은 언더·탑이 같이 씀)이면 버리지 않고 대기열 맨 앞에 두었다가 이만큼 쉬고
+# 다시 겁니다(SITE_SOUND_MAX_WAIT_SEC까지, 12/09 사용자 "겹칠때면 큐에 잡아서 순차재생"). 한 방송은 약 12초입니다.
+SITE_SOUND_BUSY_RETRY_SEC = 2.0
 SITE_SOUND_LOCK = threading.Lock()
 SITE_SOUND_ACTIVE = {}          # {스피커 주소: 통화 끊기(BYE) 함수} — 지금 통화 중인 방송. 앱을 끌 때 끊습니다(graceful_shutdown)
 # SIP 세션 타이머(RFC 4028, 12/09): 앱이 BYE 없이 죽어도 스피커가 갱신 없는 통화를 만료 약 30초 전에 스스로 끊습니다.
@@ -1403,7 +1406,8 @@ def sip_parse(data):
 
 
 def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
-    """스피커에 SIP 전화를 걸어 음성 파일을 SITE_SOUND_REPEAT번 이어서 틀고 끊습니다. 방송을 끝까지 보냈으면 True.
+    """스피커에 SIP 전화를 걸어 음성 파일을 SITE_SOUND_REPEAT번 이어서 틀고 끊습니다. 방송을 끝까지 보냈으면 True,
+    스피커가 통화 중(SIP 486 Busy)이라 거절했으면 None, 그 밖의 실패는 False.
     connect_timeout(성공 응답 200 OK를 기다리는 시간, 현장 요구 2초, 11/30)이 지나면 세션을 끝냅니다(CANCEL, 늦게 온 200 OK는 ACK·BYE)."""
     hud = ("sip", speaker)
     target = speaker[4:] if speaker.lower().startswith("sip:") else speaker
@@ -1491,6 +1495,10 @@ def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
             return False
         if status >= 300:
             request("ACK", 1, uri, headers.get("to", f"<{uri}>"), invite_branch)
+            if status == 486:
+                logger.info(f"[SITE SOUND] 스피커가 통화 중입니다(SIP 486, 다른 방송 중). {tag}")
+                speaker_hud(hud, f"SPK {host} BUSY", "fail")
+                return None
             logger.warning(f"[SITE SOUND] 스피커가 전화를 거절했습니다(SIP {status}). {tag}")
             speaker_hud(hud, f"SPK {host} FAIL SIP {status}", "fail")
             return False
@@ -1627,12 +1635,15 @@ def site_sound_hangup_leftovers():
         site_sound_call_db("DELETE FROM site_sound_calls WHERE call_id = ?", (call_id,))
 
 
-def _site_sound_play(speaker, sound, tag, record):
-    """음성 하나를 방송하고 결과를 화면 상태 줄·감사 기록에 남깁니다."""
+def _site_sound_play(speaker, sound, tag, record, retry_busy=False):
+    """음성 하나를 방송하고 결과를 화면 상태 줄·감사 기록에 남깁니다. retry_busy이고 스피커가 통화 중(486)이면
+    기록을 남기지 않고 None을 돌려줍니다(_site_sound_worker가 다시 겁니다)."""
     started = time.monotonic()
     hud = ("sip", speaker)
     try:
         ok = site_sound_call(speaker, sound, tag)
+        if ok is None and retry_busy:
+            return None
         elapsed = {"elapsed_ms": round((time.monotonic() - started) * 1000)}
         if ok:
             logger.info(f"[SITE SOUND] 방송 끝({time.monotonic() - started:.1f}초). {tag}")
@@ -1643,8 +1654,10 @@ def _site_sound_play(speaker, sound, tag, record):
         reason = None if ok else SPEAKER_HUD.get(hud, ("",))[0].partition(" FAIL")[2].strip() or "failed"
         append_event_audit_record(record, stage="site_sound", status="ok" if ok else "failed",
                                   extra=dict(elapsed, reason=reason))
+        return bool(ok)
     except Exception as error:
         logger.warning(f"[SITE SOUND] 방송 처리 실패: {error}. {tag}")
+        return False
 
 
 def _site_sound_worker(speaker):
@@ -1664,7 +1677,7 @@ def _site_sound_worker(speaker):
                 SITE_SOUND_BUSY.pop(speaker, None)
                 return
             queue.sort(key=lambda item: item[:2])
-            _, queued_at, sound, tag, record = queue.pop(0)
+            priority, queued_at, sound, tag, record = queue.pop(0)
             SITE_SOUND_BUSY[speaker] = sound
         waited = time.monotonic() - queued_at
         if waited > SITE_SOUND_MAX_WAIT_SEC:
@@ -1673,7 +1686,12 @@ def _site_sound_worker(speaker):
             continue
         if waited > 1.0:
             logger.info(f"[SITE SOUND] 앞 방송이 끝나 이어서 냅니다({waited:.1f}초 기다림). {tag}")
-        _site_sound_play(speaker, sound, tag, record)
+        retry = waited + SITE_SOUND_BUSY_RETRY_SEC <= SITE_SOUND_MAX_WAIT_SEC
+        if _site_sound_play(speaker, sound, tag, record, retry_busy=retry) is None and retry:
+            # 다른 단말이 이 스피커로 방송 중: 대기열 맨 앞(처음 들어온 시각 그대로)에 두고 잠시 뒤 다시 겁니다.
+            with SITE_SOUND_LOCK:
+                SITE_SOUND_PENDING.setdefault(speaker, []).append((priority, queued_at, sound, tag, record))
+            time.sleep(SITE_SOUND_BUSY_RETRY_SEC)
 
 
 def site_sound_off_hours(when):
