@@ -5967,7 +5967,11 @@ class VisionCraneState:
             stays = any(calculate_iou(c.box, land) >= 0.5 for c in containers)
             self._set(self.AFTER_DISCHARGE if stays else self.LOAD_LIFT, t)
         elif self.state in (self.LOAD_LIFT, self.AFTER_DISCHARGE) and s <= 1.3:
-            pass   # 착지 자리에서 올라가는 중: 1.3 넘거나 차선을 벗어날 때까지 유지
+            # 착지 자리에서 올라가는 중: 1.3 넘거나 차선을 벗어날 때까지 유지. 올라가기 시작한 순간 컨테이너가 스프레더에 가려
+            # 선적으로 봤어도 3초 안에 착지 자리에 컨테이너가 보이면 하역 뒤로 고침(12/09 216 09:25)
+            if (self.state == self.LOAD_LIFT and t - (self.since or t) <= 3.0
+                    and any(calculate_iou(c.box, land) >= 0.4 or calculate_iou(c.box, self.f_box) >= 0.4 for c in containers)):
+                self._set(self.AFTER_DISCHARGE, t, " 착지 자리에 컨테이너가 남음")
         elif abs(s - 1.0) <= 0.08 and abs(rate) <= 0.015:
             self.land_since = self.land_since if self.land_since is not None else t
             if t - self.land_since >= 1.5:
@@ -5987,7 +5991,7 @@ class VisionCraneState:
         ln = next((x for x in self.lanes if x["id"] == self.lane), None)
         f = self.f_box if ln is not None else None
         hds_open = ln is not None and self.state in self.HDS_ZONE
-        zone, hit, driver = None, None, []
+        zone, hit, driver, chassis, axis = None, None, [], None, None
         if ln is not None:
             chassis = ln["landing"].get("40") or next(iter(ln["landing"].values()))
             axis = "y" if chassis[3] - chassis[1] >= chassis[2] - chassis[0] else "x"
@@ -6023,6 +6027,9 @@ class VisionCraneState:
                 "min_ioa": float(cfg["vision_min_ioa"]), "overhang_px": 0.0,
                 "T": None, "H": None, "lock_H": None, "spreader_length": self.size, "twin": False, "approach": None,
                 "lane_t": None, "t_drop": None, "lane": self.lane,
+                # 사람 진입 판정기가 자기 폭(danger_zone_width_ratio)으로 구역을 다시 그릴 때 쓰는 차선 상자
+                "lane_box": chassis, "lane_axis": axis,
+                "lane_len": None if chassis is None else max(chassis[2] - chassis[0], chassis[3] - chassis[1]),
                 "vision": {"state": self.state, "s": None if self.s is None else round(self.s, 3), "lane": self.lane,
                            "size": self.size, "since": self.since},
                 "vision_hit": hit, "driver_heads": driver}
@@ -6809,7 +6816,13 @@ class YTZonePersonDetector(_YTDetectorBase):
             where = {"uid": None, "cycle": drop["carry"], "chassis_box": drop["box"],
                      "plc": {k: drop[k] for k in ("kind", "T", "H", "lock_H", "spreader_length", "twin", "box",
                                                   "approach", "lane_t", "t_drop", "lane")}}
-            return [(where, drop["hds_zone"])] if drop["hds_open"] else []
+            zone = drop["hds_zone"]
+            if drop.get("vision") is not None and drop.get("lane_box") is not None and drop["box"] is not None:
+                # 영상 크레인 상태: 폭은 사람 진입 설정(danger_zone_width_ratio, 12/08 1.3)으로 다시 그림. 감시는 헤드압착 설정을
+                # 읽어 216·226·236 카메라 설정 0.42로 좁게 나왔음(12/09 오버레이)
+                zone = yt_danger_zone(drop["lane_box"], drop["lane_axis"], float(self.config["danger_zone_width_ratio"]),
+                                      drop["lane_len"], drop["box"], float(self.config.get("hds_landing_margin_l", 0.15)))
+            return [(where, zone)] if drop["hds_open"] else []
         ratio = float(self.config["danger_zone_width_ratio"])
         at_landing = bool(self.config.get("hds_at_landing", True))
         margin_l = float(self.config.get("hds_landing_margin_l", 0.15))
