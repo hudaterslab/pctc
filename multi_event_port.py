@@ -7400,8 +7400,9 @@ def yt_draw_overlay(image, snapshot, scale=(1.0, 1.0), ui=1.0):
             status += f" | SPREADER {unit['drop']['sec']:.1f}/{proxy['hold_sec']:.0f}s" if unit["drop"] else " | SPREADER"
         label(status, unit["load_area"], (0, 0, 255), 0.45)
     drop = snapshot.get("drop")
-    if drop is not None and drop["open"]:
+    if drop is not None and drop["open"] and drop.get("box") is not None:
         # PLC 낙하 바닥면(plc_drop, 자홍). 위험구역(노랑)은 Camera.draw가 danger_zones로 그립니다.
+        # 격자 구역(YTGridZones)은 스프레더가 높아 예상 착지 상자가 없어도 켬(12/10 1-2 GUI가 이 None 상자에 멈춤)
         rect(drop["box"], (255, 0, 255), 2)
         label(f"DROP {drop['size']}", drop["box"], (255, 0, 255), 0.45)
     vision = (drop or {}).get("vision")
