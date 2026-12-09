@@ -5425,6 +5425,7 @@ class _YTUnit:
     from_spreader = False    # 멈춘 스프레더로 만든 YT(spreader_units, from_container도 참): sp_key 스프레더 자리, sp_moved 움직인 적 있음
     sp_key = sp_anchor = None
     sp_moved = False
+    sp_zone = None           # 영상 방식에서 스프레더로 켠·끈 위험구역 상태(바뀔 때만 로그)
     kept_cycle = kept_until = None   # 잠김 동안 감시 유지(keep_while_locked): 로그를 남긴 감시 회차, 유지한 마지막 프레임 시각
 
     def __init__(self, uid, head, chassis, t, half=False, name="", hint=None):
@@ -5820,6 +5821,7 @@ class YTDischargeMonitor:
         self._stats = None      # 10초 동안 topdown에서 본 컨테이너·탱크 수([YT] stats 로그)
         # 가상 샤시 값(virtual_chassis). 헤드+샤시 짝을 볼 때마다 그 짝으로 바꿉니다(_learn_chassis).
         self.hint = dict(self.config["virtual_chassis"])
+        self.spreader_seen = None   # 화면에 스프레더가 마지막으로 보인 시각(영상 방식 위험구역)
         self.ground_len = None   # 땅 높이 40ft 길이(픽셀): 감시를 켠 컨테이너·빈 샤시 YT에서 배움(spreader_units 땅 자리 계산)
         self.gantry_at = None   # PLC gantry_cmd가 마지막으로 true였던 시각
         # PLC 낙하 위치 방식(카메라 설정 yt_head_crush.plc_drop, 226 보정값이라 코드 기본값 없음, _plc_drop). 값이 빠지면 안 씀.
@@ -5879,6 +5881,8 @@ class YTDischargeMonitor:
             containers = [o for o in objects if o.name in cfg["container_classes"]]
             self._log_stats(t, containers)
             spreaders = [o for o in objects if o.name in cfg["spreader_classes"]]
+            if spreaders:
+                self.spreader_seen = t
             vehicles = [o for o in objects if o.name in cfg["vehicle_classes"]]
             roi = polygon_contour(roi_poly if roi_poly is not None else []) if cfg["use_roi"] else None
             if roi is not None:
@@ -5990,6 +5994,14 @@ class YTDischargeMonitor:
                     unit.check_drop(self._spreader_drop(unit, spreaders, t, proxy, frame_size, cfg), t, cfg)
                 elif unit.armed:
                     unit.track_container(containers, spreaders, t, cfg)
+                if unit.armed and unit.plc is None and drop is None and unit.spreader_over is None:
+                    # 영상 방식(PLC·스프레더 방식 없음): 화면에 스프레더가 보일 때만 위험구역을 켭니다(12/09 사용자: 스프레더 없이 서 있는
+                    # YT·컨테이너에도 구역이 생겼음). 검출 깜빡임은 lost_grace_sec까지 이어 봅니다.
+                    unit.spreader_over = (self.spreader_seen is not None
+                                          and t - self.spreader_seen <= cfg["lost_grace_sec"])
+                    if unit.spreader_over != unit.sp_zone:
+                        unit.sp_zone = unit.spreader_over
+                        logger.info(f"[YT] {self.name} YT{unit.uid} 위험구역 {'켬(스프레더 보임)' if unit.spreader_over else '끔(스프레더 안 보임)'}")
                 if unit.armed and not unit.from_container:
                     unit.keep_alive(heads + chassis + containers + spreaders + vehicles, t, cfg)
                     if locked and t - unit.last_seen > cfg["release_sec"]:
