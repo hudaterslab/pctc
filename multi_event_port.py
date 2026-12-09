@@ -5115,6 +5115,10 @@ YT_DEFAULT_CONFIG = {
     "vision_min_ioa": 0.6,
     "vision_head_score": 0.5,
     "vision_min_shift": 0.1,
+    # 영상 크레인 상태의 HDS 위험구역 폭(사람 진입 설정): 작업 차선(YT가 선 차선) 전체 + 좌우로 이 차선 수만큼(12/09 사용자: 작업 차선과
+    # 좌우 차선 절반씩). 차선 폭은 vision_map 차선의 lane_px(녹화에서 옆 차선 YT 간격으로 잼, 착지 높이 px). lane_px가 없으면
+    # danger_zone_width_ratio(40ft 길이 비율)를 씁니다. 바닥 흰 점선은 차선이 아니라 약 2.5m 눈금입니다(12/05).
+    "hds_side_lanes": 0.5,
     # 스프레더가 잠겨 있는 동안(PLC를 쓸 때만)에는 감시 중인 YT가 안 보여도 감시를 끝내지 않고 마지막으로 본 헤드·샤시 자리로
     # 판정합니다(12/01). 226은 잠근 짐이 YT 옆에 매달리면 헤드·샤시 점수가 0.05 밑으로 떨어져 80초 동안 안 잡혔고, 그동안 헤드가
     # 낙하 자리에 55% 들어가 있었는데 감시가 3초 만에 끝나 알람이 없었습니다(12/01 15:17). 풀리면 release_sec 규칙으로 돌아갑니다.
@@ -5266,6 +5270,14 @@ def yt_danger_zone(chassis_box, axis, width_ratio, chassis_length=None, landing_
         return [center - half, y1, center + half, y2]
     center = (y1 + y2) / 2.0
     return [x1, center - half, x2, center + half]
+
+
+def yt_vision_zone_ratio(cfg, lane_px, length):
+    """영상 크레인 상태 위험구역 폭을 yt_danger_zone의 width_ratio(길이 대비)로: 차선 폭 lane_px가 있으면
+    작업 차선 + 좌우 hds_side_lanes 차선 = lane_px × (1 + 2 × hds_side_lanes), 없으면 danger_zone_width_ratio."""
+    if lane_px and length:
+        return float(lane_px) * (1.0 + 2.0 * float(cfg.get("hds_side_lanes", 0.5))) / float(length)
+    return float(cfg["danger_zone_width_ratio"])
 
 
 def yt_lane_polygon(box, lane_dir):
@@ -5995,8 +6007,8 @@ class VisionCraneState:
         if ln is not None:
             chassis = ln["landing"].get("40") or next(iter(ln["landing"].values()))
             axis = "y" if chassis[3] - chassis[1] >= chassis[2] - chassis[0] else "x"
-            zone = yt_danger_zone(chassis, axis, float(cfg["danger_zone_width_ratio"]),
-                                  max(chassis[2] - chassis[0], chassis[3] - chassis[1]), f,
+            length = max(chassis[2] - chassis[0], chassis[3] - chassis[1])
+            zone = yt_danger_zone(chassis, axis, yt_vision_zone_ratio(cfg, ln.get("lane_px"), length), length, f,
                                   float(cfg.get("hds_landing_margin_l", 0.15)))
             # 헤드: 지금 보이거나 같은 자리에 2초 넘게 선(정차한 YT) 것만(12/09 216 09:56: 들어오며 지나간 헤드를 기억해 오알람).
             # 기준 자리 R: 그 차선에 선 샤시·컨테이너, 없으면 배운 착지 상자. 예상 착지 자리 F가 R보다 헤드 쪽으로 착지 길이 ×
@@ -6027,8 +6039,8 @@ class VisionCraneState:
                 "min_ioa": float(cfg["vision_min_ioa"]), "overhang_px": 0.0,
                 "T": None, "H": None, "lock_H": None, "spreader_length": self.size, "twin": False, "approach": None,
                 "lane_t": None, "t_drop": None, "lane": self.lane,
-                # 사람 진입 판정기가 자기 폭(danger_zone_width_ratio)으로 구역을 다시 그릴 때 쓰는 차선 상자
-                "lane_box": chassis, "lane_axis": axis,
+                # 사람 진입 판정기가 자기 폭(hds_side_lanes·lane_px, 없으면 danger_zone_width_ratio)으로 구역을 다시 그릴 때 쓰는 차선 값
+                "lane_box": chassis, "lane_axis": axis, "lane_px": None if ln is None else ln.get("lane_px"),
                 "lane_len": None if chassis is None else max(chassis[2] - chassis[0], chassis[3] - chassis[1]),
                 "vision": {"state": self.state, "s": None if self.s is None else round(self.s, 3), "lane": self.lane,
                            "size": self.size, "since": self.since},
@@ -6818,9 +6830,10 @@ class YTZonePersonDetector(_YTDetectorBase):
                                                   "approach", "lane_t", "t_drop", "lane")}}
             zone = drop["hds_zone"]
             if drop.get("vision") is not None and drop.get("lane_box") is not None and drop["box"] is not None:
-                # 영상 크레인 상태: 폭은 사람 진입 설정(danger_zone_width_ratio, 12/08 1.3)으로 다시 그림. 감시는 헤드압착 설정을
-                # 읽어 216·226·236 카메라 설정 0.42로 좁게 나왔음(12/09 오버레이)
-                zone = yt_danger_zone(drop["lane_box"], drop["lane_axis"], float(self.config["danger_zone_width_ratio"]),
+                # 영상 크레인 상태: 폭은 사람 진입 설정(hds_side_lanes·lane_px, 없으면 danger_zone_width_ratio)으로 다시 그림.
+                # 감시는 헤드압착 설정을 읽어 216·226·236 카메라 설정 0.42로 좁게 나왔음(12/09 오버레이)
+                zone = yt_danger_zone(drop["lane_box"], drop["lane_axis"],
+                                      yt_vision_zone_ratio(self.config, drop.get("lane_px"), drop["lane_len"]),
                                       drop["lane_len"], drop["box"], float(self.config.get("hds_landing_margin_l", 0.15)))
             return [(where, zone)] if drop["hds_open"] else []
         ratio = float(self.config["danger_zone_width_ratio"])
