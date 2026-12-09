@@ -692,14 +692,10 @@ LOG_LISTENER.start()
 def graceful_shutdown():
     """시스템 종료 시 스레드 풀과 로거를 안전하게 정리합니다."""
     # 방송 중인 스피커 통화부터 끊습니다(BYE). 방송 스레드는 앱과 함께 사라져, 안 끊으면 스피커가 통화를 붙잡고
-    # 다음 방송을 486 Busy로 거절합니다(3호기 12/08, 방송 중에 GUI 앱을 껐을 때).
-    # shortcut: SIGTERM(systemctl stop)·SIGKILL·전원 끊김은 이 함수를 거치지 않아 못 끊음, 그때 생기면 SIGTERM 처리를 넣을 것
-    for speaker, hang_up in list(SITE_SOUND_ACTIVE.items()):
-        try:
-            hang_up()
-            logger.info(f"[SITE SOUND] 앱을 끄며 방송 중인 통화를 끊었습니다(BYE). speaker={speaker}")
-        except Exception as error:
-            logger.warning(f"[SITE SOUND] 앱을 끄며 통화 끊기 실패: {error}. speaker={speaker}")
+    # 다음 방송을 486 Busy로 거절합니다(3호기 12/08, 방송 중에 GUI 앱을 껐을 때). SIGTERM은 main의 on_sigterm이 Ctrl-C처럼
+    # 이리로 보냅니다. SIGKILL·전원 끊김은 다음 실행이 남은 통화를 끊고(site_sound_hangup_leftovers), 그 전에도 스피커가
+    # 세션 타이머로 약 88초 뒤 스스로 끊습니다(SITE_SOUND_SESSION_EXPIRES).
+    site_sound_hang_up_all("앱을 끄며")
     logger.info("[SYSTEM] Waiting for background I/O tasks to finish.")
     # 영상 마무리·사진 저장이 전송을 예약하므로, 전송 풀은 마지막에 닫습니다.
     for pool in (VIDEO_FINISH_POOL, IMAGE_SAVER_POOL, EVENT_SEND_POOL):
@@ -1112,22 +1108,28 @@ def receiver_event_type(event_name, configured=None):
     return int(configured) if configured is not None else None
 
 
+def local_db_exec(table_sql, sql, args=()):
+    """단말 SQLite(SEND_QUEUE_DB) 한 문장: 표가 없으면 table_sql로 만들고 실행 → SELECT면 줄 목록, 아니면 (lastrowid, rowcount).
+    DB 오류는 부른 쪽으로 올립니다."""
+    with SEND_QUEUE_LOCK:
+        conn = sqlite3.connect(SEND_QUEUE_DB, timeout=5)
+        try:
+            with conn:
+                conn.execute(table_sql)
+                cur = conn.execute(sql, args)
+                return cur.fetchall() if sql.lstrip().upper().startswith("SELECT") else (cur.lastrowid, cur.rowcount)
+        finally:
+            conn.close()
+
+
 def send_queue_exec(sql, args=()):
     """대기열 DB 한 문장(SELECT면 줄 목록, 아니면 (lastrowid, rowcount)). 꺼져 있거나 DB 오류면 None: 대기열 없이 예전처럼 한 번 보냅니다."""
     if not SYS_CFG["send_queue"].get("enabled", True):
         return None
     try:
-        with SEND_QUEUE_LOCK:
-            conn = sqlite3.connect(SEND_QUEUE_DB, timeout=5)
-            try:
-                with conn:
-                    conn.execute("CREATE TABLE IF NOT EXISTS send_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at REAL, "
-                                 "kind TEXT, file_path TEXT, config_key TEXT, event_meta TEXT, extra_fields TEXT, status TEXT, "
-                                 "attempts INTEGER DEFAULT 0, last_try REAL, last_error TEXT)")
-                    cur = conn.execute(sql, args)
-                    return cur.fetchall() if sql.lstrip().upper().startswith("SELECT") else (cur.lastrowid, cur.rowcount)
-            finally:
-                conn.close()
+        return local_db_exec("CREATE TABLE IF NOT EXISTS send_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at REAL, "
+                             "kind TEXT, file_path TEXT, config_key TEXT, event_meta TEXT, extra_fields TEXT, status TEXT, "
+                             "attempts INTEGER DEFAULT 0, last_try REAL, last_error TEXT)", sql, args)
     except Exception as error:
         logger.warning(f"[SEND QUEUE] DB 오류(이번 건은 대기열 없이 보냄): {error}")
         return None
@@ -1318,6 +1320,12 @@ SITE_SOUND_GATHER_SEC = 0.5     # 첫 방송이 PPE뿐이면 이만큼 기다려
 SITE_SOUND_MAX_WAIT_SEC = 60.0  # 앞 방송을 이보다 오래 기다린 방송은 늦은 알람이라 내지 않습니다
 SITE_SOUND_LOCK = threading.Lock()
 SITE_SOUND_ACTIVE = {}          # {스피커 주소: 통화 끊기(BYE) 함수} — 지금 통화 중인 방송. 앱을 끌 때 끊습니다(graceful_shutdown)
+# SIP 세션 타이머(RFC 4028, 12/09): 앱이 BYE 없이 죽어도 스피커가 갱신 없는 통화를 만료 약 30초 전에 스스로 끊습니다.
+# 120초면 약 88초에 끊겨 최대 방송 길이(SITE_SOUND_MAX_SEC 60초)보다 깁니다. 12/09 현장 SPA-H200 여섯 대(218·219·238·239·
+# 248·249)가 모두 받았고, 90초로 걸면 BYE 없이 둔 통화를 60초에 끊었습니다(2호기 228·229는 단말이 안 닿아 못 봄).
+SITE_SOUND_SESSION_EXPIRES = 120
+SITE_SOUND_CALLS_TABLE = ("CREATE TABLE IF NOT EXISTS site_sound_calls (call_id TEXT PRIMARY KEY, speaker TEXT, pid INTEGER, "
+                          "from_h TEXT, to_h TEXT, dialog_uri TEXT, started REAL)")
 # 판정 순간에 방송하는 이벤트. 안전모·조끼 미착용은 육측 스피커로 안내합니다(12/01).
 SITE_SOUND_DETECT_EVENTS = (CONE_NG_EVENT, SEASIDE_PERSON_EVENT, YT_HEAD_CRUSH_EVENT, YT_ZONE_PERSON_EVENT, NO_HELMET_EVENT,
                             NO_VEST_EVENT,
@@ -1402,7 +1410,7 @@ def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
     host, _, port = target.rsplit("@", 1)[-1].partition(":")
     uri = f"sip:{target}"
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    player = None
+    player, recorded = None, False
     try:
         sock.connect((host, int(port or 5060)))
         local_ip, local_port = sock.getsockname()
@@ -1417,6 +1425,8 @@ def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
                      f"Via: SIP/2.0/UDP {local_ip}:{local_port};branch=z9hG4bK{branch};rport",
                      "Max-Forwards: 70", f"From: {from_header}", f"To: {to_header}", f"Call-ID: {call_id}",
                      f"CSeq: {cseq} {method}", f"Contact: <sip:pctc@{local_ip}:{local_port}>", "User-Agent: pctc"]
+            if method == "INVITE":
+                lines += ["Supported: timer", f"Session-Expires: {SITE_SOUND_SESSION_EXPIRES};refresher=uac"]
             if body:
                 lines.append("Content-Type: application/sdp")
             lines.append(f"Content-Length: {len(body.encode())}")
@@ -1492,6 +1502,10 @@ def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
         ack_branch = os.urandom(6).hex()
         request("ACK", 1, dialog_uri, to_header, ack_branch)
         SITE_SOUND_ACTIVE[speaker] = lambda: request("BYE", 2, dialog_uri, to_header, os.urandom(6).hex())
+        # 이 프로세스가 BYE 없이 죽으면 다음 실행이 이 기록으로 끊습니다(site_sound_hangup_leftovers).
+        recorded = site_sound_call_db("INSERT OR REPLACE INTO site_sound_calls (call_id, speaker, pid, from_h, to_h, dialog_uri, "
+                                      "started) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                      (call_id, speaker, os.getpid(), from_header, to_header, dialog_uri, time.time())) is not None
         audio = re.search(r"^m=audio (\d+) ", body, re.M)
         address = re.search(r"^c=IN IP4 (\S+)", body, re.M)
         if not audio:
@@ -1542,9 +1556,75 @@ def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
         return False
     finally:
         SITE_SOUND_ACTIVE.pop(speaker, None)
+        if recorded:
+            site_sound_call_db("DELETE FROM site_sound_calls WHERE call_id = ?", (call_id,))
         if player is not None and player.poll() is None:
             player.kill()
         sock.close()
+
+
+def site_sound_call_db(sql, args=()):
+    """방송 중인 스피커 통화 기록(관제 대기열과 같은 SQLite 파일, 12/09). DB 오류면 경고만 남기고 None(방송은 그대로)."""
+    try:
+        return local_db_exec(SITE_SOUND_CALLS_TABLE, sql, args)
+    except Exception as error:
+        logger.warning(f"[SITE SOUND] 통화 기록 DB 오류: {error}")
+        return None
+
+
+def site_sound_hang_up_all(why):
+    """이 프로세스가 지금 통화 중인 방송을 모두 BYE로 끊습니다(앱을 끌 때, SIGTERM을 받았을 때)."""
+    for speaker, hang_up in list(SITE_SOUND_ACTIVE.items()):
+        try:
+            hang_up()
+            logger.info(f"[SITE SOUND] {why} 방송 중인 통화를 끊었습니다(BYE). speaker={speaker}")
+        except Exception as error:
+            logger.warning(f"[SITE SOUND] {why} 통화 끊기 실패: {error}. speaker={speaker}")
+
+
+def site_sound_on_sigterm(signum, frame):
+    """SIGTERM(systemctl stop·탑 재시작 스크립트)을 Ctrl-C처럼 받습니다: 방송 통화부터 끊고 main 종료 경로(finally·atexit)를 탑니다.
+    main에서 겁니다(시험·재생 도구가 이 파일을 import할 때는 걸지 않음)."""
+    site_sound_hang_up_all("SIGTERM을 받아")
+    raise KeyboardInterrupt
+
+
+def sip_send_bye(speaker, dialog_uri, from_h, to_h, call_id, cseq=3, wait=1.5):
+    """새 소켓으로 통화 하나를 끊습니다(BYE) → 응답 코드(없으면 None). 스피커는 Call-ID·태그만 맞으면 다른 포트에서 온
+    BYE도 받습니다(12/09 SPA-H200 여섯 대 확인). CSeq 3은 앞 실행이 보냈을 수 있는 BYE(2)보다 크게 잡은 것입니다."""
+    target = speaker[4:] if speaker.lower().startswith("sip:") else speaker
+    host, _, port = target.rsplit("@", 1)[-1].partition(":")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect((host, int(port or 5060)))
+        local_ip, local_port = sock.getsockname()
+        lines = [f"BYE {dialog_uri} SIP/2.0", f"Via: SIP/2.0/UDP {local_ip}:{local_port};branch=z9hG4bK{os.urandom(6).hex()};rport",
+                 "Max-Forwards: 70", f"From: {from_h}", f"To: {to_h}", f"Call-ID: {call_id}", f"CSeq: {cseq} BYE",
+                 "User-Agent: pctc", "Content-Length: 0"]
+        sock.send(("\r\n".join(lines) + "\r\n\r\n").encode())
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            sock.settimeout(max(0.05, end - time.monotonic()))
+            try:
+                first, headers, _ = sip_parse(sock.recv(8192))
+            except socket.timeout:
+                break
+            if first.startswith("SIP/2.0 ") and " BYE" in headers.get("cseq", ""):
+                return int(first.split()[1])
+    return None
+
+
+def site_sound_hangup_leftovers():
+    """앞 실행이 방송 중에 BYE 없이 죽어(SIGKILL·비정상 종료·전원 끊김) 남긴 스피커 통화를 끊습니다(main 시작, 12/09).
+    이 폴더 앱은 하나만 돌므로(acquire_single_instance_lock 뒤에 부름) 남은 기록은 모두 끝난 프로세스 것입니다."""
+    for call_id, speaker, pid, from_h, to_h, dialog_uri in site_sound_call_db(
+            "SELECT call_id, speaker, pid, from_h, to_h, dialog_uri FROM site_sound_calls") or []:
+        try:
+            code = sip_send_bye(speaker, dialog_uri, from_h, to_h, call_id)
+            logger.warning(f"[SITE SOUND] 앞 실행(PID {pid})이 남긴 방송 통화를 끊었습니다(BYE → {code or '응답 없음'}; "
+                           f"481이면 이미 끊겨 있던 것). speaker={speaker}")
+        except OSError as error:
+            logger.warning(f"[SITE SOUND] 앞 실행(PID {pid})이 남긴 통화 끊기 실패: {error}. speaker={speaker}")
+        site_sound_call_db("DELETE FROM site_sound_calls WHERE call_id = ?", (call_id,))
 
 
 def _site_sound_play(speaker, sound, tag, record):
@@ -10186,6 +10266,8 @@ def main():
                      f"NPU 메모리가 넘치고 알람이 두 번 나가므로 이번 실행은 끝냅니다. 서비스로 돌고 있으면 "
                      f"'sudo systemctl stop cctv_port' 뒤 다시 실행하세요.")
         sys.exit(1)
+    site_sound_hangup_leftovers()
+    signal.signal(signal.SIGTERM, site_sound_on_sigterm)
 
     is_gui_mode = resolve_gui_mode(args.gui)
 
