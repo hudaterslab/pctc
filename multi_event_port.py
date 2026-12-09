@@ -5018,6 +5018,14 @@ YT_DEFAULT_CONFIG = {
     # 감시를 옮기거나 끝내지 못하게 합니다. 이 값을 켜면 다른 감시 중 YT도 같습니다(빈 샤시 겹침 0.5·헤드 겹침 0.3 미만은 무시,
     # 샤시만 보던 YT에 새 헤드를 붙이지 않음).
     "container_units": False,
+    # 스프레더가 멈추면 위험구역 켜기(12/09 4-2 사용자: 컨테이너가 다 내려온 뒤에야 켜짐 → 1안). 트롤리가 서서 짐을 내리면 스프레더는
+    # 화면 가운데(주점) 쪽으로 줄며 다가가 픽셀 위치로는 멈춤을 못 봅니다. 그래서 (가운데 - 화면 가운데) ÷ 상자 길이(높이에 따라
+    # 안 변함)가 spreader_stop_ratio 안에 있으면 선 것으로 보고, 움직였다가 선 스프레더만 arm_stop_sec 뒤 감시를 켭니다(늘 같은
+    # 자리에 잡히는 고정물 막기). 구역은 스프레더 상자를 땅 높이로 줄인 자리(서 있는 컨테이너·샤시에서 배운 40ft 길이로 축소,
+    # 20ft는 상자 길이/폭이 3.5 미만)이고 HDS만 씁니다. spreader_max_sec 넘게 켜져 있으면 끕니다(세워 둔 스프레더).
+    "spreader_units": False,
+    "spreader_stop_ratio": 0.1,
+    "spreader_max_sec": 180.0,
     # 샤시 길이 대비 이 비율보다 많이 움직이면 정지 시간을 처음부터 다시 잽니다.
     "stop_move_ratio": 0.05,
     # 감시 중에는 컨테이너가 헤드를 일부 가려 박스가 흔들리므로, 이 비율 넘게 움직여야 출발로 봅니다.
@@ -5394,6 +5402,9 @@ class _YTUnit:
     """한 자리에 멈춘 YT 한 대의 양하 감시 상태. 헤드+샤시, 헤드만(헤드 뒤에 가상 샤시), 샤시만 보인 YT가 있습니다(11/28).
     head나 chassis 중 하나는 None일 수 있습니다(chassis가 None이면 hint로 가상 샤시를 만듦)."""
     from_container = False   # 정차한 컨테이너로 만든 YT(container_units): HDS 구역만, 헤드압착 안 셈
+    from_spreader = False    # 멈춘 스프레더로 만든 YT(spreader_units, from_container도 참): sp_key 스프레더 자리, sp_moved 움직인 적 있음
+    sp_key = sp_anchor = None
+    sp_moved = False
     kept_cycle = kept_until = None   # 잠김 동안 감시 유지(keep_while_locked): 로그를 남긴 감시 회차, 유지한 마지막 프레임 시각
 
     def __init__(self, uid, head, chassis, t, half=False, name="", hint=None):
@@ -5789,6 +5800,7 @@ class YTDischargeMonitor:
         self._stats = None      # 10초 동안 topdown에서 본 컨테이너·탱크 수([YT] stats 로그)
         # 가상 샤시 값(virtual_chassis). 헤드+샤시 짝을 볼 때마다 그 짝으로 바꿉니다(_learn_chassis).
         self.hint = dict(self.config["virtual_chassis"])
+        self.ground_len = None   # 땅 높이 40ft 길이(픽셀): 감시를 켠 컨테이너·빈 샤시 YT에서 배움(spreader_units 땅 자리 계산)
         self.gantry_at = None   # PLC gantry_cmd가 마지막으로 true였던 시각
         # PLC 낙하 위치 방식(카메라 설정 yt_head_crush.plc_drop, 226 보정값이라 코드 기본값 없음, _plc_drop). 값이 빠지면 안 씀.
         drop_cfg = self.config.get("plc_drop")
@@ -5880,7 +5892,7 @@ class YTDischargeMonitor:
                 if any(ch is paired for _, paired in pairs):
                     continue
                 # 헤드와 짝이 안 된 빈·반 샤시: 그 자리(샤시 박스 안)에 YT가 있으면 그 YT가 본 것으로, 없으면 샤시만 보인 YT로 감시합니다.
-                unit = next((u for u in self.units if _yt_point_in_box(_yt_center(ch.box), u.chassis_box)), None)
+                unit = next((u for u in self.units if not u.from_container and _yt_point_in_box(_yt_center(ch.box), u.chassis_box)), None)
                 if (unit is not None and unit.armed and cfg["container_units"]
                         and calculate_iou(ch.box, unit.chassis_box) < 0.5):
                     continue   # 감시 중인 자리를 지나가는 다른 차 샤시: 그 YT를 옮기거나 끝내지 않음(12/09 4-2 11:29:48)
@@ -5895,11 +5907,11 @@ class YTDischargeMonitor:
             if cfg["container_units"]:
                 for c in containers:
                     # 컨테이너로 만든 YT끼리만 짝지음. 감시 중이면 겹침 0.5 이상만(옆 차선으로 지나가는 짐이 갱신 못 하게).
-                    unit = next((u for u in self.units if u.from_container and u.uid not in matched and (
+                    unit = next((u for u in self.units if u.from_container and not u.from_spreader and u.uid not in matched and (
                         calculate_iou(c.box, u.chassis_box) >= 0.5 if u.armed
                         else _yt_point_in_box(_yt_center(c.box), u.chassis_box))), None)
                     if unit is None:
-                        if any(u.from_container and u.armed and _yt_point_in_box(_yt_center(c.box), u.chassis_box)
+                        if any(u.from_container and not u.from_spreader and u.armed and _yt_point_in_box(_yt_center(c.box), u.chassis_box)
                                for u in self.units):
                             continue   # 감시 중인 자리 위를 지나가는 짐: 새 YT도 만들지 않음
                         unit = _YTUnit(self.next_uid, None, c, t, False, self.name)
@@ -5909,6 +5921,8 @@ class YTDischargeMonitor:
                     matched.add(unit.uid)
                     unit.observe(None, c, t, cfg, self.hint)
                     unit.cover_seen = t
+            if cfg["spreader_units"] and frame_size:
+                self._spreader_units(spreaders, t, frame_size, matched, cfg)
             target = yt_plc_target(plc, lane, cfg) if frame_size else None
             drop = self._plc_drop(t, plc, frame_size)
             proxy = self._usable_proxy(frame_size) if drop is None and target is None and frame_size else None
@@ -5925,11 +5939,18 @@ class YTDischargeMonitor:
                     unit.loaded_seen = t
                     unit.loaded_boxes = loaded
                 # 헤드를 들어오며 화면 끝에서만 보고 밖에 세운 YT도 같습니다(12/09 4-2: 헤드를 본 적 있는 유닛이라 처음 조건에서 빠짐).
-                if (cfg["arm_on_cover"] and not unit.armed
+                if (cfg["arm_on_cover"] and not unit.armed and not unit.from_spreader
                         and any(_yt_point_in_box(_yt_center(o.box), zone) for o in containers + spreaders + vehicles)):
                     unit.cover_seen = unit.last_seen = t
                 waited = unit.waited
+                was_armed = unit.armed
                 unit.update_arming(t, cfg)
+                if unit.armed and not was_armed and not unit.from_spreader and not unit.half and unit.length > 1.0:
+                    self.ground_len = unit.length   # 감시를 켠 YT 길이(반 샤시는 이미 2배) = 땅 높이 40ft
+                if unit.from_spreader and unit.armed and t - unit.armed_at > cfg["spreader_max_sec"]:
+                    logger.info(f"[YT] {self.name} YT{unit.uid} 감시 끝(스프레더 {cfg['spreader_max_sec']:g}초 넘게 멈춤): 세워 둔 스프레더로 봄")
+                    unit.disarm()
+                    unit.sp_moved = False
                 if cfg["arm_on_cover"] and unit.waited and not waited:
                     # 시험용(12/09 4-2): 짐·스프레더로도 못 켰으면 그때 구역과 물체 가운데를 남깁니다.
                     logger.info(f"[YT] {self.name} YT{unit.uid} 짐·스프레더 확인: 헤드 {unit.head is not None}, 구역 "
@@ -6240,6 +6261,43 @@ class YTDischargeMonitor:
                     f"스프레더 {'잠김' if locked else '열림'} → 컨테이너가 매달린 YT "
                     f"{', '.join(f'YT{uid}' for uid in uids) or '없음'}")
 
+    def _spreader_units(self, spreaders, t, frame_size, matched, cfg):
+        """멈춘 스프레더로 YT를 만들고 켭니다(spreader_units). 자리 = (가운데 - 화면 가운데) ÷ 상자 길이."""
+        W, H = frame_size
+        for sp in spreaders:
+            w, h = sp.box[2] - sp.box[0], sp.box[3] - sp.box[1]
+            length = max(w, h, 1.0)
+            cx, cy = _yt_center(sp.box)
+            key = ((cx - W / 2.0) / length, (cy - H / 2.0) / length)
+            unit = min((u for u in self.units if u.from_spreader and u.uid not in matched
+                        and math.dist(key, u.sp_key) <= (0.25 if u.armed else 0.5)),
+                       key=lambda u: math.dist(key, u.sp_key), default=None)
+            if unit is None:
+                unit = _YTUnit(self.next_uid, None, sp, t, False, self.name)
+                unit.from_container = unit.from_spreader = True
+                unit.sp_anchor = key
+                self.next_uid += 1
+                self.units.append(unit)
+            matched.add(unit.uid)
+            if math.dist(key, unit.sp_anchor) > cfg["spreader_stop_ratio"]:
+                if unit.armed:
+                    logger.info(f"[YT] {self.name} YT{unit.uid} 감시 끝(감시 {t - unit.armed_at:.1f}초): 스프레더가 움직임")
+                    unit.disarm()
+                unit.sp_anchor, unit.stop_since, unit.waited, unit.sp_moved = key, t, False, True
+            unit.sp_key = key
+            unit.last_seen = t
+            if unit.sp_moved:
+                unit.cover_seen = t   # 움직였다가 선 스프레더만 감시를 켬(늘 같은 자리에 잡히는 고정물 막기)
+            if not unit.armed:
+                # 땅 높이 자리: 화면 가운데를 중심으로 (땅 40ft 길이 ÷ 지금 길이)만큼 줄임. 20ft 스프레더는 땅 길이도 절반.
+                ground = self.ground_len or self.hint.get("length_px")
+                if ground and length / max(min(w, h), 1.0) < 3.5:
+                    ground = ground / 2.0
+                k = min(1.0, ground / length) if ground else 1.0
+                box = [W / 2.0 + (sp.box[0] - W / 2.0) * k, H / 2.0 + (sp.box[1] - H / 2.0) * k,
+                       W / 2.0 + (sp.box[2] - W / 2.0) * k, H / 2.0 + (sp.box[3] - H / 2.0) * k]
+                unit.set_geometry(box, box)
+
     def _match_unit(self, head_box, exclude):
         best, best_dist = None, None
         center = _yt_center(head_box)
@@ -6259,7 +6317,7 @@ class YTDischargeMonitor:
         """헤드가 붙을 샤시만 보던 YT: 헤드와 짝지은 샤시가 그 YT 샤시 박스 안에 있거나, 이번에 샤시가 안 보였으면
         그 YT가 마지막으로 본 샤시와 헤드가 짝지어지면(_yt_pair_heads 간격) 그 YT입니다."""
         for unit in self.units:
-            if unit.head is not None or unit.uid in exclude:
+            if unit.head is not None or unit.uid in exclude or unit.from_container:
                 continue
             if unit.armed and self.config["container_units"]:
                 continue   # 감시 중에는 지나가는 다른 YT 헤드를 붙이지 않음(12/09)
