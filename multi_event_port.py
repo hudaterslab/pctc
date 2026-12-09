@@ -5008,9 +5008,9 @@ YT_DEFAULT_CONFIG = {
     # 켜면 헤드압착 오탐이 납니다. 감시 시작 3초만 쓰면 226 재생(이벤트 구간 230개)에서 헤드압착이 0 → 14건(모두 오탐)이었고,
     # 이 값 2초를 함께 쓰면 0건(사람 진입 343 → 344건)이었습니다. 5초 시절에는 release_sec 3초 때문에 저절로 이렇게 동작했습니다.
     "arm_reseen_sec": 2.0,
-    # 헤드를 못 본 YT(샤시만 봄)는 서고 나면 내려오는 짐·스프레더에 샤시가 가려 다시 못 봐 감시를 못 켰다(12/09 4호기 246:
+    # 헤드를 못 보는 YT(샤시만 봄, 또는 헤드가 화면 밖에 선 YT)는 서고 나면 내려오는 짐·스프레더에 샤시가 가려 다시 못 봐 감시를 못 켰다(12/09 4호기 246:
     # 헤드가 화면 밖, 09:29~11:05 감시 7번 켬·131번 못 켬). 켜면 정차 arm_reseen_sec 뒤 그 자리(container_search_zone)에
-    # 컨테이너·스프레더·차량이 보여도 샤시를 다시 본 것으로 칩니다(헤드를 본 YT는 그대로). 카메라·단말 설정으로 켭니다.
+    # 컨테이너·스프레더·차량이 보여도 샤시를 다시 본 것으로 칩니다(헤드를 다시 본 YT는 원래대로 켜짐). 카메라·단말 설정으로 켭니다.
     "arm_on_cover": False,
     # 샤시 길이 대비 이 비율보다 많이 움직이면 정지 시간을 처음부터 다시 잽니다.
     "stop_move_ratio": 0.05,
@@ -5897,10 +5897,17 @@ class YTDischargeMonitor:
                 if loaded:
                     unit.loaded_seen = t
                     unit.loaded_boxes = loaded
-                if (cfg["arm_on_cover"] and not unit.armed and unit.head is None
+                # 헤드를 들어오며 화면 끝에서만 보고 밖에 세운 YT도 같습니다(12/09 4-2: 헤드를 본 적 있는 유닛이라 처음 조건에서 빠짐).
+                if (cfg["arm_on_cover"] and not unit.armed
                         and any(_yt_point_in_box(_yt_center(o.box), zone) for o in containers + spreaders + vehicles)):
                     unit.cover_seen = unit.last_seen = t
+                waited = unit.waited
                 unit.update_arming(t, cfg)
+                if cfg["arm_on_cover"] and unit.waited and not waited:
+                    # 시험용(12/09 4-2): 짐·스프레더로도 못 켰으면 그때 구역과 물체 가운데를 남깁니다.
+                    logger.info(f"[YT] {self.name} YT{unit.uid} 짐·스프레더 확인: 헤드 {unit.head is not None}, 구역 "
+                                f"{[round(v) for v in zone]}, 물체 가운데 "
+                                f"{[(o.name, [round(v) for v in _yt_center(o.box)]) for o in containers + spreaders + vehicles][:6]}")
                 unit.plc = None if target is None else {
                     "over": yt_plc_over(target, unit.chassis_box, unit.axis, frame_size), "size": target["size"],
                     "cps_lane": target["cps_lane"], "trolley_lane": target["trolley_lane"]}
