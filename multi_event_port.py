@@ -5025,6 +5025,8 @@ YT_DEFAULT_CONFIG = {
     # 20ft는 상자 길이/폭이 3.5 미만)이고 HDS만 씁니다. spreader_max_sec 넘게 켜져 있으면 끕니다(세워 둔 스프레더).
     "spreader_units": False,
     "spreader_stop_ratio": 0.1,
+    # 감시를 켠 뒤에는 이만큼 움직여야 끕니다(짐을 내리는 동안 흔들림·상자 떨림으로 0.2~5초마다 꺼지던 것 막기, 12/09 4-2 YT44).
+    "spreader_depart_ratio": 0.35,
     "spreader_max_sec": 180.0,
     # 샤시 길이 대비 이 비율보다 많이 움직이면 정지 시간을 처음부터 다시 잽니다.
     "stop_move_ratio": 0.05,
@@ -6270,7 +6272,7 @@ class YTDischargeMonitor:
             cx, cy = _yt_center(sp.box)
             key = ((cx - W / 2.0) / length, (cy - H / 2.0) / length)
             unit = min((u for u in self.units if u.from_spreader and u.uid not in matched
-                        and math.dist(key, u.sp_key) <= (0.25 if u.armed else 0.5)),
+                        and math.dist(key, u.sp_key) <= (0.5 if u.armed else 0.5)),
                        key=lambda u: math.dist(key, u.sp_key), default=None)
             if unit is None:
                 unit = _YTUnit(self.next_uid, None, sp, t, False, self.name)
@@ -6279,7 +6281,7 @@ class YTDischargeMonitor:
                 self.next_uid += 1
                 self.units.append(unit)
             matched.add(unit.uid)
-            if math.dist(key, unit.sp_anchor) > cfg["spreader_stop_ratio"]:
+            if math.dist(key, unit.sp_anchor) > cfg["spreader_depart_ratio" if unit.armed else "spreader_stop_ratio"]:
                 if unit.armed:
                     logger.info(f"[YT] {self.name} YT{unit.uid} 감시 끝(감시 {t - unit.armed_at:.1f}초): 스프레더가 움직임")
                     unit.disarm()
