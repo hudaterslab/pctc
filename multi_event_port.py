@@ -6304,7 +6304,7 @@ class YTGridZones:
         self.trk = defaultdict(deque)          # 추적 번호 → (t, cx, cy, 상자) 2초
         self.moving, self.seen = {}, {}        # 추적 번호 → (달린 시각, 1초 가운데 상자, 방향) / (본 시각, 상자, 클래스 이름)
         self.hpath = {}                        # 헤드 추적 번호 → [처음 y, 마지막 y, 마지막 상자, 마지막 시각, 마지막 속도 px/초]
-        self.head_mem = None                   # (시각, 상자, 진행 방향): 이번 작업 YT의 멈춘 채 실제로 본 헤드
+        self.head_mem = None                   # (시각, 상자, 진행 방향, 방향을 투표로 정했나): 이번 작업 YT의 멈춘 채 실제로 본 헤드
         self.votes = deque(maxlen=20)          # 작업 칸을 달린 YT 방향(+1 아래, -1 위)
         self.fh = deque()                      # (t, F) 1초
         self.view = None
@@ -6653,7 +6653,7 @@ class YTGridZones:
             if o.name in head_names and work:
                 cc = self.cols_of(bm)
                 if cc and cc[1] >= work[0] - 1 and cc[0] <= work[1] + 1:
-                    hp = self.hpath.setdefault(tid, [(bm[1] + bm[3]) / 2, 0.0, None, 0.0, 0.0, t])   # 끝: 처음 잡힌 시각
+                    hp = self.hpath.setdefault(tid, [(bm[1] + bm[3]) / 2, 0.0, None, 0.0, 0.0])
                     hp[1], hp[2], hp[3] = (bm[1] + bm[3]) / 2, bm, t
             if tid in self.hpath:   # 마지막으로 잡힐 때의 속도(최근 0.5초)
                 old = next(x for x in q if t - x[0] <= 0.6)
@@ -6778,16 +6778,18 @@ class YTGridZones:
         d, land = self.lane_dir(), (self._lane_land() if self.vision.lanes else None)
         if d is None or land is None:
             return
-        if self.head_mem is not None and self.head_mem[2] != d:
-            # 진행 방향(앞쪽 끝)이 바뀌면 그 전 방향으로 고른 헤드는 반대쪽 끝 자리일 수 있음(12/10 236: 재시작 직후 설정값 -1로 화면 위 헤드를
-            # 기억 → 실제 방향 +1인 YT의 하차 구역이 화면 맨 위에 그려짐)
+        voted = abs(sum(self.votes)) >= 2
+        if self.head_mem is not None and self.head_mem[2] != d and voted and not self.head_mem[3]:
+            # 투표 전 설정값 방향으로 고른 헤드는 투표로 정한 방향과 다르면 반대쪽 끝 자리일 수 있어 지움(12/10 236: 재시작 직후 설정값 -1로
+            # 화면 위 헤드를 기억 → 실제 방향 +1인 YT의 하차 구역이 화면 맨 위에 그려짐). 투표로 고른 기억은 투표가 바뀌어도 둠(246: 지우면
+            # 맞는 자리의 하차 구역 5번이 사라짐)
             logger.info(f"[YT GRID] {self.name} 하차 구역 헤드 기억 지움: 진행 방향이 바뀜({self.head_mem[2]:+d} → {d:+d})")
             self.head_mem = None
         hl = float(self.cfg.get("head_len_px", 75.0)) * self.sy
         front = land[3] if d > 0 else land[1]
         near = lambda b: -1.5 * hl <= ((b[1] + b[3]) / 2 - front) * d <= 2.5 * hl
         edge = lambda b: b[3] >= self.H - 6 if d > 0 else b[1] <= 6
-        for tid, (fy, ly, lb, lt, vel, t0) in list(self.hpath.items()):
+        for tid, (fy, ly, lb, lt, vel) in list(self.hpath.items()):
             if t - lt > 300.0:
                 del self.hpath[tid]
                 continue
@@ -6801,10 +6803,10 @@ class YTGridZones:
                     logger.info(f"[YT GRID] {self.name} 하차 구역 헤드 기억 지움: 그 자리에서 출발해 화면 밖으로 나감")
                 del self.hpath[tid]
                 continue
-            if moving or not near(lb) or lt - t0 < 0.5:
-                continue   # 0.5초 안 된 헤드는 속도를 몰라 0으로 보이므로 멈춘 헤드로 안 봄(들어오며 처음 잡힌 헤드)
+            if moving or not near(lb):
+                continue
             if self.head_mem is None or lt >= self.head_mem[0]:
-                self.head_mem = (lt, lb, d)
+                self.head_mem = (lt, lb, d, voted)
         if self.head_mem is not None and t - self.head_mem[0] > 180.0:
             self.head_mem = None
 
