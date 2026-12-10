@@ -6750,6 +6750,7 @@ class YTDischargeMonitor:
         self.pass_q, self.pass_first, self.pass_stood = {}, {}, set()   # 빈 샤시 통과: 샤시 추적 번호별 1초 기록·F 아래 처음 본 시각·섰음
         self.pass_since = self.pass_last = self.pass_F = None   # pass_F: (시각, 마지막 착지 자리 F)
         self.pass_spots = {}   # 착지 자리 아래 섰던 샤시·컨테이너 추적 번호 → (마지막으로 본 시각, 상자): 새 번호가 그 자리에서 나오면 섰던 것
+        self.pass_coast = {}   # 짐에 가려 안 보이는 지나가는 YT: 추적 번호 → (F 아래 처음 본 시각, 마지막으로 본 시각, 상자, 차선 방향 속도, 물체)
         # PLC 낙하 위치 방식(카메라 설정 yt_head_crush.plc_drop, 226 보정값이라 코드 기본값 없음, _plc_drop). 값이 빠지면 안 씀.
         drop_cfg = self.config.get("plc_drop")
         missing = [k for k in ("ref_w", "ref_h", "land_t0", "land_x0", "land_q", "land_y", "width_px", "len_px",
@@ -7267,12 +7268,14 @@ class YTDischargeMonitor:
         기억하고, 그 자리(60초)에서 새 번호로 나온 빈 샤시도 섰던 것으로 봅니다. PLC carry 창은 선적에서 짐을 들어 올린 뒤에도 열려,
         컨테이너 실은 채 서 있던 YT가 짐을 들자 새 번호 빈 샤시로 바로 떠날 수 있어서입니다. 한쪽 끝만 움직이면(짐에 가림) 셈도 빼기도
         안 합니다. 추적 번호가 바뀐 샤시(1초 안에 사라진 번호 자리와 겹침)는 F 아래 처음 들어온 시각을 이어받습니다.
+        F 아래이거나 F 바로 앞에서 F 쪽으로 달리던 YT가 짐에 가려 안 보이게 되면(위에서 보면 매달린 컨테이너 바로 아래 YT는 거의 안 잡힘)
+        마지막 속도로 옮긴 자리가 열린 F와 겹치는 동안 최대 3초까지 F 아래 있는 것으로 셉니다. 다시 보였는데 서 있으면 그만 셉니다.
         12/09 새 모델 검출 4.5시간(탑 4대): 창이 열린 동안 F 아래 빈 샤시 97건은 짐 받으려고 서 있던 샤시였고 통째 이동은 2초에
         F 길이의 3% 안이었습니다(짐이 내려오며 상자 한쪽 끝만 바뀌는 것은 통째 이동이 아님)."""
         cfg = self.config
         hold = float(cfg.get("pass_chassis_hold_sec") or 0)
         if hold <= 0 or not frame_size:
-            self.pass_q, self.pass_first, self.pass_stood, self.pass_spots = {}, {}, set(), {}
+            self.pass_q, self.pass_first, self.pass_stood, self.pass_spots, self.pass_coast = {}, {}, set(), {}, {}
             self.pass_since = self.pass_last = self.pass_F = None
             return None
         box = drop.get("box") if drop is not None else None
@@ -7319,15 +7322,52 @@ class YTDischargeMonitor:
                 moving = bool(free) and (len(free) == 1 or free[0] * free[1] > 0) and min(abs(d) for d in free) >= lim
             if o.tid in self.pass_stood:
                 self.pass_spots[o.tid] = (t, list(o.box))
+            if not is_chassis or Fo is None:
+                continue
             r = ioa(o.box, Fo)
-            if not is_chassis or r < min_ioa:
+            run = moving and o.tid not in self.pass_stood
+            if run:
+                v = sum(free) / len(free) / span   # 차선 방향 속도(px/초, 부호 있음)
+                FL = Fo[a + 2] - Fo[a]
+                Fx = list(Fo)
+                Fx[a], Fx[a + 2] = Fo[a] - 0.3 * FL, Fo[a + 2] + 0.3 * FL
+                toward = v * ((Fo[a] + Fo[a + 2]) - (o.box[a] + o.box[a + 2])) > 0
+                if r >= min_ioa or (toward and ioa(o.box, Fx) >= min_ioa):
+                    # F 아래이거나 F 바로 앞(F 길이 30% 안)에서 F 쪽으로 달림: 짐에 가려 안 보이게 되면 이 속도로 옮겨 셈
+                    self.pass_coast[o.tid] = (self.pass_first.setdefault(o.tid, t) if r >= min_ioa else self.pass_first.get(o.tid),
+                                              t, list(o.box), v, o)
+            elif o.tid in self.pass_coast and span >= 0.8 - 1e-6 and (
+                    o.tid in self.pass_stood or (free and all(abs(d) < v_min * span for d in free))):
+                self.pass_coast.pop(o.tid)   # 보이는데 섰음: 지나가는 것 아님
+            if r < min_ioa:
                 continue
             self.pass_first.setdefault(o.tid, t)
-            if moving and o.tid not in self.pass_stood and (best is None or self.pass_first[o.tid] < best[0]):
-                best = (self.pass_first[o.tid], o, r, (q[-1][1][a] - q[0][1][a]) / span)
+            if run and (best is None or self.pass_first[o.tid] < best[0]):
+                best = (self.pass_first[o.tid], o, r, v)
+        # 짐에 가려 안 보이게 된 지나가는 YT(12/10 합성 샘플: 헤드가 F 끝에 닿자마자 매달린 컨테이너에 가려 1.5~2초 검출 없음): 이번 장면에서
+        # 달리는 것으로 안 잡혔으면 마지막 속도로 옮긴 자리가 열린 F와 겹치는 동안(마지막으로 본 뒤 3초까지) F 아래 있는 것으로 셈.
+        # 서 있던 것은 여기 들어오지 않음.
+        for k, (first, tl, cb, v, o) in list(self.pass_coast.items()):
+            if tl == t:
+                continue
+            pb = list(cb)
+            pb[a] += v * (t - tl)
+            pb[a + 2] += v * (t - tl)
+            r = ioa(pb, Fo)
+            if Fo is None or t - tl > 3.0 or (r < min_ioa and first is not None):
+                self.pass_coast.pop(k)   # 창 닫힘·3초 넘음·옮긴 자리가 F를 벗어남
+                continue
+            if r < min_ioa:
+                continue   # 가려진 채 아직 F 앞
+            if first is None:
+                first = self.pass_first.setdefault(k, t)
+                self.pass_coast[k] = (first, tl, cb, v, o)
+            if best is None or first < best[0]:
+                best = (first, _YTObj(pb, o.tid, o.score, o.name, o.cls), r, v)
         for k in [k for k, q in self.pass_q.items() if t - q[-1][0] > 1.0]:   # 1초 넘게 안 보임
             self.pass_q.pop(k)
-            self.pass_first.pop(k, None)
+            if k not in self.pass_coast:
+                self.pass_first.pop(k, None)
             self.pass_stood.discard(k)
         if best is None:
             if self.pass_last is None or t - self.pass_last > 1.0:
