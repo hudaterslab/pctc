@@ -5230,6 +5230,9 @@ YT_DEFAULT_CONFIG = {
     "grid_side_cols": 0,
     # 운전자 하차 칸을 양옆에서 이만큼 열씩 덜어냄(12/10 사용자 "주황색 구역 폭을 2칸 줄여줘" → 1, 헤드 자체 열보다 좁아지지는 않음)
     "grid_driver_trim_cols": 1,
+    # 운전자 하차 칸 크기 [열, 행](12/10 20시 사용자 "운전자 위험구역은 5*5로"): 헤드 가운데가 있는 칸을 가운데로 한 고정 크기 칸.
+    # 격자 끝에 걸리면 격자 안으로 밀어 크기를 지킴. 비우면(None·[]) 예전처럼 헤드를 driver_zone_ratio·len_ratio로 키운 칸(위 trim 적용)
+    "grid_driver_cells": [5, 5],
     # 격자 구역(작업+옆 위험구역·운전자 하차·차 진행 차로)은 사람 상자 전체가 들어와야 안으로 봄(12/10 사용자 "사람 객체가
     # 다 들어왔을 때", 이어서 "전부 완전 진입"). False면 예전처럼 조금만 겹쳐도 안. 격자가 아닌 구역(PLC·스프레더 방식)은 늘 조금만 겹쳐도 안.
     "grid_person_full_inside": True,
@@ -6467,11 +6470,24 @@ class YTGridZones:
                 (max(0, cc[0] - sc), min(self.ncols - 1, cc[1] + sc), max(0, rr[0] - sr), min(self.rows - 1, rr[1] + sr)))
 
     def _driver_cells(self, heads):
-        """운전자 하차 칸: 헤드 상자를 옆으로 헤드 폭 × driver_zone_ratio, 앞뒤로 헤드 길이 × driver_zone_len_ratio 키워 칸으로.
-        그 뒤 양옆에서 grid_driver_trim_cols열씩 덜어냄(헤드가 걸친 열보다 좁아지지는 않음)."""
+        """운전자 하차 칸: grid_driver_cells [열, 행]이 있으면 헤드 가운데 칸을 가운데로 한 그 크기 칸(격자 끝이면 안으로 밀어 크기 유지).
+        없으면 헤드 상자를 옆으로 헤드 폭 × driver_zone_ratio, 앞뒤로 헤드 길이 × driver_zone_len_ratio 키워 칸으로 하고
+        양옆에서 grid_driver_trim_cols열씩 덜어냄(헤드가 걸친 열보다 좁아지지는 않음)."""
         out = []
         trim = int(self.cfg.get("grid_driver_trim_cols", 0) or 0)
+        size = self.cfg.get("grid_driver_cells") or None
         for hb in heads:
+            if size:
+                yc, xc = (hb[1] + hb[3]) / 2.0, (hb[0] + hb[2]) / 2.0
+                ci = next((i for i in range(self.ncols) if self.X(i, yc) <= xc < self.X(i + 1, yc)), None)
+                if ci is None or not 0 <= yc < self.H:
+                    continue   # 헤드 가운데가 격자 밖
+                ri = min(self.rows - 1, int(yc // self.rh()))
+                nc, nr = min(int(size[0]), self.ncols), min(int(size[1]), self.rows)
+                c0 = min(max(0, ci - (nc - 1) // 2), self.ncols - nc)
+                r0 = min(max(0, ri - (nr - 1) // 2), self.rows - nr)
+                out.append((c0, c0 + nc - 1, r0, r0 + nr - 1))
+                continue
             hw, hl = hb[2] - hb[0], hb[3] - hb[1]
             gw, gl = hw * float(self.cfg["driver_zone_ratio"]), hl * float(self.cfg["driver_zone_len_ratio"])
             rect = [hb[0] - gw, hb[1] - gl, hb[2] + gw, hb[3] + gl]
