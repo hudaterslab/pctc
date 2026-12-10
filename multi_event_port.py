@@ -5210,9 +5210,9 @@ YT_DEFAULT_CONFIG = {
     "vision_min_ioa": 0.6,
     "vision_head_score": 0.5,
     "vision_min_shift": 0.1,
-    # 빈 샤시 통과(12/10 사용자, YTDischargeMonitor._pass_chassis): 헤드압착 창이 열려 F가 있을 때 그 아래를 지나가는 빈·반 샤시가
+    # YT 통과(12/10 사용자, YTDischargeMonitor._pass_chassis): 헤드압착 창이 열려 F가 있을 때 그 아래를 지나가는 YT(헤드·빈·반 샤시)가
     # pass_chassis_hold_sec 넘게 보이면 헤드압착. 지나감 = 앞뒤 끝이 같은 쪽으로 1초에 F 길이 × pass_chassis_min_speed 넘게 움직임.
-    # F 아래 서 있던 샤시(짐 받는 샤시·짐 받고 떠나는 샤시)는 F를 벗어날 때까지 뺍니다. hold 0이면 끔.
+    # 착지 자리 아래 섰던 것(짐 받는 YT·짐 받고 떠나는 YT)은 뺍니다. hold 0이면 끔.
     "pass_chassis_hold_sec": 2.0,
     "pass_chassis_min_ioa": 0.3,
     "pass_chassis_min_speed": 0.05,
@@ -6963,9 +6963,9 @@ class YTDischargeMonitor:
             self.units = [unit for unit in self.units if unit.kept_until == t or t - unit.last_seen <= cfg["release_sec"]]
             self._log_plc(target)
             if drop is not None:
-                drop["pass_hit"] = self._pass_chassis(t, chassis, drop, frame_size, containers)
+                drop["pass_hit"] = self._pass_chassis(t, heads + chassis, drop, frame_size, containers)
             else:
-                self._pass_chassis(t, chassis, None, frame_size, containers)
+                self._pass_chassis(t, heads + chassis, None, frame_size, containers)
             self.snapshot = {"timestamp": t, "units": [unit.view(t, cfg) for unit in self.units], "drop": drop,
                              "lane_dir": self.lane_dir}
             if self.grid is not None and drop is not None and frame_size:
@@ -7257,8 +7257,10 @@ class YTDischargeMonitor:
             s["tank" if o.name.startswith("TANK") else "container"] += 1
 
     def _pass_chassis(self, t, chassis, drop, frame_size, others=()):
-        """빈 샤시 통과(12/10 사용자 "예상 착지 지점이 생성된 시점에 그 아래를 지나가는 빈 샤시 YT가 2초간 감지되면 헤드압착",
-        "지나가는 샤시만"): 헤드압착 창이 열려(drop open) F가 있을 때, F와 pass_chassis_min_ioa 넘게 겹친 빈·반 샤시가 통째로
+        """YT 통과(12/10 사용자 "예상 착지 지점이 생성된 시점에 그 아래를 지나가는 빈 샤시 YT가 2초간 감지되면 헤드압착",
+        "지나가는 샤시만"): chassis = 셀 물체(YT 헤드·빈·반 샤시), others = 섰는지만 볼 물체(컨테이너). 짐 아래를 지나가는 YT는 샤시가
+        짐에 가려 잘 안 잡히고 헤드가 잘 잡혀 헤드도 셉니다(12/10 합성 샘플: 짐이 낮을 때 샤시 0번, 헤드 4초 0.8~0.9).
+        헤드압착 창이 열려(drop open) F가 있을 때, F와 pass_chassis_min_ioa 넘게 겹친 헤드·샤시가 통째로
         (앞뒤 끝이 같은 쪽으로, 화면 끝에 닿은 끝은 빼고) 최근 1초에 F 길이 × pass_chassis_min_speed 넘게 움직이면 지나가는 샤시로 보고,
         열린 F 아래 처음 들어온 때부터 pass_chassis_hold_sec 넘으면 hit.
         뺄 것(섰던 것): 착지 자리(F, 창이 닫혀도 30초 기억) 아래 앞뒤 끝이 다 1초 가까이 멈춘 샤시·컨테이너(others). 창과 상관없이
@@ -7337,7 +7339,7 @@ class YTDischargeMonitor:
         first, o, r, speed = best
         return {"sec": round(t - self.pass_since, 2), "hold_sec": hold, "box": list(o.box), "tid": o.tid, "label": o.name,
                 "score": o.score, "class_id": o.cls, "ioa": round(r, 3), "speed_px": round(abs(speed), 1),
-                "min_ioa": min_ioa, "reason": "empty_chassis_passing_under_load"}
+                "min_ioa": min_ioa, "reason": "yt_passing_under_load"}
 
     def _log_plc(self, target):
         """PLC로 고른 YT가 바뀔 때 한 줄 남깁니다(plc_lanes 보정·오탐 분석용: 양하 때 CPS 차선 = 트롤리 차선이어야 맞음)."""
@@ -7477,7 +7479,7 @@ class YTHeadCrushDetector(_YTDetectorBase):
             })
         phit = (drop or {}).get("pass_hit")
         if phit is not None and phit["sec"] >= phit["hold_sec"]:
-            # 빈 샤시 통과(12/10 사용자): 헤드압착 창이 열린 동안 예상 착지 자리 F 아래를 지나가는 빈·반 샤시
+            # YT 통과(12/10 사용자): 헤드압착 창이 열린 동안 예상 착지 자리 F 아래를 지나가는 YT(헤드·빈·반 샤시)
             alarm = _yt_event_object(phit["label"], phit["box"], phit["score"], phit["tid"], phit["class_id"])
             triggered.append({
                 'tid': alarm['tid'], 'bbox': [float(v) for v in phit["box"]],
