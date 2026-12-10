@@ -7637,6 +7637,22 @@ def yt_draw_zones(image, snapshot, shapes, scale=(1.0, 1.0), ui=1.0):
     return image
 
 
+def yt_event_overlay(image, snapshot, event_name, trace, ui=1.0):
+    """관제 이벤트 사진용 칠하기(12/10 사용자 "드로우에 필요한 것 외에 상자가 너무 많다"): 격자 선과 알람을 낸 구역만.
+    사람 진입은 그 사람이 들어간 구역(decision_trace danger_zone, 하차 구역이면 주황) 하나, 헤드압착은 낙하 예상 구역(자홍)만.
+    다른 YT의 구역·작업 칸 빨강은 단말 화면(yt_draw_zones)에만 그립니다."""
+    snap = dict(snapshot or {})
+    if snap.get("grid"):
+        snap["grid"] = {**snap["grid"], "hds_on": False}
+    shapes = []
+    if event_name == YT_ZONE_PERSON_EVENT:
+        snap.pop("drop", None)
+        zone = (trace or {}).get("danger_zone")
+        if zone:
+            shapes = [({"hds_kind": "driver"} if trace.get("reason") == "driver_alighting_zone" else {}, zone)]
+    return yt_draw_zones(image, snap, shapes, ui=ui)
+
+
 def yt_overlay_units(snapshot, topdown_tracks, min_cover=0.2):
     """화면에 그릴 YT 감시 표시만 남긴 스냅샷(12/10 사용자): 감시 중(armed)이고 지금 프레임에 그 자리(샤시·헤드 상자)를
     사람이 아닌 topdown 물체가 상자 넓이의 min_cover 넘게 덮은 YT만. 대기 YT("YT n WAIT" 글자)는 그리지 않습니다.
@@ -10279,9 +10295,9 @@ class Camera:
                         ocr_future=ocr_future,
                         # 보정(cameras.json rectify): 증거를 보정본으로 한 벌 더 남깁니다(판정·검출은 원본 그대로).
                         rectify=self.conf.get("rectify"),
-                        # YT 관제 사진: 그 순간 격자·위험구역을 반투명으로(12/10 사용자, GUI 화면과 같은 그림)
-                        api_overlay=(lambda im, snap=self.yt_monitor.snapshot, shapes=self.yt_zone_shapes():
-                                     yt_draw_zones(im, snap, shapes, ui=max(1.0, im.shape[1] / 720.0)))
+                        # YT 관제 사진: 그 순간 격자와 알람을 낸 구역만 반투명으로(12/10 사용자, yt_event_overlay)
+                        api_overlay=(lambda im, snap=self.yt_monitor.snapshot, en=ename, trace=decision_trace:
+                                     yt_event_overlay(im, snap, en, trace, ui=max(1.0, im.shape[1] / 720.0)))
                         if ename in YT_EVENTS and self.yt_monitor is not None else None,
                     )
                     if evidence_paths:
