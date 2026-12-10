@@ -5135,10 +5135,15 @@ YT_DEFAULT_CONFIG = {
     # 좌우 차선 절반씩). 차선 폭은 vision_map 차선의 lane_px(녹화에서 옆 차선 YT 간격으로 잼, 착지 높이 px). lane_px가 없으면
     # danger_zone_width_ratio(40ft 길이 비율)를 씁니다. 바닥 흰 점선은 차선이 아니라 약 2.5m 눈금입니다(12/05).
     "hds_side_lanes": 0.5,
-    # 격자 구역(12/09 사용자 설계·판독, YTGridZones): 카메라별 바닥 흰 점선 10열 × 화면 20행. vision_map과 같이 있어야 씀.
+    # 격자 구역(12/09 사용자 설계·판독, YTGridZones): 카메라별 바닥 흰 점선 10칸을 grid_col_split개씩 나눈 열 × 화면 20행.
+    # vision_map과 같이 있어야 씀. vision_grid에는 실제 흰 점선 11줄만 적음(나눈 선은 코드가 칸 가운데에 그음).
     # {"ref_w", "ref_h", "rows", "flip", "offset_px", "bounds": [{"x", "slope"} × 11]}(x = x + slope × (y − ref_h/2), 왼쪽부터)
     "vision_grid": None,
-    "grid_side_cols": 1,         # 옆 위험구역: 작업 칸 열 ± 이 칸
+    "grid_col_split": 2,         # 흰 점선 칸 하나를 몇 열로 나눌지(12/10 사용자 "20×20": 2 → 20열 반 칸, 1이면 예전 10열)
+    "grid_side_cols": 1,         # 옆 위험구역: 작업 칸 열 ± 이 열(20열이면 반 칸, 12/10 사용자 "작업 차선 + 반 차선까지만")
+    # 작업+옆 위험구역은 사람 상자 전체가 들어와야 안으로 봄(12/10 사용자 "사람 객체가 다 들어왔을 때"). False면 예전처럼
+    # 조금만 겹쳐도 안. 운전자 하차·차 진행 차로 구역은 그대로 조금만 겹쳐도 안.
+    "grid_person_full_inside": True,
     "grid_side_rows": 2,         # 옆 위험구역: 작업 칸 행 ± 이 행
     "lane_dir": 0,               # 작업 차선 진행 방향 기본값(+1 화면 아래, -1 위, 0 모름). 작업 칸을 달린 YT 2대 넘게 같은 쪽이면 그 값
     "head_len_px": 75.0,         # 헤드 길이(ref 화면 px): 하차 구역 헤드 자리 판단
@@ -6075,8 +6080,9 @@ class VisionCraneState:
 
 
 class YTGridZones:
-    """영상 크레인 상태(VisionCraneState)의 HDS·헤드압착 구역과 켜는 시점을 카메라별 10×20 격자 칸으로 정합니다
-    (12/09 사용자 설계 "차선 구분선 기준 격자 맵, 10x20", 판독 반영). 격자는 바닥 흰 점선 열 11줄(카메라별 vision_grid) × 화면 20행.
+    """영상 크레인 상태(VisionCraneState)의 HDS·헤드압착 구역과 켜는 시점을 카메라별 20×20 격자 칸으로 정합니다
+    (12/09 사용자 설계 "차선 구분선 기준 격자 맵, 10x20", 판독 반영. 12/10 사용자 "20×20"). 격자는 바닥 흰 점선 11줄(카메라별
+    vision_grid) 사이 10칸을 grid_col_split(기본 2)개씩 나눈 20열(반 칸) × 화면 20행.
     - 켜는 시점(단계): idle → approach(스프레더가 작업 차선에 0.5초 넘게 잡힘, 상태 이름이 HIGH여도) → landed → rise → idle.
       HDS는 approach·landed 동안 켜고(작업 종류와 관계없이, 영상으로는 선적을 못 가림), 빈 샤시로 양하가 확인되지 않은 사이클은
       컨테이너를 들고 올라가는 동안(LOAD_LIFT)도 켭니다. 헤드압착은 approach 동안과 양하 착지 동안. 빈 스프레더가 올라가기 시작하면 끕니다.
@@ -6091,9 +6097,14 @@ class YTGridZones:
     DESC = ("EMPTY_HOVER", "EMPTY_DOWN", "DISCHARGE_DOWN")
 
     def __init__(self, grid, vision, cfg, name=""):
-        self.bounds = [{"x": float(b["x"]), "slope": float(b["slope"])} for b in grid["bounds"]]
-        if len(self.bounds) != 11:
-            raise ValueError(f"vision_grid bounds {len(self.bounds)}개(11개여야 함)")
+        # 실제 바닥 흰 점선 11줄(카메라 밀림 확인은 이 선으로). 열 경계는 점선 칸을 grid_col_split개씩 나눈 선(점선 + 가운데 선)
+        self.dash_bounds = [{"x": float(b["x"]), "slope": float(b["slope"])} for b in grid["bounds"]]
+        if len(self.dash_bounds) != 11:
+            raise ValueError(f"vision_grid bounds {len(self.dash_bounds)}개(11개여야 함)")
+        split = max(1, int(cfg.get("grid_col_split", 2) or 1))
+        self.bounds = [{"x": a["x"] + (b["x"] - a["x"]) * k / split, "slope": a["slope"] + (b["slope"] - a["slope"]) * k / split}
+                       for a, b in zip(self.dash_bounds, self.dash_bounds[1:]) for k in range(split)] + [self.dash_bounds[-1]]
+        self.ncols = len(self.bounds) - 1
         self.ref_w, self.ref_h = float(grid.get("ref_w", 1280)), float(grid.get("ref_h", 720))
         self.rows, self.flip = int(grid.get("rows", 20)), bool(grid.get("flip", False))
         self.offset = float(grid.get("offset_px", 0.0))   # ref px, 카메라 밀림을 더함
@@ -6127,7 +6138,7 @@ class YTGridZones:
 
     def cols_of(self, box):
         yc = (box[1] + box[3]) / 2.0
-        hit = [i for i in range(10) if min(box[2], self.X(i + 1, yc)) - max(box[0], self.X(i, yc))
+        hit = [i for i in range(self.ncols) if min(box[2], self.X(i + 1, yc)) - max(box[0], self.X(i, yc))
                >= (self.X(i + 1, yc) - self.X(i, yc)) / 3.0]
         return (min(hit), max(hit)) if hit else None
 
@@ -6141,7 +6152,7 @@ class YTGridZones:
         return [(self.X(c0, y0), y0), (self.X(c1 + 1, y0), y0), (self.X(c1 + 1, y1), y1), (self.X(c0, y1), y1)]
 
     def label(self, i):
-        return 9 - i if self.flip else i
+        return self.ncols - 1 - i if self.flip else i
 
     def lane_dir(self):
         v = sum(self.votes)
@@ -6228,7 +6239,7 @@ class YTGridZones:
             if cc and rr:
                 sc, sr = int(cfg.get("grid_side_cols", 1)), int(cfg.get("grid_side_rows", 2))
                 W_ = (cc[0], cc[1], rr[0], rr[1])
-                D_ = (max(0, cc[0] - sc), min(9, cc[1] + sc), max(0, rr[0] - sr), min(self.rows - 1, rr[1] + sr))
+                D_ = (max(0, cc[0] - sc), min(self.ncols - 1, cc[1] + sc), max(0, rr[0] - sr), min(self.rows - 1, rr[1] + sr))
         T_ = self._traffic(t, objects, hang)
         drv, src = [], None
         self._head_mem(t)
@@ -6375,7 +6386,7 @@ class YTGridZones:
         for i in range(1, n):
             if 25 <= st[i][3] <= 220 and 3 <= st[i][2] <= 22 and st[i][3] >= 3 * st[i][2]:
                 x, y = cen[i]
-                dd = [x - (b["x"] + self.offset + b["slope"] * (y - self.ref_h / 2)) for b in self.bounds[1:10]]
+                dd = [x - (b["x"] + self.offset + b["slope"] * (y - self.ref_h / 2)) for b in self.dash_bounds[1:10]]
                 j = int(np.argmin(np.abs(dd)))
                 if abs(dd[j]) <= 25:
                     dxs.append(dd[j])
@@ -6646,12 +6657,12 @@ class YTDischargeMonitor:
             return self.snapshot
 
     def _grid_lines(self):
-        """화면에 그릴 격자 선(진한 초록): 열 경계 11줄, 행 경계 19줄."""
+        """화면에 그릴 격자 선(진한 초록): 열 경계 ncols + 1줄(점선 + 가운데 선), 행 경계 rows − 1줄."""
         g = self.grid
         if g.W is None:
             return []
-        lines = [((g.X(i, 0), 0.0), (g.X(i, g.H), g.H)) for i in range(11)]
-        lines += [((g.X(0, r * g.rh()), r * g.rh()), (g.X(10, r * g.rh()), r * g.rh())) for r in range(1, g.rows)]
+        lines = [((g.X(i, 0), 0.0), (g.X(i, g.H), g.H)) for i in range(g.ncols + 1)]
+        lines += [((g.X(0, r * g.rh()), r * g.rh()), (g.X(g.ncols, r * g.rh()), r * g.rh())) for r in range(1, g.rows)]
         return lines
 
     def check_grid(self, t, frame):
@@ -7289,8 +7300,14 @@ class YTZonePersonDetector(_YTDetectorBase):
         hold = float(self.config["person_hold_sec"])
         triggered, inside = _yt_reported_events(self, YT_ZONE_PERSON_EVENT, frame, fid, kwargs), set()
         frame_copy = None
+        full = bool(self.config.get("grid_person_full_inside", True))
         for person in persons:
-            hits = [(unit, zone) for unit, zone in zones if _yt_box_touches_polygon(person.box, zone)]
+            x1, y1, x2, y2 = person.box[:4]
+            corners = ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
+            # 격자 작업+옆 위험구역은 사람 상자 네 모서리가 모두 안이어야(12/10 사용자), 그 밖 구역은 조금만 겹쳐도 안
+            hits = [(unit, zone) for unit, zone in zones
+                    if (all(point_in_polygon(zone, x, y) for x, y in corners) if full and unit.get("grid") == "work"
+                        else _yt_box_touches_polygon(person.box, zone))]
             if not hits:
                 continue
             spot = self.static.match(person.box) if self.static is not None else None
@@ -7329,6 +7346,7 @@ class YTZonePersonDetector(_YTDetectorBase):
                     'lane_dir': snapshot.get("lane_dir"),
                     'danger_zone_width_ratio': float(self.config["danger_zone_width_ratio"]),
                     'inside_sec': round(t - since, 2), 'person_hold_sec': hold,
+                    'grid': unit.get("grid"), 'full_inside': bool(full and unit.get("grid") == "work"),
                     'plc': unit["plc"],
                 },
             })
