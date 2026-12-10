@@ -5247,6 +5247,10 @@ YT_DEFAULT_CONFIG = {
     # 헤드가 화면 밖에 있는 정차 YT(헤드 못 봄, 샤시 끝이 화면 위·아래 끝에서 헤드 길이 안): 그 화면 끝에 [열, 행] 칸(12/10 사용자 "폭 5 길이 3").
     # 비우면 끔
     "grid_driver_edge_cells": [5, 3],
+    # 정차한 YT 하차 구역(작업과 관계없이 켜는 것, 화면 끝 칸 포함)은 그 YT의 헤드(화면 끝 칸은 샤시)를 최근 이 초 안에 실제로 봤을 때만
+    # (12/10 사용자 "3초 조건"). 감시 유닛은 다른 물체가 그 자리에 걸치면 YT가 떠나도 남아, 옛 헤드 자리에 구역이 남았음
+    # (12/10 20~21시 236·246 하차 알람 52건 모두 그 순간 헤드 검출 없음). 0이면 따지지 않음(예전). 크레인 작업 중(HDS) 하차 구역은 그대로
+    "driver_stop_recent_sec": 3.0,
     # 격자 구역(작업+옆 위험구역·운전자 하차·차 진행 차로)은 사람 상자 전체가 들어와야 안으로 봄(12/10 사용자 "사람 객체가
     # 다 들어왔을 때", 이어서 "전부 완전 진입"). False면 예전처럼 조금만 겹쳐도 안. 격자가 아닌 구역(PLC·스프레더 방식)은 늘 조금만 겹쳐도 안.
     "grid_person_full_inside": True,
@@ -5477,9 +5481,20 @@ def yt_unit_head(u):
     return u.get("head_last") or u["head_box"]
 
 
-def yt_stopped_heads(units):
-    """정차한 YT(감시 중 = 같은 자리에 정차 기준 넘게 섬)이고 헤드를 본 것의 헤드 상자(snapshot units, 운전자 하차 구역용)."""
-    return [yt_unit_head(u) for u in units if u["armed"] and u["chassis_source"] != "chassis_only"]
+def yt_seen_recent(u, recent_sec, key="head_seen_ago"):
+    """유닛의 헤드(key head_seen_ago) 또는 자기 헤드·샤시(seen_ago)를 recent_sec 안에 실제로 봤는지(driver_stop_recent_sec, 12/10).
+    0이면 따지지 않음. 키가 없는 스냅샷(옛 기록·시험)은 본 것으로 봅니다."""
+    if not recent_sec:
+        return True
+    ago = u.get(key, 0.0)
+    return ago is not None and ago <= recent_sec
+
+
+def yt_stopped_heads(units, recent_sec=0.0):
+    """정차한 YT(감시 중 = 같은 자리에 정차 기준 넘게 섬)이고 헤드를 본 것의 헤드 상자(snapshot units, 운전자 하차 구역용).
+    recent_sec이 있으면 헤드를 그 초 안에 실제로 본 YT만(떠난 YT의 남은 감시 유닛 빼기)."""
+    return [yt_unit_head(u) for u in units if u["armed"] and u["chassis_source"] != "chassis_only"
+            and yt_seen_recent(u, recent_sec)]
 
 
 def _yt_event_object(label, box, score, raw_tid, class_id):
@@ -5612,6 +5627,7 @@ class _YTUnit:
         self.cover_seen = None   # 샤시만 본 YT 자리에 짐·스프레더가 보인 시각(arm_on_cover)
         self.head_seen = None if head is None else t
         self.last_seen = t
+        self.obs_seen = t   # 자기 헤드·샤시(컨테이너)를 실제로 본 시각. last_seen과 달리 다른 물체로 유지(keep_alive)해도 안 바뀜
         self.head = head
         self.chassis = chassis   # 마지막으로 본 빈·반 샤시(샤시만 보인 YT에 헤드를 짝지을 때, view의 헤드 대신)
         self.travel = None       # 헤드가 마지막으로 달려온 (dx, dy). 가상 샤시를 그 반대쪽(지나온 쪽)에 둡니다.
@@ -5693,6 +5709,7 @@ class _YTUnit:
 
     def observe(self, head, chassis, t, cfg, hint, gantry=False):
         """이번 프레임의 헤드·샤시를 반영합니다(둘 중 하나는 None일 수 있음). gantry는 PLC로 본 갠트리 이동 중(최근 5초)."""
+        self.obs_seen = t
         if chassis is not None:
             self.chassis = chassis
         if head is None and self.head is not None:
@@ -5964,6 +5981,8 @@ class _YTUnit:
             "uid": self.uid, "cycle": self.cycle, "armed": self.armed,
             "head_box": list(self.head_box), "chassis_box": list(self.chassis_box),
             "head_last": list(self.head.box) if self.head is not None else None,   # 마지막으로 검출된 헤드(하차 구역 기준)
+            "head_seen_ago": None if self.head_seen is None else round(t - self.head_seen, 2),   # 헤드를 실제로 본 뒤 지난 초
+            "seen_ago": round(t - self.obs_seen, 2),   # 자기 헤드·샤시를 실제로 본 뒤 지난 초(driver_stop_recent_sec)
             "chassis_half": self.half, "chassis_length": round(self.length, 1),
             "chassis_source": self.chassis_source,
             "head_tid": head.tid, "head_score": head.score,
@@ -7107,8 +7126,9 @@ class YTDischargeMonitor:
                     heads = [yt_unit_head(u) for u in self.snapshot["units"] if F is not None and u["armed"]
                              and u["chassis_source"] != "chassis_only" and _yt_intersection(u["chassis_box"], F) > 0]
                     self.grid.update_plc(t, drop, heads, frame_size)
-                self.grid.add_stopped_heads(yt_stopped_heads(self.snapshot["units"]))
-                self.grid.add_edge_drivers(self.snapshot["units"])
+                recent = float(cfg.get("driver_stop_recent_sec") or 0)
+                self.grid.add_stopped_heads(yt_stopped_heads(self.snapshot["units"], recent))
+                self.grid.add_edge_drivers([u for u in self.snapshot["units"] if yt_seen_recent(u, recent, "seen_ago")])
                 self.snapshot["grid"] = dict(self.grid.view or {}, lines=self._grid_lines())
                 self.snapshot["grid_zones"] = self.grid.zones(drop)
             elif self.grid is not None and frame_size:
@@ -7898,8 +7918,9 @@ class YTZonePersonDetector(_YTDetectorBase):
                 if drop is not None else [u for u, _ in zones]
         # 정차한 YT(감시 중, 헤드를 봄)는 위험구역·컨테이너와 관계없이 바로(12/10 사용자). 위에서 이미 고른 YT는 한 번만
         seen = {u.get("uid") for u in units if u.get("uid") is not None}
+        recent = float(self.config.get("driver_stop_recent_sec") or 0)   # 헤드를 최근에 실제로 본 정차 YT만(12/10 "3초 조건")
         units += [u for u in snapshot.get("units", []) if u["armed"] and u["chassis_source"] != "chassis_only"
-                  and u["uid"] not in seen]
+                  and u["uid"] not in seen and yt_seen_recent(u, recent)]
         out = []
         for unit in units:
             if unit["chassis_source"] == "chassis_only":
