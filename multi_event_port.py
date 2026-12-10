@@ -6501,11 +6501,16 @@ class YTGridZones:
 
     def _traffic(self, t, objects, hang):
         """차 진행 차로: 달리는 YT(헤드·샤시·스프레더 밑이 아닌 컨테이너) 열 × 차 앞쪽 끝부터 진행 방향 화면 끝 행. 작업 칸을 달린 방향을
-        모으고 작업 열 ±1칸 헤드 경로(하차 구역)를 기록합니다."""
+        모으고 작업 열 ±1칸 헤드 경로(하차 구역)를 기록합니다.
+        달림은 상자가 통째로(앞뒤 끝이 같은 쪽으로) 2초에 한 행 넘게 움직일 때만 봅니다(_rigid_dir). 헤드가 보이는 YT는 헤드와 붙은 샤시·짐을
+        한 대로 묶어 헤드가 달릴 때만 달린다고 보고, 헤드 쪽이 달리는 쪽이면 전진, 반대면 후진입니다. 어느 쪽이든 실제로 달리는 쪽 끝부터
+        구역을 그립니다(12/10 4-2 19:11 서 있는 YT의 짐 상자가 20ft 둘에서 40ft 하나로 바뀌며 가운데만 내려가 뒤쪽에 구역이 생김.
+        사용자 "1이랑 2로, 후진이어도 헤드랑 샤시가 같이 잡히니 판별")."""
         cfg = self.cfg
-        names = set(cfg["head_classes"]) | set(cfg["empty_chassis_classes"]) | set(cfg["container_classes"])
+        head_names = set(cfg["head_classes"])
+        names = head_names | set(cfg["empty_chassis_classes"]) | set(cfg["container_classes"])
         work = self.cols_of(self._lane_land()) if self.vision.lanes else None
-        rh, alive = self.rh(), set()
+        rh, alive, cur = self.rh(), set(), {}
         for o in objects:
             if o.name not in names or (o.name in cfg["container_classes"] and hang(o.box)):
                 continue
@@ -6515,26 +6520,40 @@ class YTGridZones:
             q.append((t, (o.box[0] + o.box[2]) / 2, (o.box[1] + o.box[3]) / 2, list(o.box)))
             while q and t - q[0][0] > 2.0:
                 q.popleft()
-            ddx, ddy = q[-1][1] - q[0][1], q[-1][2] - q[0][2]
             last = [x for x in q if t - x[0] <= 1.0]
             bm = [float(np.median([x[3][k] for x in last])) for k in range(4)]
             self.seen[tid] = (t, bm, o.name)
-            if o.name in cfg["head_classes"] and work:
+            cur[tid] = (o.name in head_names, bm, self._rigid_dir(q, rh))
+            if o.name in head_names and work:
                 cc = self.cols_of(bm)
                 if cc and cc[1] >= work[0] - 1 and cc[0] <= work[1] + 1:
                     hp = self.hpath.setdefault(tid, [(bm[1] + bm[3]) / 2, 0.0, None, 0.0, 0.0])
                     hp[1], hp[2], hp[3] = (bm[1] + bm[3]) / 2, bm, t
-            if abs(ddy) >= rh and abs(ddy) >= 2 * abs(ddx):
-                if tid not in self.moving and work:
-                    cc = self.cols_of(bm)
-                    if cc and cc[1] >= work[0] and cc[0] <= work[1]:
-                        self.votes.append(1 if ddy > 0 else -1)
-                self.moving[tid] = (t, bm, 1 if ddy > 0 else -1)
-            elif tid in self.moving:
-                self.moving[tid] = (self.moving[tid][0], bm, self.moving[tid][2])
             if tid in self.hpath:   # 마지막으로 잡힐 때의 속도(최근 0.5초)
                 old = next(x for x in q if t - x[0] <= 0.6)
                 self.hpath[tid][4] = abs(q[-1][2] - old[2]) / max(0.1, t - old[0])
+        groups = self._yt_groups(cur)
+        members = {m for ms in groups.values() for m in ms}
+        for tid, (is_head, bm, d) in cur.items():
+            if tid in members:
+                self.moving.pop(tid, None)   # 헤드가 보이는 YT의 샤시·짐은 헤드로 판단(상자가 바뀌어도 안 달림)
+                continue
+            box, rev = bm, None
+            if is_head:
+                parts = [bm] + [cur[x][1] for x in groups.get(tid, [])]
+                box = [min(p[0] for p in parts), min(p[1] for p in parts), max(p[2] for p in parts), max(p[3] for p in parts)]
+                rev = bool(d) and ((bm[1] + bm[3]) / 2 - (box[1] + box[3]) / 2) * d < 0
+            if d:
+                if tid not in self.moving and work and not rev:   # 후진은 차선 방향 표에 안 넣음
+                    cc = self.cols_of(box)
+                    if cc and cc[1] >= work[0] and cc[0] <= work[1]:
+                        self.votes.append(d)
+                if rev and (tid not in self.moving or self.moving[tid][2] != d):
+                    logger.info(f"[YT GRID] {self.name} 후진하는 YT(헤드 {tid}, {'아래' if d > 0 else '위'}로): "
+                                f"샤시 끝부터 차 진행 차로를 그림")
+                self.moving[tid] = (t, box, d)
+            elif tid in self.moving:
+                self.moving[tid] = (self.moving[tid][0], box, self.moving[tid][2])
         for tid in list(self.moving):
             if tid not in alive or t - self.moving[tid][0] > 3.0:
                 del self.moving[tid]
@@ -6548,6 +6567,57 @@ class YTGridZones:
             if cc and rr:
                 out[tid] = (cc[0], cc[1], rr[1], self.rows - 1) if dirn > 0 else (cc[0], cc[1], 0, rr[0])
         return out
+
+    def _rigid_dir(self, q, rh):
+        """2초 기록 q(t, cx, cy, 상자)의 상자가 통째로 세로로 한 행(rh) 넘게 움직였으면 방향(+1 아래, -1 위), 아니면 0.
+        앞뒤 끝이 둘 다 같은 쪽으로 rh 넘게 움직여야 하고, 화면 끝(6px 안)에 걸린 끝은 잘린 것이라 반대쪽 끝만 봅니다.
+        한쪽 끝만 늘거나 줄면(짐 상자 20ft 둘 ↔ 40ft 하나, 가려짐) 달림이 아닙니다. 2초 창의 앞 절반·뒤 절반 모두 같은 쪽으로
+        rh/4 넘게 움직여야 해서, 한 번에 뛴 상자(추적 번호가 옆 상자로 옮겨 감, 화면 끝에 걸친 상자의 크기 바뀜)도 달림이 아닙니다."""
+        if len(q) < 3:
+            return 0
+        (t0, x0, _, b0), (t1, x1, _, b1) = q[0], q[-1]
+        top_ok = b0[1] > 6 and b1[1] > 6
+        bot_ok = b0[3] < self.H - 6 and b1[3] < self.H - 6
+        dt, db = b1[1] - b0[1], b1[3] - b0[3]
+        if top_ok and bot_ok:
+            if dt * db <= 0 or min(abs(dt), abs(db)) < rh:
+                return 0
+            pos = lambda b: (b[1] + b[3]) / 2
+        elif top_ok:
+            pos = lambda b: b[1]   # 아래 끝이 화면 끝에 걸림
+        elif bot_ok:
+            pos = lambda b: b[3]   # 위 끝이 화면 끝에 걸림
+        else:
+            return 0
+        mid = min(q, key=lambda x: abs(x[0] - (t0 + t1) / 2))[3]
+        d1, d2 = pos(mid) - pos(b0), pos(b1) - pos(mid)
+        dy = d1 + d2
+        if abs(dy) < rh or abs(dy) < 2 * abs(x1 - x0) or d1 * d2 <= 0 or min(abs(d1), abs(d2)) < rh / 4:
+            return 0
+        return 1 if dy > 0 else -1
+
+    @staticmethod
+    def _yt_groups(cur):
+        """헤드 추적 번호 → 같은 YT로 묶은 샤시·컨테이너 번호들. 헤드와 가로로 (좁은 폭의) 절반 넘게 겹치고, 헤드나 이미 묶인 상자와
+        세로 틈이 좁은 폭의 절반 안이면 붙입니다(가까운 것부터, 한 상자는 헤드 하나에만, 헤드끼리는 안 묶음)."""
+        heads = {tid: v[1] for tid, v in cur.items() if v[0]}
+        rest = {tid: v[1] for tid, v in cur.items() if not v[0]}
+        groups = {h: [] for h in heads}
+        while rest:
+            best = None
+            for tid, b in rest.items():
+                for h, hb in heads.items():
+                    w = min(hb[2] - hb[0], b[2] - b[0])
+                    if min(hb[2], b[2]) - max(hb[0], b[0]) < 0.5 * w:
+                        continue
+                    gap = min(max(0.0, max(p[1], b[1]) - min(p[3], b[3])) for p in [hb] + [cur[x][1] for x in groups[h]])
+                    if gap <= 0.5 * w and (best is None or gap < best[0]):
+                        best = (gap, tid, h)
+            if best is None:
+                break
+            groups[best[2]].append(best[1])
+            del rest[best[1]]
+        return groups
 
     def _head_mem(self, t):
         """운전자 하차 구역 헤드: 작업 열 ±1칸, 착지 자리 앞쪽 끝 근처(뒤로 1.5헤드 ~ 앞으로 2.5헤드)에서 멈춘 채(사라지기 전 0.5초 속도
