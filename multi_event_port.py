@@ -6783,6 +6783,10 @@ class YTDischargeMonitor:
             if self.grid is not None and drop is not None and drop.get("vision") is not None:
                 self.snapshot["grid"] = dict(self.grid.view or {}, lines=self._grid_lines())
                 self.snapshot["grid_zones"] = self.grid.zones(drop)
+            elif self.grid is not None and frame_size:
+                # PLC 방식(2-2 226) 등 영상 상태를 안 쓰는 프레임도 격자 선은 그림(12/10 사용자). 판정·작업 칸은 영상 방식에서만
+                self.grid._scale(frame_size)
+                self.snapshot["grid"] = {"lines": self._grid_lines()}
             return self.snapshot
 
     def _grid_lines(self):
@@ -7500,7 +7504,7 @@ class YTZonePersonDetector(_YTDetectorBase):
 
 
 def yt_draw_zones(image, snapshot, shapes, scale=(1.0, 1.0), ui=1.0):
-    """격자(진한 초록 선, 작업 칸 빨강 반투명)와 위험구역(노랑)·운전자 하차 구역(주황)을 반투명으로 칠합니다.
+    """격자(진한 초록 선, 작업 칸 빨강 반투명)와 위험구역(노랑)·운전자 하차 구역(주황)·낙하 예상 구역(자홍)을 반투명으로 칠합니다.
     shapes는 YTZonePersonDetector.zone_shapes 결과(없으면 빈 목록). GUI 화면(Camera.draw)과 관제 사진(12/10 사용자)이 같이 씁니다."""
     sx, sy = float(scale[0]), float(scale[1])
 
@@ -7527,6 +7531,11 @@ def yt_draw_zones(image, snapshot, shapes, scale=(1.0, 1.0), ui=1.0):
             cv2.polylines(image, [poly], True, (40, 40, 235), max(1, int(round(2 * ui))))
     polys = [((0, 140, 255) if where.get("hds_kind") == "driver" else (0, 255, 255),
               np.array([pt(x, y) for x, y in zone], np.int32)) for where, zone in shapes]
+    drop = snapshot.get("drop")
+    if drop and drop.get("open") and drop.get("box") is not None:
+        # 낙하 예상 구역(F, 자홍): 창이 열린 동안 반투명으로(12/10 사용자, 테두리 선만으로는 잘 안 보임)
+        x1, y1, x2, y2 = drop["box"]
+        polys.append(((255, 0, 255), np.array([pt(x1, y1), pt(x2, y1), pt(x2, y2), pt(x1, y2)], np.int32)))
     if polys:
         layer = image.copy()
         for color, poly in polys:
