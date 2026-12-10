@@ -270,6 +270,9 @@ def load_system_config():
         # 자정을 넘깁니다. 시간대 밖에 난 이벤트는 방송만 안 합니다(판정·저장·관제 전송은 그대로). 비우면([]) 항상 방송합니다.
         # 카메라의 speaker_enable이 꺼져 있으면 시간대와 상관없이 방송하지 않습니다(12/04, cron speaker_hours.py를 대신함).
         "site_sound_hours": ["06:00", "18:00"],
+        # 현장 스피커로 보내는 음성 크기(원래 음성 파일의 %, 1~100). 스피커(SPA-H200) 설정 페이지에 볼륨 항목이 없어
+        # 앱이 보내는 소리를 줄입니다(12/10 사용자). 100이면 원래 크기, 20이면 약 -14dB.
+        "site_sound_volume": 100,
         "system_performance": {
             "target_fps": 10.0,
             "dynamic_cpu_adjust_enabled": False,
@@ -1502,7 +1505,8 @@ def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
             logger.warning(f"[SITE SOUND] 스피커가 전화를 거절했습니다(SIP {status}). {tag}")
             speaker_hud(hud, f"SPK {host} FAIL SIP {status}", "fail")
             return False
-        logger.info(f"[SITE SOUND] 성공 응답 받음(200 OK, {time.monotonic() - started:.2f}초) → 음성 보냄. {tag}")
+        volume = site_sound_volume()
+        logger.info(f"[SITE SOUND] 성공 응답 받음(200 OK, {time.monotonic() - started:.2f}초) → 음성 보냄(크기 {volume:.0%}). {tag}")
         speaker_hud(hud, f"SPK {host} OK {time.monotonic() - started:.2f}s PLAY", "ok")
         to_header = headers.get("to", f"<{uri}>")
         contact = re.search(r"<([^>]+)>", headers.get("contact", ""))
@@ -1525,7 +1529,7 @@ def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
         player = subprocess.Popen(
             ["ffmpeg", "-nostdin", "-loglevel", "error", "-re", "-stream_loop", str(max(0, SITE_SOUND_REPEAT - 1)),
              "-i", sound, "-vn", "-t", str(SITE_SOUND_MAX_SEC),
-             "-af", "aresample=8000,asetnsamples=n=160:p=0", "-ac", "1", "-c:a", "pcm_mulaw", "-f", "rtp",
+             "-af", f"volume={volume:g},aresample=8000,asetnsamples=n=160:p=0", "-ac", "1", "-c:a", "pcm_mulaw", "-f", "rtp",
              f"rtp://{address.group(1) if address else host}:{audio.group(1)}?localrtpport={rtp_port}&pkt_size=172"],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         hung_up = False
@@ -1692,6 +1696,18 @@ def _site_sound_worker(speaker):
             with SITE_SOUND_LOCK:
                 SITE_SOUND_PENDING.setdefault(speaker, []).append((priority, queued_at, sound, tag, record))
             time.sleep(SITE_SOUND_BUSY_RETRY_SEC)
+
+
+def site_sound_volume():
+    """SYS_CFG site_sound_volume(원래 음성의 %, 1~100) → ffmpeg volume 배율(0.01~1). 잘못 적은 값은 경고하고 원래 크기(1)."""
+    value = SYS_CFG.get("site_sound_volume", 100)
+    try:
+        if not isinstance(value, bool) and 1 <= float(value) <= 100:
+            return float(value) / 100
+    except (TypeError, ValueError):
+        pass
+    logger.warning(f"[SITE SOUND] site_sound_volume 값 {value!r}을 읽지 못해 원래 크기로 방송합니다(1~100 사이 숫자로 적으세요).")
+    return 1.0
 
 
 def site_sound_off_hours(when):
