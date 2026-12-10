@@ -6231,6 +6231,7 @@ class YTGridZones:
         self.votes = deque(maxlen=20)          # 작업 칸을 달린 YT 방향(+1 아래, -1 위)
         self.fh = deque()                      # (t, F) 1초
         self.view = None
+        self.plc_logged = None                 # PLC 방식 위험구역 로그를 마지막으로 남긴 (켬, 구역 칸, 하차 칸)
         self.drift_t, self.drift_hits = None, []
 
     # ---------- 격자 ----------
@@ -6390,10 +6391,30 @@ class YTGridZones:
         F = drop.get("box")
         W_, D_ = self._work_cells(self.cols_of(F), self.rows_of(F)) if F is not None else (None, None)
         drv = self._driver_cells(heads) if drop["hds_open"] and D_ else []
+        self._log_plc_zone(drop, F, W_, D_, drv)
         self.view = {"phase": "plc", "state": "PLC", "eff": None, "op": None, "op_src": "plc", "lane": drop.get("lane"),
                      "head_on": drop["open"], "hds_on": drop["hds_open"], "W": W_, "D": D_, "T": {}, "DRV": drv,
                      "DRV_SRC": "head" if drv else None, "F": F, "work_cols": W_[:2] if W_ else None,
                      "lane_dir": self.lane_dir(), "offset_px": round(self.offset, 1)}
+
+    def _log_plc_zone(self, drop, F, W_, D_, drv):
+        """PLC 방식 격자 위험구역이 켜질 때·칸이 바뀔 때·꺼질 때만 한 줄(현장 로그로 실제 구역을 확인하게, 12/10 사용자 "로그 개선")."""
+        on = bool(drop["hds_open"])
+        key = (on, D_, tuple(drv))
+        if key == self.plc_logged:
+            return
+        was_on = bool(self.plc_logged and self.plc_logged[0] and self.plc_logged[1])   # 구역이 실제로 그려져 있었음
+        self.plc_logged = key
+        if on and D_:
+            q = self.quad(*D_)
+            cells = lambda c: f"열 {c[0]}~{c[1]} 행 {c[2]}~{c[3]}"
+            logger.info(f"[YT GRID] {self.name} PLC 위험구역 {'바뀜' if was_on else '켬'}: 작업 칸 {cells(W_)}, 구역 {cells(D_)}"
+                        f"(x {round(min(p[0] for p in q))}~{round(max(p[0] for p in q))}, y {round(q[0][1])}~{round(q[2][1])}), "
+                        f"하차 {', '.join(cells(c) for c in drv) or '없음(본 헤드 없음)'}, F={[round(v) for v in F]}")
+        elif on:
+            logger.info(f"[YT GRID] {self.name} PLC 위험구역을 켜야 하는데 F가 격자 칸에 안 걸려 구역 없음: F={F and [round(v) for v in F]}")
+        elif was_on:
+            logger.info(f"[YT GRID] {self.name} PLC 위험구역 끔")
 
     def _work_cells(self, cc, rr):
         """작업 칸 W(열 cc × 행 rr)와 옆 위험구역 D(± grid_side_cols 열, ± grid_side_rows 행). 칸을 못 정하면 (None, None)."""
@@ -7035,6 +7056,9 @@ class YTDischargeMonitor:
             lock_cx = cx + pd["land_q"] * (T - t_drop) * sx
             hds_lock = locked and H >= pd["hds_lock_h"] and 0 <= lock_cx < frame_size[0]
 
+        # 격자(vision_grid)가 있으면 실제 위험구역은 격자 칸([YT GRID] 줄)이라, 이 사각형은 안 쓰는 값으로 표시(12/10 로그가 헷갈림)
+        rect_name = "HDS" if self.grid is None else "HDS 사각형(안 씀, 격자 칸 사용)"
+
         def note(opened):
             self.carry += 1 if opened else 0
             what = {"carry": "잠근 짐 운반", "loading": "빈 스프레더 내려옴(적하)", None: "운반·내려옴 아님"}[kind]
@@ -7042,7 +7066,7 @@ class YTDischargeMonitor:
                         f"lock_H={self._lock_h} 잠김 {locked} 착지 {plc['spreader_landPin']} 트롤리 정지 {still} "
                         f"다가옴 {approach} 차선 {f'미등록 T={T}' if lane == 'unknown' else lane} 차선 가운데 {centre} "
                         f"F의 T={t_drop} 길이 {key} "
-                        f"F={[round(v) for v in box] if box else None} HDS={[round(v) for v in zone] if zone else None}")
+                        f"F={[round(v) for v in box] if box else None} {rect_name}={[round(v) for v in zone] if zone else None}")
 
         held = self._drop_held
         if held is not None and (kind not in (None, held["kind"]) or (held["kind"] == "carry" and not locked)
@@ -7070,7 +7094,7 @@ class YTDischargeMonitor:
             self._hds_open = hds_open
             if "hds_lock_h" in pd:
                 logger.info(f"[YT] plc {self.name} 위험구역 {'켬' if hds_open else '끔'}(잠김 {locked}, H={H}, "
-                            f"기준 H {pd['hds_lock_h']} 이상): T={T} HDS={[round(v) for v in hds_zone] if hds_zone else None}")
+                            f"기준 H {pd['hds_lock_h']} 이상): T={T} {rect_name}={[round(v) for v in hds_zone] if hds_zone else None}")
         return {"open": open_, "kind": kind, "box": box, "hds_zone": hds_zone, "hds_open": hds_open, "carry": self.carry,
                 "size": "40ft twin" if key == "400" else f"{key}ft",
                 "hold_sec": float(pd["hold_sec"]), "min_ioa": float(pd["min_ioa"]),
