@@ -206,6 +206,8 @@ RECEIVER_DEFAULT_URL = "http://210.182.112.138/pctc/receiver/api/v1/cctv"
 # 헬스체크 응답의 관제 설정(HealthCheckDaemon._apply_active_settings가 채움). 켠 뒤 처음 받기 전과 헬스체크가 실패하는 동안은
 # 마지막 값을 씁니다(처음에는 activeSettings 없음 = 모두 보냄, activeStreaming 없음 = 영상 안 보냄).
 RECEIVER_ACTIVE_SETTINGS = {}      # {관제 이벤트 이름(RECEIVER_EVENT_NAMES 값): bool} false면 그 이벤트는 현장 알람만 끔(receiver_alarm_off)
+# {관제 이벤트 이름: 현장 방송 횟수}(헬스체크 응답 activeSettings soundNum, 99 = 무한, 12/10 사용자). 받기 전이면 SITE_SOUND_REPEAT
+RECEIVER_SOUND_NUM = {}
 RECEIVER_ACTIVE_STREAMING = None   # bool: 이벤트 영상을 관제로 보내는지
 
 
@@ -1311,7 +1313,8 @@ def receiver_event_off_hours(cctv_id, event_name, when):
 SITE_SOUND_NONE = "none"
 SITE_SOUND_DIR = os.path.join(PROJECT_ROOT, "sounds")   # 경고 음성 파일 폴더(깃에 같이 올라감)
 SITE_SOUND_MAX_SEC = 60.0     # 방송 한 번(반복 포함)의 최대 길이(초). 더 길면 여기서 끊습니다.
-SITE_SOUND_REPEAT = 3         # 방송 한 번에 음성을 이만큼 이어서 틉니다(12/01 사용자: 모든 알람 3번씩). 전화는 한 통
+SITE_SOUND_REPEAT = 3         # 방송 한 번에 음성을 이만큼 이어서 틉니다(12/01 사용자: 모든 알람 3번씩). 전화는 한 통.
+                              # 관제가 이벤트별 soundNum을 주면 그 값을 씁니다(site_sound_repeat, 12/10). 이 값은 받기 전 기본값
 SITE_SOUND_BY_CAM = {}        # {str(cctv_id): (스피커 주소, 음성 파일)} — Camera가 설정을 읽을 때마다 채웁니다(방송 안 하면 None).
 SITE_SOUND_BUSY = {}          # {스피커 주소: 지금 트는 음성 파일(첫 방송을 고르는 중이면 None)} — 방송 중인 스피커
 # 스피커 대기열(12/01 사용자: 같이 나면 콘 3번 → PPE 3번). 방송 중에 난 이벤트는 버리지 않고 여기 두었다가 앞 방송이 끝나면
@@ -1408,7 +1411,7 @@ def sip_parse(data):
     return lines[0], headers, body
 
 
-def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
+def site_sound_call(speaker, sound, tag, connect_timeout=2.0, repeat=None):
     """스피커에 SIP 전화를 걸어 음성 파일을 SITE_SOUND_REPEAT번 이어서 틀고 끊습니다. 방송을 끝까지 보냈으면 True,
     스피커가 통화 중(SIP 486 Busy)이라 거절했으면 None, 그 밖의 실패는 False.
     connect_timeout(성공 응답 200 OK를 기다리는 시간, 현장 요구 2초, 11/30)이 지나면 세션을 끝냅니다(CANCEL, 늦게 온 200 OK는 ACK·BYE)."""
@@ -1506,7 +1509,10 @@ def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
             speaker_hud(hud, f"SPK {host} FAIL SIP {status}", "fail")
             return False
         volume = site_sound_volume()
-        logger.info(f"[SITE SOUND] 성공 응답 받음(200 OK, {time.monotonic() - started:.2f}초) → 음성 보냄(크기 {volume:.0%}). {tag}")
+        # 반복 횟수: 관제 soundNum(이벤트별, site_sound_repeat) 또는 SITE_SOUND_REPEAT. -1(관제 99 = 무한)은 최대 길이까지
+        repeat = SITE_SOUND_REPEAT if repeat is None else int(repeat)
+        times = f"{SITE_SOUND_MAX_SEC:g}초까지 반복" if repeat < 0 else f"{repeat}번"
+        logger.info(f"[SITE SOUND] 성공 응답 받음(200 OK, {time.monotonic() - started:.2f}초) → 음성 보냄(크기 {volume:.0%}, {times}). {tag}")
         speaker_hud(hud, f"SPK {host} OK {time.monotonic() - started:.2f}s PLAY", "ok")
         to_header = headers.get("to", f"<{uri}>")
         contact = re.search(r"<([^>]+)>", headers.get("contact", ""))
@@ -1527,7 +1533,7 @@ def site_sound_call(speaker, sound, tag, connect_timeout=2.0):
 
         # 2. 음성 파일을 G.711(PCMU) 20ms RTP로 실시간 속도에 맞춰 보냅니다.
         player = subprocess.Popen(
-            ["ffmpeg", "-nostdin", "-loglevel", "error", "-re", "-stream_loop", str(max(0, SITE_SOUND_REPEAT - 1)),
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-re", "-stream_loop", str(-1 if repeat < 0 else max(0, repeat - 1)),
              "-i", sound, "-vn", "-t", str(SITE_SOUND_MAX_SEC),
              "-af", f"volume={volume:g},aresample=8000,asetnsamples=n=160:p=0", "-ac", "1", "-c:a", "pcm_mulaw", "-f", "rtp",
              f"rtp://{address.group(1) if address else host}:{audio.group(1)}?localrtpport={rtp_port}&pkt_size=172"],
@@ -1645,7 +1651,7 @@ def _site_sound_play(speaker, sound, tag, record, retry_busy=False):
     started = time.monotonic()
     hud = ("sip", speaker)
     try:
-        ok = site_sound_call(speaker, sound, tag)
+        ok = site_sound_call(speaker, sound, tag, repeat=record.get("repeat"))
         if ok is None and retry_busy:
             return None
         elapsed = {"elapsed_ms": round((time.monotonic() - started) * 1000)}
@@ -1710,6 +1716,17 @@ def site_sound_volume():
     return 1.0
 
 
+def site_sound_repeat(event_name, api_event_type=None):
+    """이 이벤트 방송을 몇 번 이어 틀지: 관제 헬스체크 응답의 이벤트별 soundNum(RECEIVER_SOUND_NUM), 아직 못 받았거나 관제
+    번호가 없는 이벤트면 SITE_SOUND_REPEAT. 99(무한)는 -1로 돌려주고, 방송 한 번 최대 길이(SITE_SOUND_MAX_SEC)까지 이어 틉니다.
+    api_event_type은 카메라가 정한 관제 이벤트 번호(카메라별 설정 포함), 없으면 공통 설정에서 찾습니다."""
+    api_type = api_event_type if api_event_type is not None else (receiver_event_type(event_name) if event_name else None)
+    value = RECEIVER_SOUND_NUM.get(RECEIVER_EVENT_NAMES.get(api_type)) if api_type is not None else None
+    if value is None:
+        return SITE_SOUND_REPEAT
+    return -1 if value >= 99 else value
+
+
 def site_sound_off_hours(when):
     """when(datetime, KST)이 현장 스피커 방송 시간대(SYS_CFG site_sound_hours) 밖이면 True.
     값이 비어 있으면 항상 방송(False)이고, 잘못 적은 값은 경고하고 항상 방송합니다."""
@@ -1726,7 +1743,7 @@ def site_sound_off_hours(when):
     return not inside
 
 
-def play_site_sound(cctv_id, event_id, event_name=None):
+def play_site_sound(cctv_id, event_id, event_name=None, api_event_type=None):
     """이 카메라에 현장 스피커 방송이 설정돼 있으면(ip_speaker·sound) 별도 스레드로 음성을 냅니다(부른 쪽을 붙잡지 않음).
     판정 순간(Camera 이벤트 처리)에 부릅니다.
     event_name이 카메라 설정 sound_by_event에 있으면 그 음성을 냅니다(SITE_SOUND_EVENT_BY_CAM).
@@ -1747,7 +1764,7 @@ def play_site_sound(cctv_id, event_id, event_name=None):
     if not sound:
         append_event_audit_record(record, stage="site_sound", status="skipped", extra={"reason": "no_sound_for_event"})
         return False
-    record.update(speaker=speaker, sound=os.path.basename(sound))
+    record.update(speaker=speaker, sound=os.path.basename(sound), repeat=site_sound_repeat(event_name, api_event_type))
     tag = f"event_id={event_id} cam={cctv_id} speaker={speaker} sound={os.path.basename(sound)}"
     reason, start, waiting = None, False, 0
     if not os.path.isfile(sound):
@@ -9953,7 +9970,7 @@ class Camera:
                     else:
                         send_cps_alarm(ename, event_id)   # PCTC 캐빈실 경고음(cps_alarm). 사진 저장·관제 전송을 기다리지 않음
                         if ename in SITE_SOUND_DETECT_EVENTS:
-                            play_site_sound(self.cam_id, event_id, ename)   # 현장 스피커(카메라별 speaker_enable·ip_speaker·sound), 판정 순간
+                            play_site_sound(self.cam_id, event_id, ename, api_event_type)   # 현장 스피커(카메라별 speaker_enable·ip_speaker·sound), 판정 순간
 
                     # 블러 처리 메타데이터 로깅 (추적용)
                     privacy_blur_meta["scope"] = "event_snapshot"
@@ -10950,6 +10967,13 @@ class HealthCheckDaemon:
         if any(RECEIVER_ACTIVE_SETTINGS.get(name) is not value for name, value in active.items()):
             RECEIVER_ACTIVE_SETTINGS.update(active)
             logger.info(f"[Health Check] 관제 이벤트 설정(activeSettings, false면 현장 알람만 끄고 관제 전송은 함): {active}")
+        # 이벤트별 현장 방송 횟수 soundNum(1 이상 정수, 99 = 무한). 0·음수·숫자 아닌 값은 버리고 전 값(없으면 SITE_SOUND_REPEAT)
+        sound_num = {item["eventType"]: item["soundNum"] for item in (data.get("activeSettings") or [])
+                     if isinstance(item, dict) and isinstance(item.get("eventType"), str)
+                     and isinstance(item.get("soundNum"), int) and not isinstance(item.get("soundNum"), bool) and item["soundNum"] >= 1}
+        if any(RECEIVER_SOUND_NUM.get(name) != value for name, value in sound_num.items()):
+            RECEIVER_SOUND_NUM.update(sound_num)
+            logger.info(f"[Health Check] 관제 현장 방송 횟수(soundNum, 99 = {SITE_SOUND_MAX_SEC:g}초까지 반복): {sound_num}")
         streaming = data.get("activeStreaming")
         if isinstance(streaming, bool) and streaming is not RECEIVER_ACTIVE_STREAMING:
             RECEIVER_ACTIVE_STREAMING = streaming
