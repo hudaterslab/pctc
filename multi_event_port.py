@@ -11479,7 +11479,8 @@ def main():
         conf = camera_configs.get(ip)
         drop_unknown_events(conf, f"cameras.json {ip}")
 
-        if not conf or not conf.get('events'):
+        # 이벤트 없는 카메라(events [], 언더 실빔 카메라 등)도 켭니다: 판정 없이 GUI 화면과 관제 ROI 사진만(12/08).
+        if not conf:
             continue
         conf['url'] = rtsp
         cams.append(make_camera(ip, conf, i + 1))
@@ -11491,7 +11492,7 @@ def main():
         )
 
     if not cams:
-        logger.error("[SYSTEM STARTUP] no active cameras loaded; check cameras.csv and cameras.json events.")
+        logger.error("[SYSTEM STARTUP] no active cameras loaded; check cameras.csv and cameras.json.")
         return
 
     perf_cfg = SYS_CFG["system_performance"]
@@ -11835,7 +11836,11 @@ def main():
 
                 if not connected or fr is None or not c.events:
                     if is_gui_mode:
-                        display_fr = c.draw(None, [], None, {}, False)
+                        # 끊긴 카메라는 NO SIGNAL, 이벤트 없는 카메라는 받은 화면을 그대로 보여 줍니다.
+                        live = connected and fr is not None
+                        if live:
+                            c._ensure_roi(fr)
+                        display_fr = c.draw(fr.copy() if live else None, [], None, {}, live)
                         last_rendered_frames[c.ip] = display_fr
                         final_imgs.append(display_fr)
                     continue
