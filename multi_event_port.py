@@ -2142,7 +2142,7 @@ def submit_event_send(fn, *args):
     return EVENT_SEND_POOL.submit(fn, *args)
 
 
-def _save_and_send_task(img, img_path, api_img, api_img_path, api_params):
+def _save_and_send_task(img, img_path, api_img, api_img_path, api_params, api_base=None):
     """사진 저장 일꾼(IMAGE_SAVER_POOL): 사진 두 장을 파일로 쓰고, 관제 전송은 파일 경로만 넘겨 EVENT_SEND_POOL에 맡깁니다
     (관제가 느려도 저장이 밀리지 않고, 전송 줄이 화면을 붙잡지 않음)."""
     event_id = api_params['event_id']
@@ -2184,7 +2184,7 @@ def _save_and_send_task(img, img_path, api_img, api_img_path, api_params):
         logger.info(f"[RECTIFY] send false(1단계)라 관제에는 원본을 보냅니다. 보냈다면: 사진 {rect_path(api_img_path)}, "
                     f"상자 {len(rect['bboxes'])}개, {rect['ref_w']}x{rect['ref_h']} event_id={event_id}")
     sent_rect = rect is not None and rect["send"]
-    api_params = _fit_api_image(warped if sent_rect else img, api_img_path, api_params,
+    api_params = _fit_api_image(warped if sent_rect else (img if api_base is None else api_base), api_img_path, api_params,
                                 rect["bbox"] if sent_rect else api_params.get('bbox'), rect["tid"] if sent_rect else api_params.get('tid'))
     submit_event_send(_send_event_image_task, api_img_path, api_params)
 
@@ -2247,10 +2247,11 @@ def _write_jsonl_records(path, records):
         logger.error(f"[InferLog] JSONL write failed: {path} | {e}")
 
 def save_event_image_with_mark(frame, ip, event_type, bbox, tid, crane_id, cctv_id, objects_meta, event_id, event_ts,
-                               api_event_type, ocr_future=None, rectify=None):
+                               api_event_type, ocr_future=None, rectify=None, api_overlay=None):
     """원본 프레임 이미지를 로컬에 저장하고 탐지 메타데이터를 API 큐에 등록합니다.
     ocr_future(콘 NG)가 있으면 컨테이너 번호를 읽은 뒤 detectedObjects에 넣어 보냅니다(container_ocr_api_fields).
-    rectify(카메라 설정)가 있으면 보정 좌표(rect_bboxes)·보정 행렬을 돌려주는 meta에 넣고, 보정 사진은 저장 일꾼이 만듭니다."""
+    rectify(카메라 설정)가 있으면 보정 좌표(rect_bboxes)·보정 행렬을 돌려주는 meta에 넣고, 보정 사진은 저장 일꾼이 만듭니다.
+    api_overlay(사진 → 사진)가 있으면 관제 사진에만 상자 전에 그려 넣습니다(YT 격자·위험구역). 증거 원본 사진은 그대로."""
     if IMAGE_SAVER_POOL._work_queue.qsize() > 50:
         logger.warning("이미지 저장 큐가 포화 상태입니다. 저장을 스킵합니다.")
         return
@@ -2275,7 +2276,8 @@ def save_event_image_with_mark(frame, ip, event_type, bbox, tid, crane_id, cctv_
             "image_basename": fname
         }
 
-        api_img = _draw_event_api_image(img, event_type, [x1, y1, x2, y2], tid, objects_meta)
+        api_base = img if api_overlay is None else api_overlay(img.copy())
+        api_img = _draw_event_api_image(api_base, event_type, [x1, y1, x2, y2], tid, objects_meta)
 
         h, w = frame.shape[:2]
 
@@ -2316,7 +2318,7 @@ def save_event_image_with_mark(frame, ip, event_type, bbox, tid, crane_id, cctv_
             except Exception as e:
                 logger.warning(f"[RECTIFY] 보정 설정을 못 써 원본만 남깁니다(cameras.json rectify 확인) event_id={event_id}: {e}")
 
-        IMAGE_SAVER_POOL.submit(_save_and_send_task, img, img_path, api_img, api_img_path, api_params)
+        IMAGE_SAVER_POOL.submit(_save_and_send_task, img, img_path, api_img, api_img_path, api_params, api_base)
         append_event_audit_record(
             {
                 "event_id": event_id,
@@ -7497,11 +7499,9 @@ class YTZonePersonDetector(_YTDetectorBase):
                             f"(기준 {hold:g}초)")
 
 
-def yt_draw_overlay(image, snapshot, scale=(1.0, 1.0), ui=1.0):
-    """감시 중인 YT의 적재영역(빨강), 하락 예측 바닥면(초록/자홍), 이탈 시간을 BGR 이미지에 그립니다.
-    작업 차선 ROI(초록)는 사용자가 그린 ROI라 Camera.draw가 항상 그리고, 위험구역(노랑)은 Camera.draw가
-    감시 중에만 사람 진입(5번) 설정으로 그립니다(YTZonePersonDetector.danger_zones).
-    scale은 추론 좌표 → 그리는 화면 배율, ui는 글자·선 굵기 배율입니다(Camera.draw와 같음)."""
+def yt_draw_zones(image, snapshot, shapes, scale=(1.0, 1.0), ui=1.0):
+    """격자(진한 초록 선, 작업 칸 빨강 반투명)와 위험구역(노랑)·운전자 하차 구역(주황)을 반투명으로 칠합니다.
+    shapes는 YTZonePersonDetector.zone_shapes 결과(없으면 빈 목록). GUI 화면(Camera.draw)과 관제 사진(12/10 사용자)이 같이 씁니다."""
     sx, sy = float(scale[0]), float(scale[1])
 
     def pt(x, y):
@@ -7509,7 +7509,6 @@ def yt_draw_overlay(image, snapshot, scale=(1.0, 1.0), ui=1.0):
 
     grid = snapshot.get("grid")
     if grid:
-        # 격자 구역(YTGridZones): 진한 초록 격자, 작업 칸 빨강 반투명(노랑 위험구역·주황 하차는 Camera.draw가 zone_shapes로 칠함)
         lines = grid.get("lines", [])
         for (x1, y1), (x2, y2) in lines:
             cv2.line(image, pt(x1, y1), pt(x2, y2), (40, 140, 20), max(1, int(round(ui))))
@@ -7526,6 +7525,27 @@ def yt_draw_overlay(image, snapshot, scale=(1.0, 1.0), ui=1.0):
             cv2.fillPoly(layer, [poly], (40, 40, 235))
             image[:] = cv2.addWeighted(image, 0.6, layer, 0.4, 0)
             cv2.polylines(image, [poly], True, (40, 40, 235), max(1, int(round(2 * ui))))
+    polys = [((0, 140, 255) if where.get("hds_kind") == "driver" else (0, 255, 255),
+              np.array([pt(x, y) for x, y in zone], np.int32)) for where, zone in shapes]
+    if polys:
+        layer = image.copy()
+        for color, poly in polys:
+            cv2.fillPoly(layer, [poly], color)
+        image[:] = cv2.addWeighted(image, 0.7, layer, 0.3, 0)
+        for color, poly in polys:
+            cv2.polylines(image, [poly], True, color, max(1, int(round(2 * ui))))
+    return image
+
+
+def yt_draw_overlay(image, snapshot, scale=(1.0, 1.0), ui=1.0):
+    """감시 중인 YT의 적재영역(빨강), 하락 예측 바닥면(초록/자홍), 이탈 시간을 BGR 이미지에 그립니다.
+    작업 차선 ROI(초록)는 사용자가 그린 ROI라 Camera.draw가 항상 그리고, 격자·위험구역(노랑)은 Camera.draw가
+    yt_draw_zones로 칠합니다(YTZonePersonDetector.zone_shapes).
+    scale은 추론 좌표 → 그리는 화면 배율, ui는 글자·선 굵기 배율입니다(Camera.draw와 같음)."""
+    sx, sy = float(scale[0]), float(scale[1])
+
+    def pt(x, y):
+        return int(round(x * sx)), int(round(y * sy))
 
     def th(v):
         return max(1, int(round(v * ui)))
@@ -10141,6 +10161,10 @@ class Camera:
                         ocr_future=ocr_future,
                         # 보정(cameras.json rectify): 증거를 보정본으로 한 벌 더 남깁니다(판정·검출은 원본 그대로).
                         rectify=self.conf.get("rectify"),
+                        # YT 관제 사진: 그 순간 격자·위험구역을 반투명으로(12/10 사용자, GUI 화면과 같은 그림)
+                        api_overlay=(lambda im, snap=self.yt_monitor.snapshot, shapes=self.yt_zone_shapes():
+                                     yt_draw_zones(im, snap, shapes, ui=max(1.0, im.shape[1] / 720.0)))
+                        if ename in YT_EVENTS and self.yt_monitor is not None else None,
                     )
                     if evidence_paths:
                         event_meta.update(evidence_paths)
@@ -10214,6 +10238,11 @@ class Camera:
 
         return t_main, t_topdown, {t: info['evt'] for t, info in self.visual_alarms.items()}, newly_triggered_events
 
+    def yt_zone_shapes(self):
+        """지금 YT 위험구역·운전자 하차 구역 [(YT 상태, 네 점)]. 사람 진입(5번)을 안 켠 카메라는 빈 목록."""
+        zone_handler = self.handlers.get(YT_ZONE_PERSON_EVENT)
+        return zone_handler.zone_shapes(self.yt_monitor.snapshot) if zone_handler is not None else []
+
     def draw(self, fr, t_main, t_topdown, alarms, connected=True, inference_shape=None, for_record=False):
         """카메라 한 대의 화면(박스·ROI·상태 글자)을 그립니다.
 
@@ -10262,19 +10291,9 @@ class Camera:
             # YT 작업 차선 ROI(4번)는 초록입니다(노랑은 5번 위험구역).
             roi_color = (0, 255, 0) if self.yt_monitor is not None else (0, 255, 255)
             cv2.polylines(fr, [(np.asarray(self.roi_poly) * scale).astype(np.int32)], True, roi_color, th(2))
-        zone_handler = self.handlers.get(YT_ZONE_PERSON_EVENT)
-        if zone_handler is not None and self.yt_monitor is not None:
-            # YT 위험구역(5번, 노랑, 차선과 나란한 사변형)과 운전자 하차 구역(주황): 반투명으로 칠하고 테두리를 그립니다.
-            shapes = [((0, 140, 255) if where.get("hds_kind") == "driver" else (0, 255, 255),
-                       (np.asarray(zone) * scale).astype(np.int32)) for where, zone in
-                      zone_handler.zone_shapes(self.yt_monitor.snapshot)]
-            if shapes:
-                layer = fr.copy()
-                for color, poly in shapes:
-                    cv2.fillPoly(layer, [poly], color)
-                fr[:] = cv2.addWeighted(fr, 0.7, layer, 0.3, 0)
-                for color, poly in shapes:
-                    cv2.polylines(fr, [poly], True, color, th(2))
+        if self.yt_monitor is not None:
+            # 격자와 YT 위험구역(5번, 노랑, 차선과 나란한 사변형)·운전자 하차 구역(주황): 반투명으로 칠하고 테두리를 그립니다.
+            yt_draw_zones(fr, self.yt_monitor.snapshot, self.yt_zone_shapes(), scale=scale, ui=ui)
         for p1, p2 in zip(self.roi_lines[0::2], self.roi_lines[1::2]):
             cv2.line(fr, display_point(*p1), display_point(*p2), (0, 0, 255), th(2))
 
