@@ -343,9 +343,9 @@ def load_system_config():
             # 판단 기준값(정지 5초, 이탈 5초 등)은 YT_DEFAULT_CONFIG이고, 바꿀 값만 yt_head_crush에 적습니다(두 이벤트가 같이 씀).
             # 사람 진입만 쓰는 값(person_hold_sec, 끊김 허용 프레임 person_miss_frames, 위험구역 가로 비율
             # danger_zone_width_ratio)은 yt_zone_person에 적습니다.
-            # 헤드압착은 목숨과 연결되어 쿨다운이 50초이고, 위험이 이어지면 같은 컨테이너에도 다시 알람합니다
+            # 헤드압착은 목숨과 연결되어 쿨다운이 5초이고(12/10 사용자 결정 50 → 5), 위험이 이어지면 같은 컨테이너에도 다시 알람합니다
             # (YTHeadCrushDetector.alarm_once_per_object).
-            YT_HEAD_CRUSH_EVENT: {"enabled": True, "cooldown_sec": 50, "api_event_type": 11,
+            YT_HEAD_CRUSH_EVENT: {"enabled": True, "cooldown_sec": 5, "api_event_type": 11,
                                   "blur_face": True, "blur_plate": True},
             YT_ZONE_PERSON_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": 10,
                                    "blur_face": True, "blur_plate": True},
@@ -7645,7 +7645,7 @@ class _YTDetectorBase(BaseEventDetector):
 class YTHeadCrushDetector(_YTDetectorBase):
     """하락 예측 지점이 적재영역을 벗어난 상태가 deviation_hold_sec 이상이면 알람합니다."""
     gui_name = "YT HEAD CRUSH"
-    alarm_once_per_object = False   # 목숨과 연결: 같은 컨테이너라도 위험이 이어지면 쿨다운(50초)마다 다시 알람
+    alarm_once_per_object = False   # 목숨과 연결: 같은 컨테이너라도 위험이 이어지면 쿨다운(5초)마다 다시 알람
 
     def process(self, tracks, track_map, frame, fid, **kwargs):
         snapshot = kwargs.get('yt_snapshot') or {}
