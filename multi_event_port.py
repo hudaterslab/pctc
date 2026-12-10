@@ -6292,14 +6292,13 @@ class YTGridZones:
         return None if ln is None else (ln["landing"].get("40") or next(iter(ln["landing"].values())))
 
     def _lane_land_size(self, lane_id, size):
-        """그 차선에서 배운 착지 상자(크기별, 없는 차선이면 None). 크기를 모르면 40ft.
-        shortcut: 배운 "20"이 없으면 40ft 상자 가운데에 긴 변 절반(226 실측 20ft 220 대 40ft 439px), 그 카메라 20ft를 배우면 그 값을 씀."""
+        """그 차선에서 배운 착지 상자(없는 차선이면 None). 40ft·트윈·크기 모름은 배운 40ft 상자, 20ft(스프레더 20 길이)는 40ft 상자
+        가운데에 긴 변 절반(226 실측 20ft 220 대 40ft 439px, 가운데 같음). 배운 "20" 상자는 안 씀: 지도 학습이 컨테이너 종류로 크기를
+        나눠, 트윈(40 길이 스프레더로 20ft 둘)에서 보인 한쪽 끝 20ft가 "20"이 됨(12/10 216·236 오전 48번, 가운데가 110px 비켜 있음)."""
         ln = next((x for x in self.vision.lanes if x["id"] == lane_id), None)
         if ln is None or not ln.get("landing"):
             return None
         land = ln["landing"]
-        if str(size) in land:
-            return list(land[str(size)])
         box = list(land.get("40") or next(iter(land.values())))
         if str(size) != "20" or "40" not in land:
             return box
