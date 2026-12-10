@@ -442,7 +442,8 @@ def load_system_config():
         "model_confidences": {
             "FACE": {"face": 0.35},
             "PLATE": {"plate": 0.1},
-            "TOPDOWN": {name: 0.25 for name in TOPDOWN_CLASS_NAMES if name not in TOPDOWN_NEGATIVE},
+            # PERSON 0.5: 12/10 사용자 결정(오탐). 13클래스 모델로 12/10 탑 4대를 보니 0.25~0.5 사람 상자의 35~40%가 실제 작업자라 놓침이 는다.
+            "TOPDOWN": {**{name: 0.25 for name in TOPDOWN_CLASS_NAMES if name not in TOPDOWN_NEGATIVE}, "PERSON": 0.5},
             # 차량은 안전모 판정에서 운전석 안 사람을 빼는 데만 씁니다(11/29 PL64: 220 YT·트럭 점수 0.36~0.61).
             "HANJIN_V2": {"person": 0.5, "signalman": 0.5, "normalvehicle": 0.3, "trunklinetruck": 0.3},
             # 머리 크롭에서 점수 중앙값이 0.83이라 hai 값 0.85면 절반이 빠지고, 0.25면 모자 쓴 사람(0.28)이 들어옵니다(11/28 PL64 시험).
