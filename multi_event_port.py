@@ -5245,7 +5245,7 @@ YT_DEFAULT_CONFIG = {
     # 격자 끝에 걸리면 격자 안으로 밀어 크기를 지킴. 비우면(None·[]) 예전처럼 헤드를 driver_zone_ratio·len_ratio로 키운 칸(위 trim 적용)
     "grid_driver_cells": [5, 5],
     # 헤드가 화면 밖에 있는 정차 YT(헤드 못 봄, 샤시 끝이 화면 위·아래 끝에서 헤드 길이 안): 그 화면 끝에 [열, 행] 칸(12/10 사용자 "폭 5 길이 3").
-    # 비우면 끔
+    # 다른 하차 칸처럼 HDS 위험구역이 켜진 동안, 샤시가 작업 칸에 걸린 YT만(12/10 21시 사용자). 비우면 끔
     "grid_driver_edge_cells": [5, 3],
     # 격자 구역(작업+옆 위험구역·운전자 하차·차 진행 차로)은 사람 상자 전체가 들어와야 안으로 봄(12/10 사용자 "사람 객체가
     # 다 들어왔을 때", 이어서 "전부 완전 진입"). False면 예전처럼 조금만 겹쳐도 안. 격자가 아닌 구역(PLC·스프레더 방식)은 늘 조금만 겹쳐도 안.
@@ -5475,11 +5475,6 @@ def yt_unit_head(u):
     """운전자 하차 구역 기준 헤드: 마지막으로 검출된 헤드(head_last), 없으면 정차 때 기억한 자리(head_box).
     감시 중에는 다시 세는 기준 미만으로 움직여도 기억 자리를 안 고쳐서(헤드압착·정차 판단용), 하차 구역은 최신 헤드를 따라갑니다(12/10 사용자)."""
     return u.get("head_last") or u["head_box"]
-
-
-def yt_stopped_heads(units):
-    """정차한 YT(감시 중 = 같은 자리에 정차 기준 넘게 섬)이고 헤드를 본 것의 헤드 상자(snapshot units, 운전자 하차 구역용)."""
-    return [yt_unit_head(u) for u in units if u["armed"] and u["chassis_source"] != "chassis_only"]
 
 
 def _yt_event_object(label, box, score, raw_tid, class_id):
@@ -6552,20 +6547,16 @@ class YTGridZones:
                 out.append((cc[0], cc[1], rr[0], rr[1]))
         return out
 
-    def add_stopped_heads(self, heads):
-        """정차한 YT(감시 중, 헤드를 봄)의 헤드는 위험구역·컨테이너와 관계없이 바로 운전자 하차 칸을 켭니다(12/10 사용자)."""
-        if not self.view or not heads:
-            return
-        drv = list(dict.fromkeys(list(self.view["DRV"]) + self._driver_cells(heads)))   # 같은 칸은 한 번만
-        self.view["DRV"], self.view["DRV_SRC"] = drv, self.view.get("DRV_SRC") or "stopped"
-
     def add_edge_drivers(self, units):
         """헤드가 화면 밖에 있는 정차 YT(12/10 사용자 "안 보일 때는 폭 5 길이 3으로 헤드가 화면 밖으로 나간 위치로"): 감시 중이고 헤드를
         본 적 없으며(chassis_only) 샤시 한쪽 끝이 화면 위·아래 끝에서 헤드 길이 안이면, 그 화면 끝에 grid_driver_edge_cells [열, 행] 칸.
-        열은 샤시 가운데 칸 기준(격자 안으로 밀어 크기 유지), 행은 그 끝에서부터. 두 끝이 다 닿으면 진행 방향 앞쪽 끝, 방향을 모르면 안 만듦."""
+        열은 샤시 가운데 칸 기준(격자 안으로 밀어 크기 유지), 행은 그 끝에서부터. 두 끝이 다 닿으면 진행 방향 앞쪽 끝, 방향을 모르면 안 만듦.
+        다른 하차 칸처럼 HDS 위험구역이 켜진 동안, 샤시가 작업 칸(D)에 걸린 YT만(12/10 21시 사용자 "HDS 위험구역 감지 때 켜지는 걸로")."""
         size = self.cfg.get("grid_driver_edge_cells") or None
-        if not self.view or not size or self.W is None:
+        if not self.view or not size or self.W is None or not (self.view.get("hds_on") and self.view.get("D")):
             return
+        q = self.quad(*self.view["D"])
+        work = [min(x for x, _ in q), min(y for _, y in q), max(x for x, _ in q), max(y for _, y in q)]
         nc, nr = min(int(size[0]), self.ncols), min(int(size[1]), self.rows)
         hl = float(self.cfg.get("head_len_px", 75.0)) * self.sy
         add = []
@@ -6573,6 +6564,8 @@ class YTGridZones:
             if not u["armed"] or u["chassis_source"] != "chassis_only":
                 continue
             cb = u["chassis_box"]
+            if _yt_intersection(cb, work) <= 0:
+                continue   # 작업 칸에 안 걸린 YT(옆 차선에 선 것)
             top, bottom = cb[1] <= hl, cb[3] >= self.H - hl
             if top and bottom:
                 d = self.lane_dir()
@@ -6796,10 +6789,9 @@ class YTGridZones:
         if v["hds_on"] and v["D"]:
             out.append(({"uid": None, "cycle": drop.get("carry", 0), "chassis_box": box, "plc": None, "grid": "work"},
                         self.quad(*v["D"])))
-        for rng in v["DRV"]:   # HDS 켬 동안의 하차 칸 + 정차한 YT 하차 칸(add_stopped_heads, HDS와 관계없음)
-            q = self.quad(*rng)   # HDS가 꺼져 F가 없으면 칸 자리를 기준 상자로(사람과 가장 가까운 구역 고를 때 씀)
-            out.append(({"uid": None, "cycle": drop.get("carry", 0), "chassis_box": box or [q[0][0], q[0][1], q[2][0], q[2][1]],
-                         "plc": None, "hds_kind": "driver", "grid": "driver"}, q))
+            for rng in v["DRV"]:   # 운전자 하차 칸도 HDS 켬 동안만(12/10 21시 사용자, 19:59 "정차하면 바로"를 되돌림)
+                out.append(({"uid": None, "cycle": drop.get("carry", 0), "chassis_box": box, "plc": None, "hds_kind": "driver",
+                             "grid": "driver"}, self.quad(*rng)))
         for tid, rng in v["T"].items():
             q = self.quad(*rng)
             out.append(({"uid": f"T{tid}", "cycle": 0, "chassis_box": [q[0][0], q[0][1], q[2][0], q[2][1]], "plc": None,
@@ -7107,7 +7099,6 @@ class YTDischargeMonitor:
                     heads = [yt_unit_head(u) for u in self.snapshot["units"] if F is not None and u["armed"]
                              and u["chassis_source"] != "chassis_only" and _yt_intersection(u["chassis_box"], F) > 0]
                     self.grid.update_plc(t, drop, heads, frame_size)
-                self.grid.add_stopped_heads(yt_stopped_heads(self.snapshot["units"]))
                 self.grid.add_edge_drivers(self.snapshot["units"])
                 self.snapshot["grid"] = dict(self.grid.view or {}, lines=self._grid_lines())
                 self.snapshot["grid_zones"] = self.grid.zones(drop)
@@ -7883,23 +7874,16 @@ class YTZonePersonDetector(_YTDetectorBase):
         PLC 낙하 위치 방식이면 낙하 바닥면 F가 샤시에 걸린 YT만(옆 차선에 세워 둔 YT 빼기), 아니면 위험구역이 켜진 YT만 봅니다.
         shortcut: 진행 방향을 따지지 않아 조수석 쪽 사람도 하차로 봅니다(11/30 사용자 결정). x축이라 세로 차선 카메라용입니다."""
         ratio = float(self.config["driver_zone_ratio"])
-        if ratio <= 0:
+        if ratio <= 0 or not zones:
             return []
         drop = snapshot.get("drop")
-        units = []
-        if not zones:
-            pass   # 위험구역이 꺼져 있으면 정차한 YT만(아래)
-        elif drop is not None and drop.get("vision") is not None:
+        if drop is not None and drop.get("vision") is not None:
             # 영상 크레인 상태: 감시 켠 YT 대신 상태가 기억한 그 차선 헤드
             units = [{"uid": None, "cycle": drop["carry"], "chassis_box": drop["box"], "head_box": hb,
                       "chassis_source": "detected", "plc": None} for hb in drop.get("driver_heads") or []]
         else:
             units = [u for u in snapshot.get("units", []) if u["armed"] and _yt_intersection(u["chassis_box"], drop["box"]) > 0] \
                 if drop is not None else [u for u, _ in zones]
-        # 정차한 YT(감시 중, 헤드를 봄)는 위험구역·컨테이너와 관계없이 바로(12/10 사용자). 위에서 이미 고른 YT는 한 번만
-        seen = {u.get("uid") for u in units if u.get("uid") is not None}
-        units += [u for u in snapshot.get("units", []) if u["armed"] and u["chassis_source"] != "chassis_only"
-                  and u["uid"] not in seen]
         out = []
         for unit in units:
             if unit["chassis_source"] == "chassis_only":
