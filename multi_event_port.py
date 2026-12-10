@@ -227,7 +227,9 @@ def load_system_config():
         # 새 관제 receiver API. receiver.enabled를 켜고 crane_id, cctv_ids를 넣어야 전송합니다.
         "crane_id": "",
         "cctv_server_id": "1",
-        "receiver": {"enabled": False, "cctv_ids": [], "base_url": RECEIVER_DEFAULT_URL},
+        # image_max_width: 관제로 보내는 이벤트 사진 가로 상한(px). 넘으면 비율대로 줄이고 상자 좌표·크기도 맞춰 보냅니다(YT 1280 → 640,
+        #   12/10 사용자 "YT 카메라도 640*360으로"). 단말에 남기는 원본 증거 사진은 그대로. 0이면 줄이지 않음
+        "receiver": {"enabled": False, "cctv_ids": [], "base_url": RECEIVER_DEFAULT_URL, "image_max_width": 640},
         "health_check": {"interval_sec": 60, "verify_tls": True},
         # timeout_sec(사진·영상·ROI 사진 전송): 모두 60초(12/08 사용자). 업로드가 느린 현장(4호기 11/27, 1080p 한 장 12~15초)에서
         #   ROI 사진 20초가 잘리는 일이 있었습니다(1-2 12/08).
@@ -2142,6 +2144,7 @@ def _save_and_send_task(img, img_path, api_img, api_img_path, api_params):
         if not ok:
             return
     rect = api_params.get('rect')
+    warped = None
     if rect is not None:
         # 보정 사진(가린 사진을 보정): 증거 사진 보정본과, 보정 좌표로 상자를 다시 그린 관제 사진 보정본. 실패하면 원본만.
         try:
@@ -2161,7 +2164,29 @@ def _save_and_send_task(img, img_path, api_img, api_img_path, api_params):
     elif rect is not None:
         logger.info(f"[RECTIFY] send false(1단계)라 관제에는 원본을 보냅니다. 보냈다면: 사진 {rect_path(api_img_path)}, "
                     f"상자 {len(rect['bboxes'])}개, {rect['ref_w']}x{rect['ref_h']} event_id={event_id}")
+    sent_rect = rect is not None and rect["send"]
+    api_params = _fit_api_image(warped if sent_rect else img, api_img_path, api_params,
+                                rect["bbox"] if sent_rect else api_params.get('bbox'), rect["tid"] if sent_rect else api_params.get('tid'))
     submit_event_send(_send_event_image_task, api_img_path, api_params)
+
+
+def _fit_api_image(base, api_img_path, api_params, bbox, tid):
+    """관제로 보낼 사진이 가로 receiver.image_max_width(기본 640)보다 크면(YT 1280×720) 그 비율로 줄인 사진에 상자를 다시 그려
+    api_img_path에 덮어쓰고, 보내는 상자 좌표·사진 크기도 같은 비율로 줄인 api_params를 돌려줍니다. 작으면 그대로."""
+    max_w = int((SYS_CFG.get("receiver") or {}).get("image_max_width") or 0)
+    h, w = base.shape[:2]
+    if not max_w or w <= max_w:
+        return api_params
+    s = max_w / float(w)
+    size = (max_w, max(1, int(round(h * s))))
+    scale = lambda box: [int(round(float(v) * s)) for v in box]
+    bboxes = [dict(b, box=scale(b["box"])) for b in api_params['bboxes']]
+    small = cv2.resize(base, size, interpolation=cv2.INTER_AREA)
+    small = _draw_event_api_image(small, api_params['event_name'], scale(bbox) if bbox is not None else None, tid, bboxes)
+    if not _write_image_file(api_img_path, small, label="api_image_small", event_id=api_params['event_id']):
+        return api_params   # 못 줄이면 원본 크기로 보냄(앞에서 쓴 원본 사진·좌표 그대로)
+    logger.debug(f"[API IMAGE] 관제 사진 {w}x{h} → {size[0]}x{size[1]} event_id={api_params['event_id']}")
+    return dict(api_params, bboxes=bboxes, img_width=size[0], img_height=size[1])
 
 
 def _send_event_image_task(api_img_path, api_params):
@@ -2254,7 +2279,9 @@ def save_event_image_with_mark(frame, ip, event_type, bbox, tid, crane_id, cctv_
             'img_width': w,
             'img_height': h,
             'ocr_future': ocr_future,
-            'rect': None
+            'rect': None,
+            'bbox': [x1, y1, x2, y2],
+            'tid': tid,
         }
         if rectify:
             try:
