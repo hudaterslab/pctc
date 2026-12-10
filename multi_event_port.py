@@ -610,8 +610,19 @@ def detection_array(rows):
     return np.array(rows, dtype=float)
 
 
+def shrink_to_receiver_width(img):
+    """관제로 보낼 사진 가로가 receiver.image_max_width(기본 640)보다 크면(YT 1280×720) 비율대로 줄인 사진과 배율을,
+    아니면 (그 사진, 1.0)을 돌려줍니다. 0이면 줄이지 않습니다."""
+    max_w = int((SYS_CFG.get("receiver") or {}).get("image_max_width") or 0)
+    h, w = img.shape[:2]
+    if not max_w or w <= max_w:
+        return img, 1.0
+    s = max_w / float(w)
+    return cv2.resize(img, (max_w, max(1, int(round(h * s)))), interpolation=cv2.INTER_AREA), s
+
+
 def create_roi_snapshot(cam, frame):
-    """현재 카메라 프레임에 ROI와 설정된 이벤트 명만 그립니다."""
+    """현재 카메라 프레임에 ROI와 설정된 이벤트 명만 그립니다(줄인 사진에도 맞게 정규화 좌표로 그림)."""
     # 보정(rectify)을 켠 카메라도 ROI 사진(/roi/img)과 관제가 주는 roiSettings는 원본 화면 좌표로 둡니다(1·2단계 모두).
     # 관제가 보정 화면 좌표로 ROI를 그리게 되면 여기와 roiSettings 받는 곳에서 H_f(rectify_matrix)로 바꿔야 합니다.
     img = frame.copy()
@@ -622,7 +633,8 @@ def create_roi_snapshot(cam, frame):
         cv2.polylines(img, [np.array(poly, np.int32)], True, (0, 255, 255), 2)
 
     # 2. ROI Line 그리기(두 점이 선 하나)
-    for p1, p2 in zip(cam.roi_lines[0::2], cam.roi_lines[1::2]):
+    lines = denormalize_roi_points(cam.roi_lines_norm, img.shape[1], img.shape[0])
+    for p1, p2 in zip(lines[0::2], lines[1::2]):
         cv2.line(img, tuple(p1), tuple(p2), (0, 0, 255), 2)
 
     # 3. 설정된 이벤트 명 좌측 상단에 표시
@@ -2192,15 +2204,13 @@ def _save_and_send_task(img, img_path, api_img, api_img_path, api_params, api_ba
 def _fit_api_image(base, api_img_path, api_params, bbox, tid):
     """관제로 보낼 사진이 가로 receiver.image_max_width(기본 640)보다 크면(YT 1280×720) 그 비율로 줄인 사진에 상자를 다시 그려
     api_img_path에 덮어쓰고, 보내는 상자 좌표·사진 크기도 같은 비율로 줄인 api_params를 돌려줍니다. 작으면 그대로."""
-    max_w = int((SYS_CFG.get("receiver") or {}).get("image_max_width") or 0)
-    h, w = base.shape[:2]
-    if not max_w or w <= max_w:
+    small, s = shrink_to_receiver_width(base)
+    if s == 1.0:
         return api_params
-    s = max_w / float(w)
-    size = (max_w, max(1, int(round(h * s))))
+    h, w = base.shape[:2]
+    size = (small.shape[1], small.shape[0])
     scale = lambda box: [int(round(float(v) * s)) for v in box]
     bboxes = [dict(b, box=scale(b["box"])) for b in api_params['bboxes']]
-    small = cv2.resize(base, size, interpolation=cv2.INTER_AREA)
     small = _draw_event_api_image(small, api_params['event_name'], scale(bbox) if bbox is not None else None, tid, bboxes)
     if not _write_image_file(api_img_path, small, label="api_image_small", event_id=api_params['event_id']):
         return api_params   # 못 줄이면 원본 크기로 보냄(앞에서 쓴 원본 사진·좌표 그대로)
@@ -6355,11 +6365,7 @@ class YTGridZones:
         if F is not None and lane is not None and self.fh:
             Fm = [float(np.median([f[k] for _, f in self.fh])) for k in range(4)]
             land = self._lane_land(lane)
-            cc, rr = (self.cols_of(land) if land else None) or self.cols_of(Fm), self.rows_of(Fm)
-            if cc and rr:
-                sc, sr = int(cfg.get("grid_side_cols", 1)), int(cfg.get("grid_side_rows", 2))
-                W_ = (cc[0], cc[1], rr[0], rr[1])
-                D_ = (max(0, cc[0] - sc), min(self.ncols - 1, cc[1] + sc), max(0, rr[0] - sr), min(self.rows - 1, rr[1] + sr))
+            W_, D_ = self._work_cells((self.cols_of(land) if land else None) or self.cols_of(Fm), self.rows_of(Fm))
         T_ = self._traffic(t, objects, hang)
         drv, src = [], None
         self._head_mem(t)
@@ -6369,18 +6375,45 @@ class YTGridZones:
                 src = "head"
             elif self.head_mem is not None and t - self.head_mem[0] <= 180.0:
                 heads, src = [self.head_mem[1]], "head_seen"
-            for hb in heads:
-                hw, hl = hb[2] - hb[0], hb[3] - hb[1]
-                gw, gl = hw * float(cfg["driver_zone_ratio"]), hl * float(cfg["driver_zone_len_ratio"])
-                rect = [hb[0] - gw, hb[1] - gl, hb[2] + gw, hb[3] + gl]
-                cc, rr = self.cols_of(rect), self.rows_of(rect)
-                if cc and rr:
-                    drv.append((cc[0], cc[1], rr[0], rr[1]))
+            drv = self._driver_cells(heads)
         work = self.cols_of(self._lane_land()) if self.vision.lanes else None
         self.view = {"phase": self.phase, "state": state, "eff": eff, "op": self.op, "op_src": self.op_src, "lane": lane,
                      "head_on": head_on,
                      "hds_on": hds_on, "W": W_, "D": D_, "T": T_, "DRV": drv, "DRV_SRC": src if drv else None,
                      "F": F, "work_cols": work, "lane_dir": self.lane_dir(), "offset_px": round(self.offset, 1)}
+
+    def update_plc(self, t, drop, heads, frame_size):
+        """PLC 낙하 위치 방식(2-2 226, 12/10 사용자 "2번"): 켜는 시점은 PLC 창(open·hds_open) 그대로 두고 구역만 격자 칸으로 좁힙니다.
+        작업 칸 = PLC F가 걸친 열·행, 옆 위험구역 = ± grid_side_cols·grid_side_rows(영상 방식과 같음), 하차 = heads(감시 중이고
+        샤시가 F에 걸린, 헤드를 본 YT). 차 진행 차로(T)는 PLC 창이 닫혀도 구역이 생겨 범위가 넓어지므로 안 넣습니다."""
+        self._scale(frame_size)
+        F = drop.get("box")
+        W_, D_ = self._work_cells(self.cols_of(F), self.rows_of(F)) if F is not None else (None, None)
+        drv = self._driver_cells(heads) if drop["hds_open"] and D_ else []
+        self.view = {"phase": "plc", "state": "PLC", "eff": None, "op": None, "op_src": "plc", "lane": drop.get("lane"),
+                     "head_on": drop["open"], "hds_on": drop["hds_open"], "W": W_, "D": D_, "T": {}, "DRV": drv,
+                     "DRV_SRC": "head" if drv else None, "F": F, "work_cols": W_[:2] if W_ else None,
+                     "lane_dir": self.lane_dir(), "offset_px": round(self.offset, 1)}
+
+    def _work_cells(self, cc, rr):
+        """작업 칸 W(열 cc × 행 rr)와 옆 위험구역 D(± grid_side_cols 열, ± grid_side_rows 행). 칸을 못 정하면 (None, None)."""
+        if not (cc and rr):
+            return None, None
+        sc, sr = int(self.cfg.get("grid_side_cols", 1)), int(self.cfg.get("grid_side_rows", 2))
+        return ((cc[0], cc[1], rr[0], rr[1]),
+                (max(0, cc[0] - sc), min(self.ncols - 1, cc[1] + sc), max(0, rr[0] - sr), min(self.rows - 1, rr[1] + sr)))
+
+    def _driver_cells(self, heads):
+        """운전자 하차 칸: 헤드 상자를 옆으로 헤드 폭 × driver_zone_ratio, 앞뒤로 헤드 길이 × driver_zone_len_ratio 키워 칸으로."""
+        out = []
+        for hb in heads:
+            hw, hl = hb[2] - hb[0], hb[3] - hb[1]
+            gw, gl = hw * float(self.cfg["driver_zone_ratio"]), hl * float(self.cfg["driver_zone_len_ratio"])
+            rect = [hb[0] - gw, hb[1] - gl, hb[2] + gw, hb[3] + gl]
+            cc, rr = self.cols_of(rect), self.rows_of(rect)
+            if cc and rr:
+                out.append((cc[0], cc[1], rr[0], rr[1]))
+        return out
 
     def _grab_op(self, grab, ratio):
         """짐 상태로 작업 종류를 정함: 짐 집은 스프레더가 다가오면 양하, 빈 스프레더가 오고 착지 자리에 컨테이너가 서 있으면(앞 3초의
@@ -6780,11 +6813,18 @@ class YTDischargeMonitor:
             self._log_plc(target)
             self.snapshot = {"timestamp": t, "units": [unit.view(t, cfg) for unit in self.units], "drop": drop,
                              "lane_dir": self.lane_dir}
-            if self.grid is not None and drop is not None and drop.get("vision") is not None:
+            if self.grid is not None and drop is not None and frame_size:
+                if drop.get("vision") is None:
+                    # PLC 낙하 위치 방식(2-2 226): 켜는 시점은 PLC, 위험구역은 격자 칸(12/10 사용자 "2번"). 하차 헤드는 driver_zones와
+                    # 같은 기준(감시 중, 샤시가 F에 걸림, 헤드를 본 YT)
+                    F = drop.get("box")
+                    heads = [u["head_box"] for u in self.snapshot["units"] if F is not None and u["armed"]
+                             and u["chassis_source"] != "chassis_only" and _yt_intersection(u["chassis_box"], F) > 0]
+                    self.grid.update_plc(t, drop, heads, frame_size)
                 self.snapshot["grid"] = dict(self.grid.view or {}, lines=self._grid_lines())
                 self.snapshot["grid_zones"] = self.grid.zones(drop)
             elif self.grid is not None and frame_size:
-                # PLC 방식(2-2 226) 등 영상 상태를 안 쓰는 프레임도 격자 선은 그림(12/10 사용자). 판정·작업 칸은 영상 방식에서만
+                # 낙하 창 정보가 없는 프레임(PLC·영상 상태 없음)도 격자 선은 그림(12/10 사용자)
                 self.grid._scale(frame_size)
                 self.snapshot["grid"] = {"lines": self._grid_lines()}
             return self.snapshot
@@ -11720,7 +11760,8 @@ def main():
                                                       topdown_privacy_tracks(t_topdown)])
                     blurred_snap, _ = c.apply_privacy_blur(fr.copy(), snapshot_tracks, blur_face=True, blur_plate=True)
                     c._ensure_roi(blurred_snap)
-                    snap_img = create_roi_snapshot(c, blurred_snap)
+                    # 이벤트 사진과 같이 가로 image_max_width로 줄여 보냄(ROI는 정규화 좌표라 관제 쪽은 그대로 맞음)
+                    snap_img = create_roi_snapshot(c, shrink_to_receiver_width(blurred_snap)[0])
                     h, w = snap_img.shape[:2]
                     roi_info = {"roi_poly_norm": control_roi_poly_norm(c.conf), "roi_lines_norm": c.roi_lines_norm}
 
