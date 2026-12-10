@@ -5208,6 +5208,9 @@ YT_DEFAULT_CONFIG = {
     "vision_map": None,
     "vision_lost_sec": 1.5,
     "vision_min_ioa": 0.6,
+    # 고정물(vision_map.fixed)을 거의 품은 스프레더 상자에서 고정물 쪽을 잘라 낸 뒤 남은 폭이 이보다 좁으면 스프레더로 안 봄(px, 1280 화면).
+    # 12/10 236: 크레인 구조물만 잡힌 상자를 자르면 55~63px 띠가 남아 "높이 뜬 스프레더"로 보고 위험구역을 켰음. 구조물에 걸친 진짜 스프레더는 122px 남음
+    "vision_fixed_min_width": 80,
     "vision_head_score": 0.5,
     "vision_min_shift": 0.1,
     # 영상 크레인 상태의 HDS 위험구역 폭(사람 진입 설정): 작업 차선(YT가 선 차선) 전체 + 좌우로 이 차선 수만큼(12/09 사용자: 작업 차선과
@@ -5991,10 +5994,13 @@ class VisionCraneState:
         self.grab_model = False
         self.grab_at = self.empty_at = None   # 마지막으로 짐 집은 / 빈 스프레더를 고른 시각
         self.grab_size = None                 # 짐 크기("20"/"40")
+        self.cut_logged = None                # 고정물 잘라 낸 띠를 버린 로그를 마지막으로 남긴 시각(1분에 한 줄)
 
     def _clean(self, box):
-        """고정물과 0.5 넘게 겹치면 버리고, 고정물을 거의 품은 상자(합쳐짐, 236)는 고정물 쪽을 잘라 냅니다(지도 학습과 같음)."""
+        """고정물과 0.5 넘게 겹치면 버리고, 고정물을 거의 품은 상자(합쳐짐, 236)는 고정물 쪽을 잘라 냅니다(지도 학습과 같음).
+        잘라 낸 뒤 남은 폭이 vision_fixed_min_width보다 좁으면 구조물만 잡힌 것으로 보고 버립니다(12/10 236)."""
         b = list(box)
+        min_w = float(self.cfg.get("vision_fixed_min_width", 80) or 20)
         for q in self.fixed:
             if calculate_iou(b, q) >= 0.5:
                 return None
@@ -6003,7 +6009,12 @@ class VisionCraneState:
                     b[2] = q[0]
                 else:
                     b[0] = q[2]
-                if b[2] - b[0] < 20:
+                if b[2] - b[0] < min_w:
+                    now = time.time()
+                    if self.cut_logged is None or now - self.cut_logged >= 60.0:
+                        self.cut_logged = now
+                        logger.info(f"[YT] vision {self.name} 고정물 잘라 낸 띠 {b[2] - b[0]:.0f}px < {min_w:g} → 스프레더로 안 봄 "
+                                    f"(상자 {[round(v) for v in box]}, 고정물 {list(q)}, 1분에 한 번만 남김)")
                     return None
         return b
 
