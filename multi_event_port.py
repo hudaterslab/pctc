@@ -5210,6 +5210,12 @@ YT_DEFAULT_CONFIG = {
     "vision_min_ioa": 0.6,
     "vision_head_score": 0.5,
     "vision_min_shift": 0.1,
+    # 헤드를 못 본 YT(12/10 사용자, 3호기 236은 12/09 착지 42번 모두 헤드 못 봄): vision_nohead_chassis를 켜면 그 차선에 선 온 샤시
+    # (길이가 40ft 착지 상자 × vision_nohead_full_ratio 이상)의 헤드 쪽 끝(lane_dir: -1 화면 위·왼쪽, 1 아래·오른쪽)보다 F가
+    # vision_min_shift × L0 넘게 나가면 셈. 반 길이 물체(20ft·반 샤시)를 기준으로 쓰면 정상 작업에서 약 210px 넘쳐 보여 뺌
+    # (12/09 재생: 216 41사이클 중 14:27:35 위험 장면 하나만, 236 42사이클 0). 헤드 방향이 작업마다 바뀌는 카메라(226·246)는 끔.
+    "vision_nohead_chassis": False,
+    "vision_nohead_full_ratio": 0.8,
     # YT 통과(12/10 사용자, YTDischargeMonitor._pass_chassis): 헤드압착 창이 열려 F가 있을 때 그 아래를 지나가는 YT(헤드·빈·반 샤시)가
     # pass_chassis_hold_sec 넘게 보이면 헤드압착. 지나감 = 앞뒤 끝이 같은 쪽으로 1초에 F 길이 × pass_chassis_min_speed 넘게 움직임.
     # 착지 자리 아래 섰던 것(짐 받는 YT·짐 받고 떠나는 YT)은 뺍니다. hold 0이면 끔.
@@ -6173,20 +6179,30 @@ class VisionCraneState:
             # 기준 자리 R: 그 차선에 선 샤시·컨테이너, 없으면 배운 착지 상자. 예상 착지 자리 F가 R보다 헤드 쪽으로 착지 길이 ×
             # vision_min_shift 넘게 나가고 헤드와 vision_min_ioa 넘게 겹칠 때만 셈. 겹침만 보면 원근으로 샤시 끝에 걸쳐 잡힌 헤드가
             # 정상 하역에서도 F 안에 들어감(12/09 236 09:03 샤시 위 끝 헤드 상자 겹침 0.98, 216 차선 아래 헤드 0.4).
+            # 헤드를 못 보면(vision_nohead_chassis): 그 차선에 선 온 샤시(반 길이 물체 제외)의 헤드 쪽 끝(lane_dir)으로 나간 거리만 봄.
             head = self._standing(self.heads, ln["id"], t)
-            base = self._standing(self.bases, ln["id"], t) or (ln["landing"].get(self.size) or chassis)
+            standing = self._standing(self.bases, ln["id"], t)
+            base = standing or (ln["landing"].get(self.size) or chassis)
             driver = [head] if head is not None else []
             shift, ioa = 0.0, 0.0
+            a = 1 if axis == "y" else 0
+            L0 = float(ln["L0"].get(self.size) or next(iter(ln["L0"].values())))
             if head is not None:
-                a = 1 if axis == "y" else 0
                 shift = (base[a] - f[a]) if _yt_center(head)[a] < _yt_center(base)[a] else (f[a + 2] - base[a + 2])
                 ioa = _yt_intersection(head, f) / max(_yt_box_area(head), 1e-6)
-            L0 = float(ln["L0"].get(self.size) or next(iter(ln["L0"].values())))
-            if (self.state in self.HIT_COUNT and ioa >= float(cfg["vision_min_ioa"])
+                head_ok = ioa >= float(cfg["vision_min_ioa"])
+            else:
+                side = int(cfg.get("lane_dir") or 0)
+                head_ok = (bool(cfg.get("vision_nohead_chassis")) and side != 0 and standing is not None and f is not None
+                           and standing[a + 2] - standing[a] >= float(cfg["vision_nohead_full_ratio"]) * length)
+                if head_ok:
+                    shift = (standing[a] - f[a]) if side < 0 else (f[a + 2] - standing[a + 2])
+            if (self.state in self.HIT_COUNT and head_ok
                     and shift >= float(cfg["vision_min_shift"]) * L0):
                 self.hit_since = self.hit_since if self.hit_since is not None else t
                 hit = {"sec": t - self.hit_since, "box": list(f), "head_box": head, "ioa": round(ioa, 3),
-                       "shift_px": round(shift, 1), "base_box": [round(v, 1) for v in base], "reason": "head_under_load"}
+                       "shift_px": round(shift, 1), "base_box": [round(v, 1) for v in base],
+                       "reason": "head_under_load" if head is not None else "head_unseen_chassis"}
             else:
                 self.hit_since = None
         else:
@@ -7539,8 +7555,9 @@ class YTHeadCrushDetector(_YTDetectorBase):
         vhit = (drop or {}).get("vision_hit")
         if vhit is not None and vhit["sec"] >= drop["hold_sec"]:
             # 영상 크레인 상태(VisionCraneState): 내려오는 짐의 예상 착지 자리에 그 차선 헤드가 hold_sec 넘게 들어감
-            head_id = TOPDOWN_CLASS_NAMES.index("YT_HEADER")
-            alarm = _yt_event_object("YT_HEADER", vhit["head_box"], 1.0, 0, head_id)
+            # 헤드를 못 보고 샤시로 센 경우(head_unseen_chassis)는 그 샤시가 알람 물체
+            label, obj = ("YT_HEADER", vhit["head_box"]) if vhit["head_box"] is not None else ("YT_CHASSIS_EMPTY", vhit["base_box"])
+            alarm = _yt_event_object(label, obj, 1.0, 0, TOPDOWN_CLASS_NAMES.index(label))
             vs = drop["vision"]
             triggered.append({
                 'tid': alarm['tid'], 'bbox': [float(v) for v in vhit["box"]],
