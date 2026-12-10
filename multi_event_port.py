@@ -95,9 +95,18 @@ PERSON_TOPDOWN_EVENTS = (*YT_EVENTS, *HANJIN_PERSON_EVENTS)
 # topdown.dxnn 모델 키(system_config.json models 등의 키)입니다. 이 모델을 쓰는 이벤트(YT)는 모두
 # 엔진 하나와 추적기 하나(Camera.trk_topdown)를 같이 씁니다. 사람·차량도 9클래스 topdown이 찾습니다.
 TOPDOWN_MODEL = "TOPDOWN"
-# topdown.dxnn 클래스(최종 구성 9클래스, 1280x736). 트위스트락은 cone.dxnn이 찾습니다.
+# topdown.dxnn 클래스(1280x736). 0~8은 9클래스 모델과 같고, 13클래스 모델(12/10 train_v1)은 9~12를 더 냅니다.
+# 9클래스 모델도 이 이름표로 그대로 돕니다(9~12를 안 낼 뿐). 트위스트락은 cone.dxnn이 찾습니다.
 TOPDOWN_CLASS_NAMES = ("YT_HEADER", "CONTAINER_40FT", "CONTAINER_20FT", "YT_CHASSIS_EMPTY", "YT_CHASSIS_HALF",
-                       "TANK_20FT", "SPREADER", "PERSON", "VEHICLE")
+                       "TANK_20FT", "SPREADER", "PERSON", "VEHICLE",
+                       "GRAB_SPREADER_20FT", "GRAB_SPREADER_40FT", "FLOOR_CONE_GROUP", "GRAB_SPREADER_TWIN")
+# 컨테이너를 집은 스프레더(13클래스): 이름 → 짐 크기(vision_map 착지 키). 트윈(20ft 둘)은 40ft 자리. 상자는 스프레더 상자 그대로.
+TOPDOWN_GRAB = {"GRAB_SPREADER_20FT": "20", "GRAB_SPREADER_40FT": "40", "GRAB_SPREADER_TWIN": "40"}
+# 바닥 콘 무더기는 사람 오검출을 막는 네거티브 클래스(12/10 사용자): 점수 기준에 안 넣어 추론에서 버립니다.
+TOPDOWN_NEGATIVE = ("FLOOR_CONE_GROUP",)
+# 올린 topdown이 13클래스이고 짐 집은 스프레더 점수 기준이 있으면 True(check_topdown_class_count가 정함): 영상 크레인 상태가
+# 첫 사이클부터 빈 SPREADER를 빈 스프레더로 봅니다. 9클래스면 False(짐 집은 스프레더를 한 번 보기 전까지 짐 상태 모름).
+TOPDOWN_HAS_GRAB = False
 # hanjin_cctv_v2.dxnn(한진 CCTV 사람 모델, 옆·비스듬한 시점, 8클래스) 모델 키. 해측 추락 방지 사람 검출의 기본입니다
 # (event_config.seaside_person.person_model). 해측만 켠 카메라는 topdown 자리(엔진 결과·추적기 trk_topdown)에 이 모델을
 # 돌리고, 사람 2종(person·signalman)을 topdown PERSON 번호로 바꿔 넣습니다(hanjin_persons_as_topdown). lowerbody는 쓰지 않습니다(11/26 결정).
@@ -125,14 +134,24 @@ TOPDOWN_PRIVACY_CLASS = {TOPDOWN_CLASS_NAMES.index(name): main_id for name, main
 
 
 def check_topdown_class_count(count):
-    """올린 topdown.dxnn의 클래스 수가 이름표(TOPDOWN_CLASS_NAMES, 9클래스)와 같은지 봅니다. 다르면 클래스 번호가
-    어긋나 YT·사진 블러가 엉뚱한 물체를 보므로 경고합니다(이름표는 그대로)."""
+    """올린 topdown.dxnn의 클래스 수가 이름표(TOPDOWN_CLASS_NAMES)의 9클래스·13클래스 구성과 맞는지 봅니다. 다르면 클래스
+    번호가 어긋나 YT·사진 블러가 엉뚱한 물체를 보므로 경고합니다(이름표는 그대로). 13클래스인데 짐 집은 스프레더 점수 기준이
+    없으면 그 클래스를 버리게 되므로(model_confidences는 파일에 적힌 클래스만 씀) 알려 줍니다."""
+    global TOPDOWN_HAS_GRAB
     names = TOPDOWN_CLASS_NAMES
-    if count != len(names):
-        logger.warning(f"[MODEL] topdown.dxnn 클래스 수({count})가 이름표({len(names)}클래스)와 달라 클래스 번호가 "
-                       f"맞지 않습니다. 9클래스 topdown을 쓰세요.")
-    else:
-        logger.info(f"[MODEL] topdown 클래스 {count}개: {', '.join(names)}")
+    TOPDOWN_HAS_GRAB = False
+    if count not in (9, len(names)):
+        logger.warning(f"[MODEL] topdown.dxnn 클래스 수({count})가 이름표(9 또는 {len(names)}클래스)와 달라 클래스 번호가 "
+                       f"맞지 않습니다. 9클래스나 13클래스 topdown을 쓰세요.")
+        return
+    logger.info(f"[MODEL] topdown 클래스 {count}개: {', '.join(names[:count])}")
+    if count == len(names):
+        table = {str(k).lower() for k in (SYS_CFG["model_confidences"].get(TOPDOWN_MODEL) or {})}
+        miss = [n for n in TOPDOWN_GRAB if n.lower() not in table]
+        if miss:
+            logger.warning(f"[MODEL] 13클래스 topdown인데 model_confidences.TOPDOWN에 {', '.join(miss)}가 없어 짐 집은 "
+                           f"스프레더를 버립니다. 영상 크레인 상태가 짐 상태를 쓰려면 넣으세요(SPREADER와 같은 값).")
+        TOPDOWN_HAS_GRAB = not miss
 
 
 # side.dxnn(콘 카메라 화면) 클래스. 콘 NG 컨테이너(0·1), NG 사진 사람(3)을 씁니다.
@@ -423,7 +442,7 @@ def load_system_config():
         "model_confidences": {
             "FACE": {"face": 0.35},
             "PLATE": {"plate": 0.1},
-            "TOPDOWN": {name: 0.25 for name in TOPDOWN_CLASS_NAMES},
+            "TOPDOWN": {name: 0.25 for name in TOPDOWN_CLASS_NAMES if name not in TOPDOWN_NEGATIVE},
             # 차량은 안전모 판정에서 운전석 안 사람을 빼는 데만 씁니다(11/29 PL64: 220 YT·트럭 점수 0.36~0.61).
             "HANJIN_V2": {"person": 0.5, "signalman": 0.5, "normalvehicle": 0.3, "trunklinetruck": 0.3},
             # 머리 크롭에서 점수 중앙값이 0.83이라 hai 값 0.85면 절반이 빠지고, 0.25면 모자 쓴 사람(0.28)이 들어옵니다(11/28 PL64 시험).
@@ -5904,6 +5923,12 @@ class _YTUnit:
         }
 
 
+def yt_spreader_names(cfg):
+    """스프레더로 볼 topdown 클래스: 설정 spreader_classes + 짐 집은 스프레더(TOPDOWN_GRAB, 13클래스). 단말 설정 파일에 옛 기본값
+    ["SPREADER"]가 남아 있어도 짐 집은 스프레더를 스프레더로 봅니다."""
+    return set(cfg["spreader_classes"]) | set(TOPDOWN_GRAB)
+
+
 class VisionCraneState:
     """영상 크레인 상태(12/09 사용자 설계, 카메라 설정 yt_vision_state + vision_map): PLC 없이 스프레더 상자만으로 CraneState와 같은
     이름의 상태를 정하고, PLC 낙하 위치 방식(_plc_drop)과 같은 모양의 drop(open·box·hds_open·hds_zone…)을 냅니다. 그래서 HDS·화면은
@@ -5936,6 +5961,11 @@ class VisionCraneState:
         self.bases = {}       # 차선 id → 같은 꼴: 그 차선에 선 샤시·컨테이너(헤드압착 기준 자리)
         self.f_box = None
         self.carry = 0        # 위험구역·헤드압착 창이 열린 횟수(로그·HDS 기록의 cycle)
+        # 짐 상태(13클래스, 12/10): 짐 집은 스프레더(GRAB)를 한 번이라도 보면 그 카메라 모델이 짐 상태를 낸다고 보고(grab_model),
+        # 그 뒤로는 빈 SPREADER = 빈 스프레더. 9클래스 모델이면 grab_model이 안 켜져 지금 규칙 그대로입니다.
+        self.grab_model = False
+        self.grab_at = self.empty_at = None   # 마지막으로 짐 집은 / 빈 스프레더를 고른 시각
+        self.grab_size = None                 # 짐 크기("20"/"40")
 
     def _clean(self, box):
         """고정물과 0.5 넘게 겹치면 버리고, 고정물을 거의 품은 상자(합쳐짐, 236)는 고정물 쪽을 잘라 냅니다(지도 학습과 같음)."""
@@ -5988,10 +6018,14 @@ class VisionCraneState:
 
     def update(self, t, spreaders, containers, heads, frame_size, bases=()):
         cfg = self.cfg
-        cands = [(o.score, self._clean(o.box)) for o in spreaders]
+        cands = [(o.score, self._clean(o.box), o.name) for o in spreaders]
         cands = [c for c in cands if c[1] is not None]
         if cands:
-            box = max(cands, key=lambda c: c[0])[1]
+            _, box, name = max(cands, key=lambda c: c[0])
+            if name in TOPDOWN_GRAB:
+                self.grab_model, self.grab_at, self.grab_size = True, t, TOPDOWN_GRAB[name]
+            else:
+                self.empty_at = t
             w, h = box[2] - box[0], box[3] - box[1]
             self.hist.append((t, *_yt_center(box), max(w, h), max(w, h) / max(min(w, h), 1e-6), box))
             self.last_sp = t
@@ -6019,9 +6053,12 @@ class VisionCraneState:
             self._set(self.HIGH, t, " 세워 두는 자리")
             return self._drop(t, frame_size)
         best = None
+        grab = self.grab_state(t)
         for ln in self.lanes:
             d = ln["descent"]
             for size, L0 in ln["L0"].items():
+                if grab and self.grab_size in ln["L0"] and size != self.grab_size:
+                    continue   # 짐 크기를 알면 그 크기 착지 자리만(상자 모양으로 20/40 짐작하지 않음)
                 s = L / float(L0)
                 if not 0.85 <= s <= float(d.get("s_max", 1.6)) + 0.1:
                     continue
@@ -6037,7 +6074,7 @@ class VisionCraneState:
                 score = cross / L0 + 0.3 * along / L0 + abs(asp - a0) / a0
                 if cross <= tol and along <= 0.5 * L0 and (best is None or score < best[0]):
                     best = (score, ln, size, s, cx - ex, cy - ey)
-        if any(_yt_point_in_box(_yt_center(c.box), box) for c in containers):
+        if any(_yt_point_in_box(_yt_center(c.box), box) for c in containers) or grab:
             self.loaded_at = t
         loaded = self.loaded_at is not None and t - self.loaded_at <= 3.0
         if best is None:
@@ -6051,12 +6088,17 @@ class VisionCraneState:
         old = [x for x in self.hist if 1.5 <= t - x[0] <= 2.5]
         rate = ((L - float(np.median([x[3] for x in old]))) / float(ln["L0"][size]) / 2.0) if old else 0.0
         if self.state == self.LANDED and rate > 0.02:
-            stays = any(calculate_iou(c.box, land) >= 0.5 for c in containers)
-            self._set(self.AFTER_DISCHARGE if stays else self.LOAD_LIFT, t)
+            if grab is not None:   # 짐 상태를 알면 그대로: 짐 집은 채 올라감 = 선적, 빈 스프레더 = 양하 뒤
+                self._set(self.LOAD_LIFT if grab else self.AFTER_DISCHARGE, t, " 짐 상태로 가름")
+            else:
+                stays = any(calculate_iou(c.box, land) >= 0.5 for c in containers)
+                self._set(self.AFTER_DISCHARGE if stays else self.LOAD_LIFT, t)
         elif self.state in (self.LOAD_LIFT, self.AFTER_DISCHARGE) and s <= 1.3:
             # 착지 자리에서 올라가는 중: 1.3 넘거나 차선을 벗어날 때까지 유지. 올라가기 시작한 순간 컨테이너가 스프레더에 가려
-            # 선적으로 봤어도 3초 안에 착지 자리에 컨테이너가 보이면 하역 뒤로 고침(12/09 216 09:25)
-            if (self.state == self.LOAD_LIFT and t - (self.since or t) <= 3.0
+            # 선적으로 봤어도 3초 안에 착지 자리에 컨테이너가 보이면 하역 뒤로 고침(12/09 216 09:25). 짐 상태를 알면 그것을 따름
+            if grab is not None:
+                self._set(self.LOAD_LIFT if grab else self.AFTER_DISCHARGE, t, " 짐 상태로 가름")
+            elif (self.state == self.LOAD_LIFT and t - (self.since or t) <= 3.0
                     and any(calculate_iou(c.box, land) >= 0.4 or calculate_iou(c.box, self.f_box) >= 0.4 for c in containers)):
                 self._set(self.AFTER_DISCHARGE, t, " 착지 자리에 컨테이너가 남음")
         elif abs(s - 1.0) <= 0.08 and abs(rate) <= 0.015:
@@ -6072,6 +6114,17 @@ class VisionCraneState:
         if abs(s - 1.0) > 0.08:
             self.land_since = None
         return self._drop(t, frame_size)
+
+    def grab_state(self, t):
+        """짐 상태: True 짐 집은 스프레더, False 빈 스프레더, None 모름(9클래스 모델이거나 1초 안에 스프레더 종류를 못 봄).
+        둘 다 1초 안에 보였으면 더 나중에 본 쪽."""
+        if not (self.grab_model or TOPDOWN_HAS_GRAB):
+            return None
+        g = self.grab_at if self.grab_at is not None and t - self.grab_at <= 1.0 else None
+        e = self.empty_at if self.empty_at is not None and t - self.empty_at <= 1.0 else None
+        if g is None and e is None:
+            return None
+        return g is not None and (e is None or g >= e)
 
     def _drop(self, t, frame_size):
         cfg = self.cfg
@@ -6118,7 +6171,7 @@ class VisionCraneState:
                 "lane_box": chassis, "lane_axis": axis, "lane_px": None if ln is None else ln.get("lane_px"),
                 "lane_len": None if chassis is None else max(chassis[2] - chassis[0], chassis[3] - chassis[1]),
                 "vision": {"state": self.state, "s": None if self.s is None else round(self.s, 3), "lane": self.lane,
-                           "size": self.size, "since": self.since},
+                           "size": self.size, "since": self.since, "grab": self.grab_state(t)},
                 "vision_hit": hit, "driver_heads": driver}
 
 
@@ -6156,6 +6209,7 @@ class YTGridZones:
         self.W = self.H = None
         self.sx = self.sy = 1.0
         self.phase, self.op = "idle", None
+        self.op_src = None                     # 작업 종류를 정한 근거: "grab"(짐 집은 스프레더, 작업별 켜는 시점) / "guess"(지금 규칙)
         self.lane_since = self.lost = self.approach_t = None
         self.empty_t, self.pres = {}, {}       # 차선 id → 빈 샤시를 마지막으로 본 시각 / (t, 착지 자리에 선 컨테이너 있음) 3초
         self.trk = defaultdict(deque)          # 추적 번호 → (t, cx, cy, 상자) 2초
@@ -6217,7 +6271,7 @@ class YTGridZones:
         vs = drop.get("vision") or {}
         state, lane = vs.get("state") or "UNKNOWN", vs.get("lane")
         cont_names = set(cfg["container_classes"])
-        sps = [o.box for o in objects if o.name in cfg["spreader_classes"]]
+        sps = [o.box for o in objects if o.name in yt_spreader_names(cfg)]
         hang = lambda b: any(_yt_intersection(b, sp) / max(_yt_box_area(b), 1e-6) >= 0.3 for sp in sps)
         for ln in self.vision.lanes:
             land = ln["landing"].get("40") or next(iter(ln["landing"].values()))
@@ -6252,21 +6306,41 @@ class YTGridZones:
             self.approach_t = t
             self.op = "LOAD" if ratio >= 0.7 and (et is None or t - et > 5.0) else \
                 ("DISCHARGE" if et is not None and t - et <= 30.0 else "UNKNOWN")
-            self._set_phase("approach", t, f"스프레더가 작업 차선 {lane}에 잡힘(상태 {state}, 작업 {self.op})")
+            self.op_src = "guess"
+            self._grab_op(vs.get("grab"), ratio)
+            self._set_phase("approach", t, f"스프레더가 작업 차선 {lane}에 잡힘(상태 {state}, 작업 {self.op}, 근거 {self.op_src})")
+        elif self.phase == "approach":
+            q = self.pres.get(lane) or []
+            self._grab_op(vs.get("grab"), sum(h for _, h in q) / len(q) if q else 0.0)
         if self.phase in ("approach", "landed") and self.op == "LOAD" and (self.empty_t.get(lane) or 0) > (self.approach_t or 0):
             self.op = "DISCHARGE"   # 다가오는 중에 빈 샤시를 보면 양하
         if self.phase in ("approach", "rise", "idle") and state == "LANDED" and lane is not None:
             self.op = self.op or "UNKNOWN"
             self._set_phase("landed", t, "착지(s ≈ 1, 2초 정지)")
         elif self.phase == "landed" and (state in self.RISE or state in ("HIGH", "CARRY_HIGH")):
-            self._set_phase("rise", t, f"스프레더가 올라가기 시작({state})")
+            if vs.get("grab") is not None and self.op_src != "grab" and state in self.RISE:
+                self.op, self.op_src = ("LOAD" if state == "LOAD_LIFT" else "DISCHARGE"), "grab"   # 올라갈 때 짐 상태로 확정
+            self._set_phase("rise", t, f"스프레더가 올라가기 시작({state}, 작업 {self.op})")
         elif self.phase == "rise" and state in self.DESC:
             self._set_phase("approach", t, "조금 들었다 다시 내림")
         eff = ("LOAD_LIFT" if self.op == "LOAD" else "AFTER_DISCHARGE") if state in self.RISE else state
-        unload = self.op != "LOAD"
-        head_on = self.phase == "approach" or (self.phase == "landed" and unload)
-        hds_on = self.phase in ("approach", "landed") or (self.phase == "rise" and state == "LOAD_LIFT" and self.op != "DISCHARGE")
+        if self.op_src == "grab" and self.op == "DISCHARGE":
+            # 작업별 켜는 시점(12/10 사용자 결정, 12/09 처음 결정): 양하는 다가옴·내려옴·착지 동안 HDS + 헤드압착, 빈 스프레더가 올라가면 끔
+            head_on = hds_on = self.phase in ("approach", "landed")
+        elif self.op_src == "grab" and self.op == "LOAD":
+            # 선적은 빈 스프레더가 내려올 때 헤드압착, 착지 동안 끔, 짐을 들고 올라갈 때(LOAD_LIFT, s 1.3까지) HDS
+            head_on = self.phase == "approach"
+            hds_on = self.phase == "rise" and state == "LOAD_LIFT"
+        else:
+            # 짐 상태를 모름(9클래스 모델·스프레더 종류 못 봄): 양하·선적을 못 가려 HDS를 놓치지 않는 쪽으로 묶음(12/09 판독)
+            unload = self.op != "LOAD"
+            head_on = self.phase == "approach" or (self.phase == "landed" and unload)
+            hds_on = self.phase in ("approach", "landed") or (self.phase == "rise" and state == "LOAD_LIFT" and self.op != "DISCHARGE")
         drop["open"], drop["hds_open"] = head_on, hds_on
+        if not head_on and drop.get("vision_hit") is not None:
+            # 헤드압착은 화면에 켠 구간(HEAD CRUSH)에서만 셈: 상태 머신의 셈(HIT_COUNT)을 단계에 맞춤(12/10 발견한 어긋남)
+            drop["vision_hit"] = None
+            self.vision.hit_since = None
         # 작업구역
         F = drop.get("box")
         if F is None and lane is not None and self.phase in ("approach", "landed"):
@@ -6301,9 +6375,18 @@ class YTGridZones:
                 if cc and rr:
                     drv.append((cc[0], cc[1], rr[0], rr[1]))
         work = self.cols_of(self._lane_land()) if self.vision.lanes else None
-        self.view = {"phase": self.phase, "state": state, "eff": eff, "op": self.op, "lane": lane, "head_on": head_on,
+        self.view = {"phase": self.phase, "state": state, "eff": eff, "op": self.op, "op_src": self.op_src, "lane": lane,
+                     "head_on": head_on,
                      "hds_on": hds_on, "W": W_, "D": D_, "T": T_, "DRV": drv, "DRV_SRC": src if drv else None,
                      "F": F, "work_cols": work, "lane_dir": self.lane_dir(), "offset_px": round(self.offset, 1)}
+
+    def _grab_op(self, grab, ratio):
+        """짐 상태로 작업 종류를 정함: 짐 집은 스프레더가 다가오면 양하, 빈 스프레더가 오고 착지 자리에 컨테이너가 서 있으면(앞 3초의
+        70% 넘게) 선적. 모르면 그대로 둠. 양하로 정한 사이클은 짐 상태가 잠깐 빈 스프레더로 보여도 낮추지 않습니다(HDS를 덜 켜지 않게)."""
+        if grab is True:
+            self.op, self.op_src = "DISCHARGE", "grab"
+        elif grab is False and ratio >= 0.7 and not (self.op_src == "grab" and self.op == "DISCHARGE"):
+            self.op, self.op_src = "LOAD", "grab"
 
     def _set_phase(self, phase, t, why):
         if phase != self.phase:
@@ -6548,7 +6631,7 @@ class YTDischargeMonitor:
             chassis = [o for o in objects if o.name in cfg["empty_chassis_classes"]]
             containers = [o for o in objects if o.name in cfg["container_classes"]]
             self._log_stats(t, containers)
-            spreaders = [o for o in objects if o.name in cfg["spreader_classes"]]
+            spreaders = [o for o in objects if o.name in yt_spreader_names(cfg)]
             if spreaders:
                 self.spreader_seen = t
             vehicles = [o for o in objects if o.name in cfg["vehicle_classes"]]
