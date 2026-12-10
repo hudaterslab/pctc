@@ -5247,6 +5247,10 @@ YT_DEFAULT_CONFIG = {
     # 헤드가 화면 밖에 있는 정차 YT(헤드 못 봄, 샤시 끝이 화면 위·아래 끝에서 헤드 길이 안): 그 화면 끝에 [열, 행] 칸(12/10 사용자 "폭 5 길이 3").
     # 다른 하차 칸처럼 HDS 위험구역이 켜진 동안, 샤시가 작업 칸에 걸린 YT만(12/10 21시 사용자). 비우면 끔
     "grid_driver_edge_cells": [5, 3],
+    # 영상 방식에서 지금 보이는 헤드가 없을 때 하차 칸 기준(12/10 사용자): 샤시가 작업 칸에 걸린 감시 중 YT가 마지막으로 검출한 헤드를
+    # 3분 기억 헤드(head_seen)보다 먼저 씀. 그 헤드를 실제로 본 지 이 초 안일 때만(유닛은 그 자리에 스프레더·짐만 보여도 남아, YT가
+    # 떠난 빈 자리에 구역이 남지 않게). 0이면 끔(예전처럼 3분 기억 헤드)
+    "driver_unit_head_sec": 60.0,
     # 격자 구역(작업+옆 위험구역·운전자 하차·차 진행 차로)은 사람 상자 전체가 들어와야 안으로 봄(12/10 사용자 "사람 객체가
     # 다 들어왔을 때", 이어서 "전부 완전 진입"). False면 예전처럼 조금만 겹쳐도 안. 격자가 아닌 구역(PLC·스프레더 방식)은 늘 조금만 겹쳐도 안.
     "grid_person_full_inside": True,
@@ -5959,6 +5963,7 @@ class _YTUnit:
             "uid": self.uid, "cycle": self.cycle, "armed": self.armed,
             "head_box": list(self.head_box), "chassis_box": list(self.chassis_box),
             "head_last": list(self.head.box) if self.head is not None else None,   # 마지막으로 검출된 헤드(하차 구역 기준)
+            "head_seen_ago": None if self.head_seen is None else round(t - self.head_seen, 2),   # 헤드를 실제로 본 뒤 지난 초
             "chassis_half": self.half, "chassis_length": round(self.length, 1),
             "chassis_source": self.chassis_source,
             "head_tid": head.tid, "head_score": head.score,
@@ -6299,7 +6304,7 @@ class YTGridZones:
         self.trk = defaultdict(deque)          # 추적 번호 → (t, cx, cy, 상자) 2초
         self.moving, self.seen = {}, {}        # 추적 번호 → (달린 시각, 1초 가운데 상자, 방향) / (본 시각, 상자, 클래스 이름)
         self.hpath = {}                        # 헤드 추적 번호 → [처음 y, 마지막 y, 마지막 상자, 마지막 시각, 마지막 속도 px/초]
-        self.head_mem = None                   # (시각, 상자): 이번 작업 YT의 멈춘 채 실제로 본 헤드
+        self.head_mem = None                   # (시각, 상자, 진행 방향): 이번 작업 YT의 멈춘 채 실제로 본 헤드
         self.votes = deque(maxlen=20)          # 작업 칸을 달린 YT 방향(+1 아래, -1 위)
         self.fh = deque()                      # (t, F) 1초
         self.view = None
@@ -6547,6 +6552,25 @@ class YTGridZones:
                 out.append((cc[0], cc[1], rr[0], rr[1]))
         return out
 
+    def _work_box(self):
+        """작업 칸(D)을 덮는 상자(차선이 기울면 네 점의 바깥)."""
+        q = self.quad(*self.view["D"])
+        return [min(x for x, _ in q), min(y for _, y in q), max(x for x, _ in q), max(y for _, y in q)]
+
+    def use_unit_heads(self, units):
+        """영상 방식, HDS 켬 동안 지금 보이는 헤드(driver_heads)가 없으면: 샤시가 작업 칸(D)에 걸린 감시 중 YT가 마지막으로 검출한 헤드를
+        3분 기억 헤드보다 먼저 씀. 그 헤드를 본 지 driver_unit_head_sec 안일 때만(유닛은 스프레더·짐만 보여도 남음, 12/10 사용자)."""
+        sec = float(self.cfg.get("driver_unit_head_sec") or 0)
+        v = self.view
+        if not v or sec <= 0 or not (v.get("hds_on") and v.get("D")) or v.get("DRV_SRC") == "head":
+            return
+        work = self._work_box()
+        heads = [yt_unit_head(u) for u in units if u["armed"] and u["chassis_source"] != "chassis_only"
+                 and u.get("head_seen_ago") is not None and u["head_seen_ago"] <= sec
+                 and _yt_intersection(u["chassis_box"], work) > 0]
+        if heads:
+            v["DRV"], v["DRV_SRC"] = self._driver_cells(heads), "unit"
+
     def add_edge_drivers(self, units):
         """헤드가 화면 밖에 있는 정차 YT(12/10 사용자 "안 보일 때는 폭 5 길이 3으로 헤드가 화면 밖으로 나간 위치로"): 감시 중이고 헤드를
         본 적 없으며(chassis_only) 샤시 한쪽 끝이 화면 위·아래 끝에서 헤드 길이 안이면, 그 화면 끝에 grid_driver_edge_cells [열, 행] 칸.
@@ -6555,8 +6579,7 @@ class YTGridZones:
         size = self.cfg.get("grid_driver_edge_cells") or None
         if not self.view or not size or self.W is None or not (self.view.get("hds_on") and self.view.get("D")):
             return
-        q = self.quad(*self.view["D"])
-        work = [min(x for x, _ in q), min(y for _, y in q), max(x for x, _ in q), max(y for _, y in q)]
+        work = self._work_box()
         nc, nr = min(int(size[0]), self.ncols), min(int(size[1]), self.rows)
         hl = float(self.cfg.get("head_len_px", 75.0)) * self.sy
         add = []
@@ -6630,7 +6653,7 @@ class YTGridZones:
             if o.name in head_names and work:
                 cc = self.cols_of(bm)
                 if cc and cc[1] >= work[0] - 1 and cc[0] <= work[1] + 1:
-                    hp = self.hpath.setdefault(tid, [(bm[1] + bm[3]) / 2, 0.0, None, 0.0, 0.0])
+                    hp = self.hpath.setdefault(tid, [(bm[1] + bm[3]) / 2, 0.0, None, 0.0, 0.0, t])   # 끝: 처음 잡힌 시각
                     hp[1], hp[2], hp[3] = (bm[1] + bm[3]) / 2, bm, t
             if tid in self.hpath:   # 마지막으로 잡힐 때의 속도(최근 0.5초)
                 old = next(x for x in q if t - x[0] <= 0.6)
@@ -6755,11 +6778,16 @@ class YTGridZones:
         d, land = self.lane_dir(), (self._lane_land() if self.vision.lanes else None)
         if d is None or land is None:
             return
+        if self.head_mem is not None and self.head_mem[2] != d:
+            # 진행 방향(앞쪽 끝)이 바뀌면 그 전 방향으로 고른 헤드는 반대쪽 끝 자리일 수 있음(12/10 236: 재시작 직후 설정값 -1로 화면 위 헤드를
+            # 기억 → 실제 방향 +1인 YT의 하차 구역이 화면 맨 위에 그려짐)
+            logger.info(f"[YT GRID] {self.name} 하차 구역 헤드 기억 지움: 진행 방향이 바뀜({self.head_mem[2]:+d} → {d:+d})")
+            self.head_mem = None
         hl = float(self.cfg.get("head_len_px", 75.0)) * self.sy
         front = land[3] if d > 0 else land[1]
         near = lambda b: -1.5 * hl <= ((b[1] + b[3]) / 2 - front) * d <= 2.5 * hl
         edge = lambda b: b[3] >= self.H - 6 if d > 0 else b[1] <= 6
-        for tid, (fy, ly, lb, lt, vel) in list(self.hpath.items()):
+        for tid, (fy, ly, lb, lt, vel, t0) in list(self.hpath.items()):
             if t - lt > 300.0:
                 del self.hpath[tid]
                 continue
@@ -6773,10 +6801,10 @@ class YTGridZones:
                     logger.info(f"[YT GRID] {self.name} 하차 구역 헤드 기억 지움: 그 자리에서 출발해 화면 밖으로 나감")
                 del self.hpath[tid]
                 continue
-            if moving or not near(lb):
-                continue
+            if moving or not near(lb) or lt - t0 < 0.5:
+                continue   # 0.5초 안 된 헤드는 속도를 몰라 0으로 보이므로 멈춘 헤드로 안 봄(들어오며 처음 잡힌 헤드)
             if self.head_mem is None or lt >= self.head_mem[0]:
-                self.head_mem = (lt, lb)
+                self.head_mem = (lt, lb, d)
         if self.head_mem is not None and t - self.head_mem[0] > 180.0:
             self.head_mem = None
 
@@ -7099,6 +7127,8 @@ class YTDischargeMonitor:
                     heads = [yt_unit_head(u) for u in self.snapshot["units"] if F is not None and u["armed"]
                              and u["chassis_source"] != "chassis_only" and _yt_intersection(u["chassis_box"], F) > 0]
                     self.grid.update_plc(t, drop, heads, frame_size)
+                else:
+                    self.grid.use_unit_heads(self.snapshot["units"])
                 self.grid.add_edge_drivers(self.snapshot["units"])
                 self.snapshot["grid"] = dict(self.grid.view or {}, lines=self._grid_lines())
                 self.snapshot["grid_zones"] = self.grid.zones(drop)
