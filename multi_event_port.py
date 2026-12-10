@@ -5219,11 +5219,15 @@ YT_DEFAULT_CONFIG = {
     # {"ref_w", "ref_h", "rows", "flip", "offset_px", "bounds": [{"x", "slope"} × 11]}(x = x + slope × (y − ref_h/2), 왼쪽부터)
     "vision_grid": None,
     "grid_col_split": 2,         # 흰 점선 칸 하나를 몇 열로 나눌지(12/10 사용자 "20×20": 2 → 20열 반 칸, 1이면 예전 10열)
-    "grid_side_cols": 1,         # 옆 위험구역: 작업 칸 열 ± 이 열(20열이면 반 칸, 12/10 사용자 "작업 차선 + 반 차선까지만")
+    # 옆 위험구역: 작업 칸 열 ± 이 열·행 ± 이 행. 12/10 18시 사용자 "위험구역이랑 착지 지역을 따로 가져가지 말자" → 0(HDS 구역 = 작업 칸,
+    # 화면도 한 구역). 그 전에는 1열(반 칸)·2행
+    "grid_side_cols": 0,
+    # 운전자 하차 칸을 양옆에서 이만큼 열씩 덜어냄(12/10 사용자 "주황색 구역 폭을 2칸 줄여줘" → 1, 헤드 자체 열보다 좁아지지는 않음)
+    "grid_driver_trim_cols": 1,
     # 격자 구역(작업+옆 위험구역·운전자 하차·차 진행 차로)은 사람 상자 전체가 들어와야 안으로 봄(12/10 사용자 "사람 객체가
     # 다 들어왔을 때", 이어서 "전부 완전 진입"). False면 예전처럼 조금만 겹쳐도 안. 격자가 아닌 구역(PLC·스프레더 방식)은 늘 조금만 겹쳐도 안.
     "grid_person_full_inside": True,
-    "grid_side_rows": 2,         # 옆 위험구역: 작업 칸 행 ± 이 행
+    "grid_side_rows": 0,         # 옆 위험구역: 작업 칸 행 ± 이 행(위 grid_side_cols와 같이 12/10 0)
     "lane_dir": 0,               # 작업 차선 진행 방향 기본값(+1 화면 아래, -1 위, 0 모름). 작업 칸을 달린 YT 2대 넘게 같은 쪽이면 그 값
     "head_len_px": 75.0,         # 헤드 길이(ref 화면 px): 하차 구역 헤드 자리 판단
     "grid_drift_check_sec": 60.0,  # 카메라 밀림 확인 주기(흰 점선 열 맞추기). 0이면 안 함
@@ -6452,14 +6456,21 @@ class YTGridZones:
                 (max(0, cc[0] - sc), min(self.ncols - 1, cc[1] + sc), max(0, rr[0] - sr), min(self.rows - 1, rr[1] + sr)))
 
     def _driver_cells(self, heads):
-        """운전자 하차 칸: 헤드 상자를 옆으로 헤드 폭 × driver_zone_ratio, 앞뒤로 헤드 길이 × driver_zone_len_ratio 키워 칸으로."""
+        """운전자 하차 칸: 헤드 상자를 옆으로 헤드 폭 × driver_zone_ratio, 앞뒤로 헤드 길이 × driver_zone_len_ratio 키워 칸으로.
+        그 뒤 양옆에서 grid_driver_trim_cols열씩 덜어냄(헤드가 걸친 열보다 좁아지지는 않음)."""
         out = []
+        trim = int(self.cfg.get("grid_driver_trim_cols", 0) or 0)
         for hb in heads:
             hw, hl = hb[2] - hb[0], hb[3] - hb[1]
             gw, gl = hw * float(self.cfg["driver_zone_ratio"]), hl * float(self.cfg["driver_zone_len_ratio"])
             rect = [hb[0] - gw, hb[1] - gl, hb[2] + gw, hb[3] + gl]
             cc, rr = self.cols_of(rect), self.rows_of(rect)
             if cc and rr:
+                # 헤드가 걸친 열(작아서 1/3씩 못 걸치면 헤드 가운데가 있는 열)보다는 좁히지 않음
+                yc, xc = (hb[1] + hb[3]) / 2.0, (hb[0] + hb[2]) / 2.0
+                mid = next(((i, i) for i in range(self.ncols) if self.X(i, yc) <= xc < self.X(i + 1, yc)), None)
+                hc = self.cols_of(hb) or mid or cc
+                cc = (min(cc[0] + trim, hc[0]), max(cc[1] - trim, hc[1]))
                 out.append((cc[0], cc[1], rr[0], rr[1]))
         return out
 
@@ -7607,7 +7618,8 @@ def yt_draw_zones(image, snapshot, shapes, scale=(1.0, 1.0), ui=1.0):
         lines = grid.get("lines", [])
         for (x1, y1), (x2, y2) in lines:
             cv2.line(image, pt(x1, y1), pt(x2, y2), (40, 140, 20), max(1, int(round(ui))))
-        if grid.get("hds_on") and grid.get("W") and len(lines) >= 11:
+        # 작업 칸 빨강은 위험구역(노랑 D)과 다를 때만 따로 칠함. 같으면(12/10 하나로 합침) 노랑 하나만 보이게(겹쳐 칠하면 노랑이 묻혀 안 보였음)
+        if grid.get("hds_on") and grid.get("W") and grid.get("W") != grid.get("D") and len(lines) >= 11:
             c0, c1, r0, r1 = grid["W"]
             hh = lines[0][1][1]
             y0, y1 = r0 * hh / 20.0, (r1 + 1) * hh / 20.0
