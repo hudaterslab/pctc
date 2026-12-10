@@ -3937,6 +3937,7 @@ class ConeNgDetector(BaseEventDetector):
         self._stats = None
         self._last_idle_t = None
         self.overlay = None  # GUI용 마지막 관측(원본 좌표): 컨테이너·모서리 크롭·콘·판정 단계
+        self.overlay_fresh = True   # 이번 프레임에 관측했는지(대기 중 건너뛴 프레임은 False, 화면에서 얕게)
         self.last_obs = None  # 이번 프레임 side 검출 {'fid', 'wh', 'containers', 'others'}: 같은 카메라 작업중 트럭출발이 같이 씀
 
     def _log_stats(self, camera_key, t, observe_ms, cones, state):
@@ -4012,6 +4013,7 @@ class ConeNgDetector(BaseEventDetector):
             # 컨테이너가 없는 동안은 idle_observe_hz로만 봅니다(카메라 여러 대가 NPU·CPU를 나눠 쓰도록).
             idle_hz = float(self.config.get("idle_observe_hz", 3.0))
             if idle_hz > 0 and self._last_idle_t is not None and 0 <= t - self._last_idle_t < 1.0 / idle_hz:
+                self.overlay_fresh = False
                 return []
             self._last_idle_t = t
         # 콘은 착지 후(ARMED, 출발 전 콘)와 출발 중(콘이 따라가는지)에만 판정에 씁니다. 그 외 단계는 모서리 크롭을 건너뜁니다.
@@ -4024,6 +4026,7 @@ class ConeNgDetector(BaseEventDetector):
         self._log_stats(camera_key, t, observe_ms, cones, self.group.fusion)
         self.overlay = self._make_overlay(observer, camera_key, (iw, ih), containers, cones, others, with_cones,
                                           t=round(t, 3))
+        self.overlay_fresh = True
 
         triggered = []
         for e in events:
@@ -7587,6 +7590,24 @@ def yt_draw_zones(image, snapshot, shapes, scale=(1.0, 1.0), ui=1.0):
     return image
 
 
+def yt_overlay_units(snapshot, topdown_tracks, min_cover=0.2):
+    """화면에 그릴 YT 감시 표시만 남긴 스냅샷(12/10 사용자): 감시 중(armed)이고 지금 프레임에 그 자리(샤시·헤드 상자)를
+    사람이 아닌 topdown 물체가 상자 넓이의 min_cover 넘게 덮은 YT만. 대기 YT("YT n WAIT" 글자)는 그리지 않습니다.
+    4-2 12/10 클립 6개: 감시 중 표시의 9.5%, 대기 표시의 41%가 물체 없이 남았음(스프레더로 만든 YT는 길게 24초). 감시·판정은 그대로."""
+    snapshot = snapshot or {}
+    person = TOPDOWN_CLASS_NAMES.index("PERSON")
+    boxes = [t[:4] for t in (topdown_tracks if topdown_tracks is not None else []) if int(t[6]) != person]
+
+    def seen(box):
+        if not box:
+            return False
+        area = max(1.0, _yt_box_area(box))
+        return any(_yt_intersection(box, b) >= min_cover * area for b in boxes)
+
+    units = [u for u in snapshot.get("units", []) if u.get("armed") and (seen(u.get("chassis_box")) or seen(u.get("head_box")))]
+    return dict(snapshot, units=units)
+
+
 def yt_draw_overlay(image, snapshot, scale=(1.0, 1.0), ui=1.0):
     """감시 중인 YT의 적재영역(빨강), 하락 예측 바닥면(초록/자홍), 이탈 시간을 BGR 이미지에 그립니다.
     작업 차선 ROI(초록)는 사용자가 그린 ROI라 Camera.draw가 항상 그리고, 격자·위험구역(노랑)은 Camera.draw가
@@ -10293,8 +10314,10 @@ class Camera:
         zone_handler = self.handlers.get(YT_ZONE_PERSON_EVENT)
         return zone_handler.zone_shapes(self.yt_monitor.snapshot) if zone_handler is not None else []
 
-    def draw(self, fr, t_main, t_topdown, alarms, connected=True, inference_shape=None, for_record=False):
+    def draw(self, fr, t_main, t_topdown, alarms, connected=True, inference_shape=None, for_record=False, fresh=None):
         """카메라 한 대의 화면(박스·ROI·상태 글자)을 그립니다.
+        fresh: {"topdown": 이번 프레임에 새로 추론, "cone": 이번 프레임에 콘 관측}. False면 직전 검출을 다시 쓴 것이라 그 상자는
+        얕게(어둡게, 글자 없이) 그립니다(12/10 사용자: 추론을 건너뛴 프레임에 지난 자리 상자가 남아 지저분함). 알람 상자는 그대로.
 
         콘 카메라는 원본(화면용) 프레임에 추론 좌표를 변환해 그립니다(inference_shape). 그 외 카메라는 추론 프레임에
         그대로 그립니다(inference_shape 없음 = 배율 1).
@@ -10307,6 +10330,11 @@ class Camera:
 
         h_frame, w_frame = fr.shape[:2]
         infer_h, infer_w = inference_shape[:2] if inference_shape is not None else (h_frame, w_frame)
+        td_stale = bool(fresh) and fresh.get("topdown") is False
+        cone_stale = bool(fresh) and fresh.get("cone") is False
+
+        def dim(color):
+            return tuple(int(v * 0.45) for v in color)
         scale = np.array([w_frame / infer_w, h_frame / infer_h])
 
         def display_point(x, y):
@@ -10360,13 +10388,17 @@ class Camera:
             if is_alarmed:
                 color = (0, 0, 255)
                 label = f"ALARM: {label}"
+            faded = td_stale and not is_alarmed   # 직전 검출을 다시 쓴 상자: 얕게, 글자 없이
+            if faded:
+                color = dim(color)
             if tid in self.trk_topdown.tracks:
                 hist = list(self.trk_topdown.tracks[tid]['history'])
                 if len(hist) > 1:
                     cv2.polylines(fr, [(np.asarray(hist) * scale).astype(np.int32)], False, color, th(1), cv2.LINE_AA)
             p1, p2 = display_point(t[0], t[1]), display_point(t[2], t[3])
             cv2.rectangle(fr, p1, p2, color, th(1))
-            cv2.putText(fr, label, (p1[0], p1[1] - px(5)), cv2.FONT_HERSHEY_SIMPLEX, fs(0.6), color, th(1))
+            if not faded:
+                cv2.putText(fr, label, (p1[0], p1[1] - px(5)), cv2.FONT_HERSHEY_SIMPLEX, fs(0.6), color, th(1))
 
         seaside_handler = self.handlers.get(SEASIDE_PERSON_EVENT)
         seaside_overlay = getattr(seaside_handler, "overlay", None)
@@ -10382,14 +10414,19 @@ class Camera:
                 cv2.polylines(fr, [poly], True, (0, 0, 255), th(1))
             for u, v, inside in seaside_overlay["persons"]:
                 pt = (int(u * w_frame), int(v * h_frame))
-                cv2.circle(fr, pt, px(4), (0, 0, 255) if inside else (0, 255, 0), -1)
+                c_pt = (0, 0, 255) if inside else (0, 255, 0)
+                if td_stale:   # 직전 검출을 다시 쓴 사람 자리: 작고 어둡게, 글자 없이
+                    cv2.circle(fr, pt, px(3), dim(c_pt), -1)
+                    continue
+                cv2.circle(fr, pt, px(4), c_pt, -1)
                 cv2.putText(fr, "IN" if inside else "OUT", (pt[0] + px(6), pt[1]), cv2.FONT_HERSHEY_SIMPLEX, fs(0.45),
-                            (0, 0, 255) if inside else (0, 255, 0), th(1))
+                            c_pt, th(1))
             hud_text(f"SEASIDE {seaside_overlay['group']}", (px(10), h_frame - px(12)), (0, 255, 0), 0.55)
 
         if self.yt_monitor is not None:
-            # YT 양하 감시: 적재영역(빨강)·하락 예측 바닥면(정상 초록, 이탈 자홍)·대기 시간(위험구역 노랑은 위에서 그림)
-            yt_draw_overlay(fr, self.yt_monitor.snapshot, scale=scale, ui=ui)
+            # YT 양하 감시: 적재영역(빨강)·하락 예측 바닥면(정상 초록, 이탈 자홍)(위험구역 노랑은 위에서 그림). 화면에는 지금 그 자리에
+            # 물체가 보이는 감시 중 YT만 그립니다(대기 YT 글자 빼고, 떠난 YT 표시 숨김, 12/10 사용자). 감시·판정은 그대로
+            yt_draw_overlay(fr, yt_overlay_units(self.yt_monitor.snapshot, t_topdown), scale=scale, ui=ui)
 
         cone_handler = self.handlers.get(CONE_NG_EVENT)
         cone_overlay = getattr(cone_handler, "overlay", None)
@@ -10403,22 +10440,27 @@ class Camera:
                 return int(x * sx), int(y * sy)
 
             picked = cone_overlay["picked"]
+            # 대기 중 관측을 건너뛴 프레임(직전 관측을 다시 그림): 얕게, 글자 없이
+            cc = dim if cone_stale else (lambda color: color)
             for c in cone_overlay["containers"]:
                 is_picked = picked is not None and calculate_iou(c["xyxy"], picked) > 0.5
-                color = (0, 255, 0) if is_picked else (160, 160, 160)
+                color = cc((0, 255, 0) if is_picked else (160, 160, 160))
                 p1, p2 = cone_pt(*c["xyxy"][:2]), cone_pt(*c["xyxy"][2:])
-                cv2.rectangle(fr, p1, p2, color, th(2) if is_picked else th(1))
+                cv2.rectangle(fr, p1, p2, color, th(2) if is_picked and not cone_stale else th(1))
                 name = "TANK" if c.get("cls") == 1 else "CONT"
                 cont_label = name if for_record else f"{name} {c['conf']:.2f}"
-                cv2.putText(fr, cont_label, (p1[0] + px(4), p1[1] + px(16)), cv2.FONT_HERSHEY_SIMPLEX, fs(0.5), color, th(1))
+                if not cone_stale:
+                    cv2.putText(fr, cont_label, (p1[0] + px(4), p1[1] + px(16)), cv2.FONT_HERSHEY_SIMPLEX, fs(0.5), color, th(1))
             for o in cone_overlay.get("others", ()):
                 name, color = SIDE_OTHER_DRAW.get(o["cls"], (str(o["cls"]), (200, 200, 200)))
+                color = cc(color)
                 p1, p2 = cone_pt(*o["xyxy"][:2]), cone_pt(*o["xyxy"][2:])
-                cv2.rectangle(fr, p1, p2, color, th(2))
+                cv2.rectangle(fr, p1, p2, color, th(1) if cone_stale else th(2))
                 label = name if for_record else f"{name} {o['conf']:.2f}"
-                cv2.putText(fr, label, (p1[0] + px(4), p1[1] + px(16)), cv2.FONT_HERSHEY_SIMPLEX, fs(0.5), color, th(1))
+                if not cone_stale:
+                    cv2.putText(fr, label, (p1[0] + px(4), p1[1] + px(16)), cv2.FONT_HERSHEY_SIMPLEX, fs(0.5), color, th(1))
             for roi in cone_overlay["rois"]:
-                cv2.rectangle(fr, cone_pt(*roi[:2]), cone_pt(*roi[2:]), (0, 255, 255), th(1))
+                cv2.rectangle(fr, cone_pt(*roi[:2]), cone_pt(*roi[2:]), cc((0, 255, 255)), th(1))
             for k in cone_overlay["cones"]:
                 if not k["corner"]:
                     color = (160, 160, 160)
@@ -10426,9 +10468,10 @@ class Camera:
                     color = (0, 0, 255)
                 else:
                     color = (0, 165, 255)
+                color = cc(color)
                 p1, p2 = cone_pt(*k["xyxy"][:2]), cone_pt(*k["xyxy"][2:])
-                cv2.rectangle(fr, p1, p2, color, th(2))
-                if not for_record:
+                cv2.rectangle(fr, p1, p2, color, th(1) if cone_stale else th(2))
+                if not for_record and not cone_stale:
                     cv2.putText(fr, f"{k['conf']:.2f}", (p1[0], max(px(12), p1[1] - px(4))), cv2.FONT_HERSHEY_SIMPLEX, fs(0.5), color, th(1))
             banner_color = {"NG": (0, 0, 255), "ARMED": (0, 165, 255), "DEPARTING": (255, 0, 255)}.get(
                 cone_overlay["state"], (0, 255, 0))
@@ -10451,10 +10494,9 @@ class Camera:
 
 
         if self.yt_monitor is not None:
-            # 보이는 YT 수와 그중 양하 감시 중인 수
-            units = self.yt_monitor.snapshot.get("units", [])
-            armed = sum(1 for unit in units if unit["armed"])
-            hud_text(f"YT DISCHARGE: {armed} / {len(units)}", (px(10), hud_y),
+            # 화면에 그린 감시 중 YT 수(물체가 보이는 것만, 위 yt_overlay_units와 같은 기준, 12/10)
+            armed = len(yt_overlay_units(self.yt_monitor.snapshot, t_topdown)["units"])
+            hud_text(f"YT DISCHARGE: {armed}", (px(10), hud_y),
                      (0, 255, 0) if armed else (0, 200, 255), 0.5)
             hud_y += px(24)
 
@@ -11507,7 +11549,9 @@ def main():
         if any(name in cam.events for name in PERSON_TOPDOWN_EVENTS):
             # YT 양하 감시 중이 아닌 동안은 초당 idle_infer_fps장만 추론하고,
             # 그 사이 프레임은 직전 검출을 다시 씁니다(Camera.backreach_inference_due).
-            if cam.backreach_inference_due():
+            # 화면용: 이번 프레임에 새로 추론했는지(아니면 직전 검출을 다시 씀, Camera.draw가 얕게 그림)
+            cam.topdown_fresh = cam.backreach_inference_due()
+            if cam.topdown_fresh:
                 key = person_pass_model(cam.events)
                 model = event_models.get(key)
                 if model is None:
@@ -11608,6 +11652,10 @@ def main():
                     infer_meta = self.cam.build_inference_log(fid, fr, d_main_res, d_topdown, t_main, t_topdown, alarms, new_events)
                     # 수신기의 프레임 메타(받은 시각)를 덧붙입니다.
                     infer_meta["frame_timing"] = to_json_safe(self.cam.current_frame_meta)
+                    # 화면용: 이번 프레임 상자를 새로 추론했는지(False면 직전 검출을 다시 쓴 것, Camera.draw가 얕게 그림)
+                    infer_meta["draw_fresh"] = {
+                        "topdown": bool(getattr(self.cam, "topdown_fresh", True)),
+                        "cone": bool(getattr(self.cam.handlers.get(CONE_NG_EVENT), "overlay_fresh", True))}
 
                     self.result_buffer.put((fr, fid, connected, t_main, t_topdown, alarms, new_events, infer_meta, source_fr))
                 except Exception as e:
@@ -11812,11 +11860,13 @@ def main():
                         inference_shape = fr.shape
                     else:
                         display_source = fr
+                    fresh = (infer_meta or {}).get("draw_fresh")
                     if is_gui_mode:
-                        display_fr = c.draw(display_source.copy(), t_main, t_topdown, alarms, True, inference_shape=inference_shape)
+                        display_fr = c.draw(display_source.copy(), t_main, t_topdown, alarms, True, inference_shape=inference_shape,
+                                            fresh=fresh)
                     if infer_meta:
                         record_fr = c.draw(display_source.copy(), t_main, t_topdown, alarms, True,
-                                           inference_shape=inference_shape, for_record=True)
+                                           inference_shape=inference_shape, for_record=True, fresh=fresh)
                         c.recorder.update(record_frame_from_display(record_fr, (fr.shape[1], fr.shape[0])),
                                           infer_meta, timestamp=now_time)
 
