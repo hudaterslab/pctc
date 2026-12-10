@@ -347,7 +347,7 @@ def load_system_config():
             # (YTHeadCrushDetector.alarm_once_per_object).
             YT_HEAD_CRUSH_EVENT: {"enabled": True, "cooldown_sec": 5, "api_event_type": 11,
                                   "blur_face": True, "blur_plate": True},
-            YT_ZONE_PERSON_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": 10,
+            YT_ZONE_PERSON_EVENT: {"enabled": True, "cooldown_sec": 30, "api_event_type": 10,
                                    "blur_face": True, "blur_plate": True},
             # 해측 추락 방지(관제 14 SEASIDE_DETECT). 판정 기준값은 SEASIDE_DEFAULT_CONFIG이고 바꿀 값만 여기에 적습니다.
             # groups: 같은 크레인 카메라 묶음 {"묶음 이름": ["ip", ...]}(마법사가 정함). 카메라별 끝선·위험 구역·색과
@@ -7841,7 +7841,7 @@ class YTZonePersonDetector(_YTDetectorBase):
     이하면 머문 시간을 이어 셉니다(검출 깜빡임). static_person_sec가 0보다 크면 그 시간 넘게 제자리(static_person_px 안)인
     "사람"은 물체(콘 더미 등)로 보고 뺍니다(_StaticSpots, 감시 창과 관계없이 늘 셈)."""
     gui_name = "YT ZONE PERSON"
-    # 같은 사람이 구역에 계속 있으면 쿨다운마다 다시 알람합니다. 쿨다운은 사람(추적 번호)마다입니다(12/10 사용자, 위험구역·운전자 하차
+    # 같은 사람이 구역에 계속 있으면 쿨다운(기본 30초, 12/10 사용자 600 → 30)마다 다시 알람합니다. 쿨다운은 사람(추적 번호)마다입니다(12/10 사용자, 위험구역·운전자 하차
     # 같이). 12/01~12/07에 번호만으로 셌더니 작은 상자가 몇 초마다 새 번호를 받아 4호기 246이 하루 679건을 냈습니다(카메라 하나면 40건).
     # 그래서 알람 낸 사람 자리를 기억해(remember), 그 번호가 사라진 뒤 same_spot_sec 안에 그 자리에 나타난 새 번호는 쿨다운이 끝날
     # 때까지 같은 사람으로 봅니다(_same_as_fired).
