@@ -6214,6 +6214,10 @@ class YTGridZones:
         self.bounds = [{"x": a["x"] + (b["x"] - a["x"]) * k / split, "slope": a["slope"] + (b["slope"] - a["slope"]) * k / split}
                        for a, b in zip(self.dash_bounds, self.dash_bounds[1:]) for k in range(split)] + [self.dash_bounds[-1]]
         self.ncols = len(self.bounds) - 1
+        self.split = split
+        # 차선 목록(12/10 사용자 "PLC 방식도 그리드에 맞춰"): 차선마다 점선 번호 쌍 [시작, 끝](차선 = 점선 2칸). 226은 차선 사이에 빈 칸이
+        # 있어 카메라마다 적음. PLC 방식 작업 칸을 이 차선 열에 맞춥니다(없으면 F가 걸친 열 그대로).
+        self.lanes = [(int(a), int(b)) for a, b in (grid.get("lanes") or []) if 0 <= int(a) < int(b) <= 10]
         self.ref_w, self.ref_h = float(grid.get("ref_w", 1280)), float(grid.get("ref_h", 720))
         self.rows, self.flip = int(grid.get("rows", 20)), bool(grid.get("flip", False))
         self.offset = float(grid.get("offset_px", 0.0))   # ref px, 카메라 밀림을 더함
@@ -6389,15 +6393,32 @@ class YTGridZones:
         샤시가 F에 걸린, 헤드를 본 YT). 차 진행 차로(T)는 PLC 창이 닫혀도 구역이 생겨 범위가 넓어지므로 안 넣습니다."""
         self._scale(frame_size)
         F = drop.get("box")
-        W_, D_ = self._work_cells(self.cols_of(F), self.rows_of(F)) if F is not None else (None, None)
+        lane = self.lane_cols(F) if F is not None else None
+        W_, D_ = self._work_cells(lane[0] if lane else self.cols_of(F), self.rows_of(F)) if F is not None else (None, None)
         drv = self._driver_cells(heads) if drop["hds_open"] and D_ else []
-        self._log_plc_zone(drop, F, W_, D_, drv)
+        self._log_plc_zone(drop, F, W_, D_, drv, lane)
         self.view = {"phase": "plc", "state": "PLC", "eff": None, "op": None, "op_src": "plc", "lane": drop.get("lane"),
                      "head_on": drop["open"], "hds_on": drop["hds_open"], "W": W_, "D": D_, "T": {}, "DRV": drv,
                      "DRV_SRC": "head" if drv else None, "F": F, "work_cols": W_[:2] if W_ else None,
                      "lane_dir": self.lane_dir(), "offset_px": round(self.offset, 1)}
 
-    def _log_plc_zone(self, drop, F, W_, D_, drv):
+    def lane_cols(self, F):
+        """F 가운데에서 가장 가까운 차선(self.lanes)의 열 범위와 (차선 점선 쌍, F 가운데 − 차선 가운데 px). 한 차선 폭 넘게 멀면 None.
+        F는 PLC 보정식 자리라 바닥 차선보다 수십 px 비켜 있을 수 있어(12/10 226 착지 스프레더 대비 +57px, 바닥 차선 대비 약 +27px)
+        띠 안인지가 아니라 가장 가까운 차선으로 고릅니다(226 차선 사이는 2칸 넘게 떨어져 있음)."""
+        if not self.lanes:
+            return None
+        y = (F[1] + F[3]) / 2.0
+        cx = (F[0] + F[2]) / 2.0
+        best = None
+        for a, b in self.lanes:
+            xa, xb = self.X(a * self.split, y), self.X(b * self.split, y)
+            d = cx - (xa + xb) / 2.0
+            if abs(d) <= (xb - xa) and (best is None or abs(d) < abs(best[2])):
+                best = ((a * self.split, b * self.split - 1), (a, b), d)
+        return None if best is None else (best[0], best[1], round(best[2], 1))
+
+    def _log_plc_zone(self, drop, F, W_, D_, drv, lane=None):
         """PLC 방식 격자 위험구역이 켜질 때·칸이 바뀔 때·꺼질 때만 한 줄(현장 로그로 실제 구역을 확인하게, 12/10 사용자 "로그 개선")."""
         on = bool(drop["hds_open"])
         key = (on, D_, tuple(drv))
@@ -6408,7 +6429,9 @@ class YTGridZones:
         if on and D_:
             q = self.quad(*D_)
             cells = lambda c: f"열 {c[0]}~{c[1]} 행 {c[2]}~{c[3]}"
-            logger.info(f"[YT GRID] {self.name} PLC 위험구역 {'바뀜' if was_on else '켬'}: 작업 칸 {cells(W_)}, 구역 {cells(D_)}"
+            fit = (f"차선 점선 {lane[1][0]}~{lane[1][1]}에 맞춤(F 가운데가 차선 가운데보다 {lane[2]:+g}px)" if lane
+                   else ("차선 목록에 없는 자리라 F가 걸친 열" if self.lanes else "F가 걸친 열(차선 목록 없음)"))
+            logger.info(f"[YT GRID] {self.name} PLC 위험구역 {'바뀜' if was_on else '켬'}: 작업 칸 {cells(W_)}({fit}), 구역 {cells(D_)}"
                         f"(x {round(min(p[0] for p in q))}~{round(max(p[0] for p in q))}, y {round(q[0][1])}~{round(q[2][1])}), "
                         f"하차 {', '.join(cells(c) for c in drv) or '없음(본 헤드 없음)'}, F={[round(v) for v in F]}")
         elif on:
