@@ -5239,6 +5239,10 @@ YT_DEFAULT_CONFIG = {
     # 옆 위험구역: 작업 칸 열 ± 이 열·행 ± 이 행. 12/10 18시 사용자 "위험구역이랑 착지 지역을 따로 가져가지 말자" → 0(HDS 구역 = 작업 칸,
     # 화면도 한 구역). 그 전에는 1열(반 칸)·2행
     "grid_side_cols": 0,
+    # 영상 방식 HDS 작업 칸 열 = 실제 작업 차선(점선 한 칸 = 2열, _ground_lane: 높이로 밀리지 않는 쪽 착지 상자 끝이 든 차선) ± 이 열
+    # (12/10 21:42 사용자, 236 관제 사진 "작업 차선의 좌우로 1칸씩으로 하면 될텐데 우측으로만 2칸을 만들더라고"). 전에는 착지 컨테이너
+    # 상자가 걸친 열이라 비스듬히 보는 카메라에서 높은 쪽(236 오른쪽)으로 2열 밀렸음. None이면 예전(착지 상자 열). PLC 방식(226)은 그대로
+    "grid_work_lane_pad_cols": 1,
     # 운전자 하차 칸을 양옆에서 이만큼 열씩 덜어냄(12/10 사용자 "주황색 구역 폭을 2칸 줄여줘" → 1, 헤드 자체 열보다 좁아지지는 않음)
     "grid_driver_trim_cols": 1,
     # 운전자 하차 칸 크기 [열, 행](12/10 20시 사용자 "운전자 위험구역은 5*5로"): 헤드 가운데가 있는 칸을 가운데로 한 고정 크기 칸.
@@ -6443,7 +6447,7 @@ class YTGridZones:
         if F is not None and lane is not None and self.fh:
             Fm = [float(np.median([f[k] for _, f in self.fh])) for k in range(4)]
             land = self._lane_land(lane)
-            W_, D_ = self._work_cells((self.cols_of(land) if land else None) or self.cols_of(Fm), self.rows_of(Fm))
+            W_, D_ = self._work_cells(self._work_lane_cols(land or Fm), self.rows_of(Fm))
         T_ = self._traffic(t, objects, hang)
         drv, src = [], None
         self._head_mem(t)
@@ -6511,6 +6515,15 @@ class YTGridZones:
             logger.info(f"[YT GRID] {self.name} PLC 위험구역을 켜야 하는데 F가 격자 칸에 안 걸려 구역 없음: F={F and [round(v) for v in F]}")
         elif was_on:
             logger.info(f"[YT GRID] {self.name} PLC 위험구역 끔")
+
+    def _work_lane_cols(self, box):
+        """영상 방식 HDS 작업 칸 열: 착지 상자(box)가 선 실제 차선(_ground_lane, 2열) ± grid_work_lane_pad_cols(12/10 사용자 "작업 차선
+        좌우로 1칸씩"). 설정이 None이면 예전처럼 착지 상자가 걸친 열."""
+        pad = self.cfg.get("grid_work_lane_pad_cols", 1)
+        if pad is None:
+            return self.cols_of(box)
+        c0, c1 = self._ground_lane(box)
+        return max(0, c0 - int(pad)), min(self.ncols - 1, c1 + int(pad))
 
     def _work_cells(self, cc, rr):
         """작업 칸 W(열 cc × 행 rr)와 옆 위험구역 D(± grid_side_cols 열, ± grid_side_rows 행). 칸을 못 정하면 (None, None)."""
