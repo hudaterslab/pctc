@@ -5233,6 +5233,9 @@ YT_DEFAULT_CONFIG = {
     # 운전자 하차 칸 크기 [열, 행](12/10 20시 사용자 "운전자 위험구역은 5*5로"): 헤드 가운데가 있는 칸을 가운데로 한 고정 크기 칸.
     # 격자 끝에 걸리면 격자 안으로 밀어 크기를 지킴. 비우면(None·[]) 예전처럼 헤드를 driver_zone_ratio·len_ratio로 키운 칸(위 trim 적용)
     "grid_driver_cells": [5, 5],
+    # 헤드가 화면 밖에 있는 정차 YT(헤드 못 봄, 샤시 끝이 화면 위·아래 끝에서 헤드 길이 안): 그 화면 끝에 [열, 행] 칸(12/10 사용자 "폭 5 길이 3").
+    # 비우면 끔
+    "grid_driver_edge_cells": [5, 3],
     # 격자 구역(작업+옆 위험구역·운전자 하차·차 진행 차로)은 사람 상자 전체가 들어와야 안으로 봄(12/10 사용자 "사람 객체가
     # 다 들어왔을 때", 이어서 "전부 완전 진입"). False면 예전처럼 조금만 겹쳐도 안. 격자가 아닌 구역(PLC·스프레더 방식)은 늘 조금만 겹쳐도 안.
     "grid_person_full_inside": True,
@@ -5457,9 +5460,15 @@ class _YTObj:
     cls: int = -1
 
 
+def yt_unit_head(u):
+    """운전자 하차 구역 기준 헤드: 마지막으로 검출된 헤드(head_last), 없으면 정차 때 기억한 자리(head_box).
+    감시 중에는 다시 세는 기준 미만으로 움직여도 기억 자리를 안 고쳐서(헤드압착·정차 판단용), 하차 구역은 최신 헤드를 따라갑니다(12/10 사용자)."""
+    return u.get("head_last") or u["head_box"]
+
+
 def yt_stopped_heads(units):
     """정차한 YT(감시 중 = 같은 자리에 정차 기준 넘게 섬)이고 헤드를 본 것의 헤드 상자(snapshot units, 운전자 하차 구역용)."""
-    return [u["head_box"] for u in units if u["armed"] and u["chassis_source"] != "chassis_only"]
+    return [yt_unit_head(u) for u in units if u["armed"] and u["chassis_source"] != "chassis_only"]
 
 
 def _yt_event_object(label, box, score, raw_tid, class_id):
@@ -5943,6 +5952,7 @@ class _YTUnit:
         return {
             "uid": self.uid, "cycle": self.cycle, "armed": self.armed,
             "head_box": list(self.head_box), "chassis_box": list(self.chassis_box),
+            "head_last": list(self.head.box) if self.head is not None else None,   # 마지막으로 검출된 헤드(하차 구역 기준)
             "chassis_half": self.half, "chassis_length": round(self.length, 1),
             "chassis_source": self.chassis_source,
             "head_tid": head.tid, "head_score": head.score,
@@ -6508,6 +6518,40 @@ class YTGridZones:
         drv = list(dict.fromkeys(list(self.view["DRV"]) + self._driver_cells(heads)))   # 같은 칸은 한 번만
         self.view["DRV"], self.view["DRV_SRC"] = drv, self.view.get("DRV_SRC") or "stopped"
 
+    def add_edge_drivers(self, units):
+        """헤드가 화면 밖에 있는 정차 YT(12/10 사용자 "안 보일 때는 폭 5 길이 3으로 헤드가 화면 밖으로 나간 위치로"): 감시 중이고 헤드를
+        본 적 없으며(chassis_only) 샤시 한쪽 끝이 화면 위·아래 끝에서 헤드 길이 안이면, 그 화면 끝에 grid_driver_edge_cells [열, 행] 칸.
+        열은 샤시 가운데 칸 기준(격자 안으로 밀어 크기 유지), 행은 그 끝에서부터. 두 끝이 다 닿으면 진행 방향 앞쪽 끝, 방향을 모르면 안 만듦."""
+        size = self.cfg.get("grid_driver_edge_cells") or None
+        if not self.view or not size or self.W is None:
+            return
+        nc, nr = min(int(size[0]), self.ncols), min(int(size[1]), self.rows)
+        hl = float(self.cfg.get("head_len_px", 75.0)) * self.sy
+        add = []
+        for u in units:
+            if not u["armed"] or u["chassis_source"] != "chassis_only":
+                continue
+            cb = u["chassis_box"]
+            top, bottom = cb[1] <= hl, cb[3] >= self.H - hl
+            if top and bottom:
+                d = self.lane_dir()
+                if d is None:
+                    continue
+                top, bottom = d < 0, d > 0
+            if not (top or bottom):
+                continue
+            r0 = 0 if top else self.rows - nr
+            yc = (r0 + nr / 2.0) * self.rh()
+            xc = (cb[0] + cb[2]) / 2.0
+            ci = next((i for i in range(self.ncols) if self.X(i, yc) <= xc < self.X(i + 1, yc)), None)
+            if ci is None:
+                continue
+            c0 = min(max(0, ci - (nc - 1) // 2), self.ncols - nc)
+            add.append((c0, c0 + nc - 1, r0, r0 + nr - 1))
+        if add:
+            self.view["DRV"] = list(dict.fromkeys(list(self.view["DRV"]) + add))
+            self.view["DRV_SRC"] = self.view.get("DRV_SRC") or "edge"
+
     def _grab_op(self, grab, ratio):
         """짐 상태로 작업 종류를 정함: 짐 집은 스프레더가 다가오면 양하, 빈 스프레더가 오고 착지 자리에 컨테이너가 서 있으면(앞 3초의
         70% 넘게) 선적. 모르면 그대로 둠. 양하로 정한 사이클은 짐 상태가 잠깐 빈 스프레더로 보여도 낮추지 않습니다(HDS를 덜 켜지 않게)."""
@@ -6990,10 +7034,11 @@ class YTDischargeMonitor:
                     # PLC 낙하 위치 방식(2-2 226): 켜는 시점은 PLC, 위험구역은 격자 칸(12/10 사용자 "2번"). 하차 헤드는 driver_zones와
                     # 같은 기준(감시 중, 샤시가 F에 걸림, 헤드를 본 YT)
                     F = drop.get("box")
-                    heads = [u["head_box"] for u in self.snapshot["units"] if F is not None and u["armed"]
+                    heads = [yt_unit_head(u) for u in self.snapshot["units"] if F is not None and u["armed"]
                              and u["chassis_source"] != "chassis_only" and _yt_intersection(u["chassis_box"], F) > 0]
                     self.grid.update_plc(t, drop, heads, frame_size)
                 self.grid.add_stopped_heads(yt_stopped_heads(self.snapshot["units"]))
+                self.grid.add_edge_drivers(self.snapshot["units"])
                 self.snapshot["grid"] = dict(self.grid.view or {}, lines=self._grid_lines())
                 self.snapshot["grid_zones"] = self.grid.zones(drop)
             elif self.grid is not None and frame_size:
