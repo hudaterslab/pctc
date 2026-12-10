@@ -6291,6 +6291,25 @@ class YTGridZones:
         ln = next((x for x in lanes if x["id"] == lane_id), lanes[0] if lanes else None)
         return None if ln is None else (ln["landing"].get("40") or next(iter(ln["landing"].values())))
 
+    def _lane_land_size(self, lane_id, size):
+        """그 차선에서 배운 착지 상자(크기별, 없는 차선이면 None). 크기를 모르면 40ft.
+        shortcut: 배운 "20"이 없으면 40ft 상자 가운데에 긴 변 절반(226 실측 20ft 220 대 40ft 439px), 그 카메라 20ft를 배우면 그 값을 씀."""
+        ln = next((x for x in self.vision.lanes if x["id"] == lane_id), None)
+        if ln is None or not ln.get("landing"):
+            return None
+        land = ln["landing"]
+        if str(size) in land:
+            return list(land[str(size)])
+        box = list(land.get("40") or next(iter(land.values())))
+        if str(size) != "20" or "40" not in land:
+            return box
+        cx, cy = (box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0
+        if box[3] - box[1] >= box[2] - box[0]:   # 세로 차선: 긴 변이 y
+            h = (box[3] - box[1]) / 4.0
+            return [box[0], cy - h, box[2], cy + h]
+        w = (box[2] - box[0]) / 4.0
+        return [cx - w, box[1], cx + w, box[3]]
+
     # ---------- 판정 ----------
     def update(self, t, drop, objects, frame_size):
         """영상 크레인 상태 drop을 받아 켜는 시점(drop open·hds_open)을 바꾸고 칸 구역(view)을 정합니다."""
@@ -6383,7 +6402,10 @@ class YTGridZones:
         if F is not None and lane is not None and self.fh:
             Fm = [float(np.median([f[k] for _, f in self.fh])) for k in range(4)]
             land = self._lane_land(lane)
-            W_, D_ = self._work_cells((self.cols_of(land) if land else None) or self.cols_of(Fm), self.rows_of(Fm))
+            # 행도 배운 착지 자리(차선·크기별)로 고정(12/10 사용자): 같은 차선·크기면 착지 가운데가 90% 3~4px 안이었음(12/09 탑 4대
+            # 차선마다 59~88번, 20ft 가운데 = 40ft 가운데). 실시간 F(스프레더 상자 13~21px 흔들림)는 켜는 조건에만 씀
+            rows_box = self._lane_land_size(lane, vs.get("size")) or Fm
+            W_, D_ = self._work_cells((self.cols_of(land) if land else None) or self.cols_of(Fm), self.rows_of(rows_box))
         T_ = self._traffic(t, objects, hang)
         drv, src = [], None
         self._head_mem(t)
