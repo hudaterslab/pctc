@@ -7438,10 +7438,12 @@ class YTZonePersonDetector(_YTDetectorBase):
     이하면 머문 시간을 이어 셉니다(검출 깜빡임). static_person_sec가 0보다 크면 그 시간 넘게 제자리(static_person_px 안)인
     "사람"은 물체(콘 더미 등)로 보고 뺍니다(_StaticSpots, 감시 창과 관계없이 늘 셈)."""
     gui_name = "YT ZONE PERSON"
-    # 같은 사람이 구역에 계속 있으면 쿨다운마다 다시 알람합니다. 쿨다운은 카메라 하나에 하나입니다(12/07 사용자 결정, 옛 방식):
-    # 사람(추적 번호)마다 세면 작은 사람이 움직일 때마다 새 번호를 받아 4호기 246이 하루 679건을 냈습니다(옛 방식이면 40건).
+    # 같은 사람이 구역에 계속 있으면 쿨다운마다 다시 알람합니다. 쿨다운은 사람(추적 번호)마다입니다(12/10 사용자, 위험구역·운전자 하차
+    # 같이). 12/01~12/07에 번호만으로 셌더니 작은 상자가 몇 초마다 새 번호를 받아 4호기 246이 하루 679건을 냈습니다(카메라 하나면 40건).
+    # 그래서 알람 낸 사람 자리를 기억해(remember), 그 번호가 사라진 뒤 same_spot_sec 안에 그 자리에 나타난 새 번호는 쿨다운이 끝날
+    # 때까지 같은 사람으로 봅니다(_same_as_fired).
     alarm_once_per_object = False
-    cooldown_per_object = False
+    cooldown_per_object = True
 
     def __init__(self, config, roi_poly=None, roi_lines=None):
         super().__init__(config, roi_poly, roi_lines)
@@ -7450,6 +7452,31 @@ class YTZonePersonDetector(_YTDetectorBase):
         self.inside_since = {}   # 추적 번호 -> 구역 안으로 처음 잡힌 시각
         self.missed = {}         # 추적 번호 -> 구역 안으로 안 잡힌 연속 프레임 수
         self.last_inside = {}    # 추적 번호 -> 구역 안으로 마지막으로 잡힌 시각(기준 전에 나간 사람 로그용)
+        self.fired = {}          # 알람 낸 사람 추적 번호 -> {"box": 마지막 상자, "t": 알람 시각, "seen": 마지막으로 본 시각}
+        self._t = None           # 마지막 판정 시각(remember가 씀)
+
+    def remember(self, tid, box):
+        """Camera가 이 판정기의 이벤트를 실제로 낸 뒤 부릅니다(쿨다운에 막힌 판정은 기억하지 않음).
+        tid는 이벤트 번호(TOPDOWN_TID_BASE + 추적 번호, _yt_event_object)라 추적 번호로 바꿔 기억합니다."""
+        if self._t is not None:
+            self.fired[int(tid) - TOPDOWN_TID_BASE] = {"box": [float(v) for v in box[:4]], "t": self._t, "seen": self._t}
+
+    def _same_as_fired(self, person, t, visible, camera_key):
+        """쿨다운 안에 알람 낸 사람이 사라지고 same_spot_sec 안에 그 자리(상자를 사방 same_spot_grow배 넓힘)에 나타난 새 번호면
+        그 사람으로 보고 기억을 이 번호로 옮깁니다(옮겼으면 True). 기억에 있는 번호의 판정은 same_person으로 표시돼 Camera가 안 냅니다."""
+        gap, grow = float(self.config.get("same_spot_sec", 5.0)), float(self.config.get("same_spot_grow", 0.5))
+        for tid, spot in list(self.fired.items()):
+            if tid == person.tid or tid in visible or t - spot["seen"] > gap:
+                continue
+            x1, y1, x2, y2 = spot["box"]
+            g = max(x2 - x1, y2 - y1) * grow
+            if _yt_intersection(person.box, [x1 - g, y1 - g, x2 + g, y2 + g]) > 0:
+                self.fired[person.tid] = dict(spot, box=[float(v) for v in person.box[:4]], seen=t)
+                del self.fired[tid]
+                logger.info(f"[YT ZONE] cam={camera_key} 사람 tid={person.tid}는 {t - spot['seen']:.1f}초 전 사라진 tid={tid}"
+                            f"(알람 {t - spot['t']:.0f}초 전) 자리라 같은 사람으로 보고 쿨다운까지 알람 안 함")
+                return True
+        return False
 
     def danger_zones(self, snapshot):
         """감시 중인 YT마다 (YT 상태, 위험구역 [x1, y1, x2, y2]). 화면(Camera.draw)도 이 구역을 그립니다.
@@ -7528,6 +7555,16 @@ class YTZonePersonDetector(_YTDetectorBase):
             persons = [person for person in persons if point_in_polygon(roi, *_yt_center(person.box))]
         if self.static is not None and t is not None:
             self.static.update(t, [person.box for person in persons])
+        visible = {person.tid for person in persons}
+        if t is not None:
+            self._t = t
+            cool = float(self.config.get("cooldown_sec", 600))
+            self.fired = {tid: s for tid, s in self.fired.items() if t - s["t"] < cool}   # 쿨다운 지난 기억은 버림
+            for person in persons:
+                if person.tid in self.fired:
+                    self.fired[person.tid].update(box=[float(v) for v in person.box[:4]], seen=t)
+                else:   # 구역·머무름과 관계없이 바로 옮김(번호가 짧게 여러 번 바뀌어도 자리가 이어지게)
+                    self._same_as_fired(person, t, visible, kwargs.get('camera_key'))
         if t is None or not zones:
             self._log_left(kwargs.get('camera_key'), list(self.inside_since), "감시가 끝남")
             self.inside_since, self.missed, self.last_inside = {}, {}, {}
@@ -7573,6 +7610,7 @@ class YTZonePersonDetector(_YTDetectorBase):
                 'privacy_tracks': kwargs.get('privacy_tracks', []),
                 'privacy_fid': fid,
                 'objects': [obj],
+                'same_person': person.tid in self.fired,   # 쿨다운 안에 알람 낸 사람(번호가 바뀐 경우 포함): Camera가 안 냄, 화면 표시는 함
                 'decision_trace': {
                     'detector': 'YTZonePersonDetector',
                     'reason': 'driver_alighting_zone' if unit.get("hds_kind") == "driver" else 'person_in_discharge_danger_zone',
@@ -10200,7 +10238,7 @@ class Camera:
                     self._alerted_seen[tid] = now
                 already = handler.alarm_once_per_object and ename in self.alerted.get(tid, ())
                 cool_key = (ename, tid) if handler.cooldown_per_object else ename
-                if not already and (now - self.last_evt_t.get(cool_key, 0) >= cooldown):
+                if not already and not ev.get('same_person') and (now - self.last_evt_t.get(cool_key, 0) >= cooldown):
                     if ename == SEASIDE_PERSON_EVENT and not handler.group.claim(self.camera_key, now):
                         # 묶음 쿨다운: 같은 크레인의 다른 카메라가 방금 이벤트를 냈습니다(겹치는 화면의 같은 사람일 수 있음).
                         continue
@@ -10213,6 +10251,8 @@ class Camera:
                         continue
                     if ename == SEASIDE_PERSON_EVENT:
                         handler.remember(ev['bbox'])   # 이 자리는 비워질 때까지 다시 알람 안 함
+                    elif ename == YT_ZONE_PERSON_EVENT:
+                        handler.remember(tid, ev['bbox'])   # 번호가 바뀐 같은 사람을 쿨다운 동안 거름(_same_as_fired)
                     event_ts_dt = now_kst()
                     event_ts = event_ts_dt.isoformat()
                     event_fid = int(ev.get('fid', fid))
@@ -10351,7 +10391,7 @@ class Camera:
 
                 else:
                     cooldown_remaining = max(0.0, cooldown - (now - self.last_evt_t.get(cool_key, 0)))
-                    reason = "alerted" if already else "cooldown"
+                    reason = "alerted" if already else "same_person" if ev.get('same_person') else "cooldown"
                     # 같은 객체가 ROI에 머무는 동안 프레임마다 같은 줄이 반복되므로, 객체마다 이유가 바뀔 때만 남깁니다.
                     if self._suppress_logged.get((ename, tid)) != reason:
                         if len(self._suppress_logged) > 2000:
