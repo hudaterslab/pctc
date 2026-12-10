@@ -6749,6 +6749,7 @@ class YTDischargeMonitor:
         self.gantry_at = None   # PLC gantry_cmd가 마지막으로 true였던 시각
         self.pass_q, self.pass_first, self.pass_stood = {}, {}, set()   # 빈 샤시 통과: 샤시 추적 번호별 1초 기록·F 아래 처음 본 시각·섰음
         self.pass_since = self.pass_last = self.pass_F = None   # pass_F: (시각, 마지막 착지 자리 F)
+        self.pass_spots = {}   # 착지 자리 아래 섰던 샤시·컨테이너 추적 번호 → (마지막으로 본 시각, 상자): 새 번호가 그 자리에서 나오면 섰던 것
         # PLC 낙하 위치 방식(카메라 설정 yt_head_crush.plc_drop, 226 보정값이라 코드 기본값 없음, _plc_drop). 값이 빠지면 안 씀.
         drop_cfg = self.config.get("plc_drop")
         missing = [k for k in ("ref_w", "ref_h", "land_t0", "land_x0", "land_q", "land_y", "width_px", "len_px",
@@ -6962,9 +6963,9 @@ class YTDischargeMonitor:
             self.units = [unit for unit in self.units if unit.kept_until == t or t - unit.last_seen <= cfg["release_sec"]]
             self._log_plc(target)
             if drop is not None:
-                drop["pass_hit"] = self._pass_chassis(t, chassis, drop, frame_size)
+                drop["pass_hit"] = self._pass_chassis(t, chassis, drop, frame_size, containers)
             else:
-                self._pass_chassis(t, (), None, frame_size)
+                self._pass_chassis(t, chassis, None, frame_size, containers)
             self.snapshot = {"timestamp": t, "units": [unit.view(t, cfg) for unit in self.units], "drop": drop,
                              "lane_dir": self.lane_dir}
             if self.grid is not None and drop is not None and frame_size:
@@ -7255,20 +7256,21 @@ class YTDischargeMonitor:
         for o in containers:
             s["tank" if o.name.startswith("TANK") else "container"] += 1
 
-    def _pass_chassis(self, t, chassis, drop, frame_size):
+    def _pass_chassis(self, t, chassis, drop, frame_size, others=()):
         """빈 샤시 통과(12/10 사용자 "예상 착지 지점이 생성된 시점에 그 아래를 지나가는 빈 샤시 YT가 2초간 감지되면 헤드압착",
         "지나가는 샤시만"): 헤드압착 창이 열려(drop open) F가 있을 때, F와 pass_chassis_min_ioa 넘게 겹친 빈·반 샤시가 통째로
         (앞뒤 끝이 같은 쪽으로, 화면 끝에 닿은 끝은 빼고) 최근 1초에 F 길이 × pass_chassis_min_speed 넘게 움직이면 지나가는 샤시로 보고,
         열린 F 아래 처음 들어온 때부터 pass_chassis_hold_sec 넘으면 hit.
-        착지 자리(F, 창이 닫혀도 30초 기억) 아래 1초 가까이 서 있었던 샤시는 빼고(짐 받는 샤시, 짐 받고 떠나는 샤시), 창과 상관없이
-        기억합니다(PLC carry 창은 선적에서 짐을 들어 올린 뒤에도 열려, 그때 떠나는 YT가 창이 닫힌 동안 서 있었을 수 있음).
-        추적 번호가 바뀐 샤시(1초 안에 사라진 번호 자리와 겹침)는 서 있었음·처음 들어온 시각을 이어받습니다.
+        뺄 것(섰던 것): 착지 자리(F, 창이 닫혀도 30초 기억) 아래 앞뒤 끝이 다 1초 가까이 멈춘 샤시·컨테이너(others). 창과 상관없이
+        기억하고, 그 자리(60초)에서 새 번호로 나온 빈 샤시도 섰던 것으로 봅니다. PLC carry 창은 선적에서 짐을 들어 올린 뒤에도 열려,
+        컨테이너 실은 채 서 있던 YT가 짐을 들자 새 번호 빈 샤시로 바로 떠날 수 있어서입니다. 한쪽 끝만 움직이면(짐에 가림) 셈도 빼기도
+        안 합니다. 추적 번호가 바뀐 샤시(1초 안에 사라진 번호 자리와 겹침)는 F 아래 처음 들어온 시각을 이어받습니다.
         12/09 새 모델 검출 4.5시간(탑 4대): 창이 열린 동안 F 아래 빈 샤시 97건은 짐 받으려고 서 있던 샤시였고 통째 이동은 2초에
         F 길이의 3% 안이었습니다(짐이 내려오며 상자 한쪽 끝만 바뀌는 것은 통째 이동이 아님)."""
         cfg = self.config
         hold = float(cfg.get("pass_chassis_hold_sec") or 0)
         if hold <= 0 or not frame_size:
-            self.pass_q, self.pass_first, self.pass_stood = {}, {}, set()
+            self.pass_q, self.pass_first, self.pass_stood, self.pass_spots = {}, {}, set(), {}
             self.pass_since = self.pass_last = self.pass_F = None
             return None
         box = drop.get("box") if drop is not None else None
@@ -7281,40 +7283,46 @@ class YTDischargeMonitor:
         def ioa(b, F):
             return _yt_intersection(b, F) / max(_yt_box_area(b), 1e-6) if F is not None else 0.0
 
+        def near(b, c):
+            return calculate_iou(b, c) >= 0.3 or _yt_point_in_box(_yt_center(b), c)
+
         ref = Fs or [0.0, 0.0, 0.0, 0.6 * float(frame_size[1])]   # 착지 자리를 아직 모르면 세로 차선·화면 높이 60%
         a = 1 if ref[3] - ref[1] >= ref[2] - ref[0] else 0       # 차선 방향 축(F의 긴 쪽)
         edge = float(frame_size[a])
         v_min = float(cfg["pass_chassis_min_speed"]) * (ref[a + 2] - ref[a])
-        seen = {o.tid for o in chassis}
+        objs = [(o, True) for o in chassis] + [(o, False) for o in others]
+        seen = {o.tid for o, _ in objs}
         gone = [(k, q[-1][1]) for k, q in self.pass_q.items() if k not in seen and t - q[-1][0] <= 1.0]
+        self.pass_spots = {k: v for k, v in self.pass_spots.items() if t - v[0] <= 60.0}
         best = None
-        for o in chassis:
+        for o, is_chassis in objs:
             if o.tid not in self.pass_q:
+                if any(near(o.box, sb) for _, sb in self.pass_spots.values()):
+                    self.pass_stood.add(o.tid)   # 섰던 자리에서 나온 새 번호(짐 들린 뒤 보이는 빈 샤시, 번호 바뀜)
                 for k, last in gone:
-                    if calculate_iou(o.box, last) >= 0.3 or _yt_point_in_box(_yt_center(o.box), last):
-                        if k in self.pass_stood:
-                            self.pass_stood.add(o.tid)
-                        if k in self.pass_first:
-                            self.pass_first.setdefault(o.tid, self.pass_first[k])
+                    if k in self.pass_first and near(o.box, last):
+                        self.pass_first.setdefault(o.tid, self.pass_first[k])
             q = self.pass_q.setdefault(o.tid, deque())
             q.append((t, list(o.box)))
             while len(q) > 2 and t - q[1][0] >= 1.0:
                 q.popleft()
-            span, speed = t - q[0][0], None
+            span, moving = t - q[0][0], False
             if span >= 0.8 - 1e-6:   # 1초 가까이 봐야 셈(감시 없을 때 추론 초당 3장)
                 b0, b1 = q[0][1], q[-1][1]
                 free = [b1[k] - b0[k] for k in (a, a + 2) if 2.0 < min(b0[k], b1[k]) and max(b0[k], b1[k]) < edge - 2.0]
-                same = len(free) > 0 and (len(free) == 1 or free[0] * free[1] > 0)
-                speed = min(abs(d) for d in free) / span if same else 0.0
-                if speed < v_min and ioa(o.box, Fs) >= min_ioa:
-                    self.pass_stood.add(o.tid)
+                lim = v_min * span
+                if free and all(abs(d) < lim for d in free):
+                    if ioa(o.box, Fs) >= min_ioa:
+                        self.pass_stood.add(o.tid)
+                moving = bool(free) and (len(free) == 1 or free[0] * free[1] > 0) and min(abs(d) for d in free) >= lim
+            if o.tid in self.pass_stood:
+                self.pass_spots[o.tid] = (t, list(o.box))
             r = ioa(o.box, Fo)
-            if r < min_ioa:
+            if not is_chassis or r < min_ioa:
                 continue
             self.pass_first.setdefault(o.tid, t)
-            if speed is not None and speed >= v_min and o.tid not in self.pass_stood and (
-                    best is None or self.pass_first[o.tid] < best[0]):
-                best = (self.pass_first[o.tid], o, r, speed)
+            if moving and o.tid not in self.pass_stood and (best is None or self.pass_first[o.tid] < best[0]):
+                best = (self.pass_first[o.tid], o, r, (q[-1][1][a] - q[0][1][a]) / span)
         for k in [k for k, q in self.pass_q.items() if t - q[-1][0] > 1.0]:   # 1초 넘게 안 보임
             self.pass_q.pop(k)
             self.pass_first.pop(k, None)
@@ -7328,7 +7336,7 @@ class YTDischargeMonitor:
         self.pass_last = t
         first, o, r, speed = best
         return {"sec": round(t - self.pass_since, 2), "hold_sec": hold, "box": list(o.box), "tid": o.tid, "label": o.name,
-                "score": o.score, "class_id": o.cls, "ioa": round(r, 3), "speed_px": round(speed, 1),
+                "score": o.score, "class_id": o.cls, "ioa": round(r, 3), "speed_px": round(abs(speed), 1),
                 "min_ioa": min_ioa, "reason": "empty_chassis_passing_under_load"}
 
     def _log_plc(self, target):
