@@ -5158,8 +5158,8 @@ YT_DEFAULT_CONFIG = {
     "vision_grid": None,
     "grid_col_split": 2,         # 흰 점선 칸 하나를 몇 열로 나눌지(12/10 사용자 "20×20": 2 → 20열 반 칸, 1이면 예전 10열)
     "grid_side_cols": 1,         # 옆 위험구역: 작업 칸 열 ± 이 열(20열이면 반 칸, 12/10 사용자 "작업 차선 + 반 차선까지만")
-    # 작업+옆 위험구역은 사람 상자 전체가 들어와야 안으로 봄(12/10 사용자 "사람 객체가 다 들어왔을 때"). False면 예전처럼
-    # 조금만 겹쳐도 안. 운전자 하차·차 진행 차로 구역은 그대로 조금만 겹쳐도 안.
+    # 격자 구역(작업+옆 위험구역·운전자 하차·차 진행 차로)은 사람 상자 전체가 들어와야 안으로 봄(12/10 사용자 "사람 객체가
+    # 다 들어왔을 때", 이어서 "전부 완전 진입"). False면 예전처럼 조금만 겹쳐도 안. 격자가 아닌 구역(PLC·스프레더 방식)은 늘 조금만 겹쳐도 안.
     "grid_person_full_inside": True,
     "grid_side_rows": 2,         # 옆 위험구역: 작업 칸 행 ± 이 행
     "lane_dir": 0,               # 작업 차선 진행 방향 기본값(+1 화면 아래, -1 위, 0 모름). 작업 칸을 달린 YT 2대 넘게 같은 쪽이면 그 값
@@ -7321,9 +7321,9 @@ class YTZonePersonDetector(_YTDetectorBase):
         for person in persons:
             x1, y1, x2, y2 = person.box[:4]
             corners = ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
-            # 격자 작업+옆 위험구역은 사람 상자 네 모서리가 모두 안이어야(12/10 사용자), 그 밖 구역은 조금만 겹쳐도 안
+            # 격자 구역(작업·하차·차로)은 사람 상자 네 모서리가 모두 안이어야(12/10 사용자), 격자가 아닌 구역은 조금만 겹쳐도 안
             hits = [(unit, zone) for unit, zone in zones
-                    if (all(point_in_polygon(zone, x, y) for x, y in corners) if full and unit.get("grid") == "work"
+                    if (all(point_in_polygon(zone, x, y) for x, y in corners) if full and unit.get("grid")
                         else _yt_box_touches_polygon(person.box, zone))]
             if not hits:
                 continue
@@ -7363,7 +7363,7 @@ class YTZonePersonDetector(_YTDetectorBase):
                     'lane_dir': snapshot.get("lane_dir"),
                     'danger_zone_width_ratio': float(self.config["danger_zone_width_ratio"]),
                     'inside_sec': round(t - since, 2), 'person_hold_sec': hold,
-                    'grid': unit.get("grid"), 'full_inside': bool(full and unit.get("grid") == "work"),
+                    'grid': unit.get("grid"), 'full_inside': bool(full and unit.get("grid")),
                     'plc': unit["plc"],
                 },
             })
