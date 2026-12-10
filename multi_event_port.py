@@ -5210,6 +5210,12 @@ YT_DEFAULT_CONFIG = {
     "vision_min_ioa": 0.6,
     "vision_head_score": 0.5,
     "vision_min_shift": 0.1,
+    # 빈 샤시 통과(12/10 사용자, YTDischargeMonitor._pass_chassis): 헤드압착 창이 열려 F가 있을 때 그 아래를 지나가는 빈·반 샤시가
+    # pass_chassis_hold_sec 넘게 보이면 헤드압착. 지나감 = 앞뒤 끝이 같은 쪽으로 1초에 F 길이 × pass_chassis_min_speed 넘게 움직임.
+    # F 아래 서 있던 샤시(짐 받는 샤시·짐 받고 떠나는 샤시)는 F를 벗어날 때까지 뺍니다. hold 0이면 끔.
+    "pass_chassis_hold_sec": 2.0,
+    "pass_chassis_min_ioa": 0.3,
+    "pass_chassis_min_speed": 0.05,
     # 영상 크레인 상태의 HDS 위험구역 폭(사람 진입 설정): 작업 차선(YT가 선 차선) 전체 + 좌우로 이 차선 수만큼(12/09 사용자: 작업 차선과
     # 좌우 차선 절반씩). 차선 폭은 vision_map 차선의 lane_px(녹화에서 옆 차선 YT 간격으로 잼, 착지 높이 px). lane_px가 없으면
     # danger_zone_width_ratio(40ft 길이 비율)를 씁니다. 바닥 흰 점선은 차선이 아니라 약 2.5m 눈금입니다(12/05).
@@ -6741,6 +6747,8 @@ class YTDischargeMonitor:
         self.spreader_seen = None   # 화면에 스프레더가 마지막으로 보인 시각(영상 방식 위험구역)
         self.ground_len = None   # 땅 높이 40ft 길이(픽셀): 감시를 켠 컨테이너·빈 샤시 YT에서 배움(spreader_units 땅 자리 계산)
         self.gantry_at = None   # PLC gantry_cmd가 마지막으로 true였던 시각
+        self.pass_q, self.pass_first, self.pass_stood = {}, {}, set()   # 빈 샤시 통과: 샤시 추적 번호별 1초 기록·F 아래 처음 본 시각·섰음
+        self.pass_since = self.pass_last = self.pass_F = None   # pass_F: (시각, 마지막 착지 자리 F)
         # PLC 낙하 위치 방식(카메라 설정 yt_head_crush.plc_drop, 226 보정값이라 코드 기본값 없음, _plc_drop). 값이 빠지면 안 씀.
         drop_cfg = self.config.get("plc_drop")
         missing = [k for k in ("ref_w", "ref_h", "land_t0", "land_x0", "land_q", "land_y", "width_px", "len_px",
@@ -6953,6 +6961,10 @@ class YTDischargeMonitor:
                     unit.log_restart(t, cfg, f"{what} {gone:.1f}초 동안 안 보임(기준 {cfg['release_sec']:g}초)")
             self.units = [unit for unit in self.units if unit.kept_until == t or t - unit.last_seen <= cfg["release_sec"]]
             self._log_plc(target)
+            if drop is not None:
+                drop["pass_hit"] = self._pass_chassis(t, chassis, drop, frame_size)
+            else:
+                self._pass_chassis(t, (), None, frame_size)
             self.snapshot = {"timestamp": t, "units": [unit.view(t, cfg) for unit in self.units], "drop": drop,
                              "lane_dir": self.lane_dir}
             if self.grid is not None and drop is not None and frame_size:
@@ -7243,6 +7255,82 @@ class YTDischargeMonitor:
         for o in containers:
             s["tank" if o.name.startswith("TANK") else "container"] += 1
 
+    def _pass_chassis(self, t, chassis, drop, frame_size):
+        """빈 샤시 통과(12/10 사용자 "예상 착지 지점이 생성된 시점에 그 아래를 지나가는 빈 샤시 YT가 2초간 감지되면 헤드압착",
+        "지나가는 샤시만"): 헤드압착 창이 열려(drop open) F가 있을 때, F와 pass_chassis_min_ioa 넘게 겹친 빈·반 샤시가 통째로
+        (앞뒤 끝이 같은 쪽으로, 화면 끝에 닿은 끝은 빼고) 최근 1초에 F 길이 × pass_chassis_min_speed 넘게 움직이면 지나가는 샤시로 보고,
+        열린 F 아래 처음 들어온 때부터 pass_chassis_hold_sec 넘으면 hit.
+        착지 자리(F, 창이 닫혀도 30초 기억) 아래 1초 가까이 서 있었던 샤시는 빼고(짐 받는 샤시, 짐 받고 떠나는 샤시), 창과 상관없이
+        기억합니다(PLC carry 창은 선적에서 짐을 들어 올린 뒤에도 열려, 그때 떠나는 YT가 창이 닫힌 동안 서 있었을 수 있음).
+        추적 번호가 바뀐 샤시(1초 안에 사라진 번호 자리와 겹침)는 서 있었음·처음 들어온 시각을 이어받습니다.
+        12/09 새 모델 검출 4.5시간(탑 4대): 창이 열린 동안 F 아래 빈 샤시 97건은 짐 받으려고 서 있던 샤시였고 통째 이동은 2초에
+        F 길이의 3% 안이었습니다(짐이 내려오며 상자 한쪽 끝만 바뀌는 것은 통째 이동이 아님)."""
+        cfg = self.config
+        hold = float(cfg.get("pass_chassis_hold_sec") or 0)
+        if hold <= 0 or not frame_size:
+            self.pass_q, self.pass_first, self.pass_stood = {}, {}, set()
+            self.pass_since = self.pass_last = self.pass_F = None
+            return None
+        box = drop.get("box") if drop is not None else None
+        if box is not None:
+            self.pass_F = (t, list(box))
+        Fs = self.pass_F[1] if self.pass_F is not None and t - self.pass_F[0] <= 30.0 else None   # 섰는지 보는 착지 자리
+        Fo = box if box is not None and drop.get("open") else None                               # 지나감을 세는 자리(창 열림)
+        min_ioa = float(cfg["pass_chassis_min_ioa"])
+
+        def ioa(b, F):
+            return _yt_intersection(b, F) / max(_yt_box_area(b), 1e-6) if F is not None else 0.0
+
+        ref = Fs or [0.0, 0.0, 0.0, 0.6 * float(frame_size[1])]   # 착지 자리를 아직 모르면 세로 차선·화면 높이 60%
+        a = 1 if ref[3] - ref[1] >= ref[2] - ref[0] else 0       # 차선 방향 축(F의 긴 쪽)
+        edge = float(frame_size[a])
+        v_min = float(cfg["pass_chassis_min_speed"]) * (ref[a + 2] - ref[a])
+        seen = {o.tid for o in chassis}
+        gone = [(k, q[-1][1]) for k, q in self.pass_q.items() if k not in seen and t - q[-1][0] <= 1.0]
+        best = None
+        for o in chassis:
+            if o.tid not in self.pass_q:
+                for k, last in gone:
+                    if calculate_iou(o.box, last) >= 0.3 or _yt_point_in_box(_yt_center(o.box), last):
+                        if k in self.pass_stood:
+                            self.pass_stood.add(o.tid)
+                        if k in self.pass_first:
+                            self.pass_first.setdefault(o.tid, self.pass_first[k])
+            q = self.pass_q.setdefault(o.tid, deque())
+            q.append((t, list(o.box)))
+            while len(q) > 2 and t - q[1][0] >= 1.0:
+                q.popleft()
+            span, speed = t - q[0][0], None
+            if span >= 0.8 - 1e-6:   # 1초 가까이 봐야 셈(감시 없을 때 추론 초당 3장)
+                b0, b1 = q[0][1], q[-1][1]
+                free = [b1[k] - b0[k] for k in (a, a + 2) if 2.0 < min(b0[k], b1[k]) and max(b0[k], b1[k]) < edge - 2.0]
+                same = len(free) > 0 and (len(free) == 1 or free[0] * free[1] > 0)
+                speed = min(abs(d) for d in free) / span if same else 0.0
+                if speed < v_min and ioa(o.box, Fs) >= min_ioa:
+                    self.pass_stood.add(o.tid)
+            r = ioa(o.box, Fo)
+            if r < min_ioa:
+                continue
+            self.pass_first.setdefault(o.tid, t)
+            if speed is not None and speed >= v_min and o.tid not in self.pass_stood and (
+                    best is None or self.pass_first[o.tid] < best[0]):
+                best = (self.pass_first[o.tid], o, r, speed)
+        for k in [k for k, q in self.pass_q.items() if t - q[-1][0] > 1.0]:   # 1초 넘게 안 보임
+            self.pass_q.pop(k)
+            self.pass_first.pop(k, None)
+            self.pass_stood.discard(k)
+        if best is None:
+            if self.pass_last is None or t - self.pass_last > 1.0:
+                self.pass_since = self.pass_last = None
+            return None
+        gap_ok = self.pass_last is not None and t - self.pass_last <= 1.0
+        self.pass_since = min(self.pass_since, best[0]) if gap_ok and self.pass_since is not None else best[0]
+        self.pass_last = t
+        first, o, r, speed = best
+        return {"sec": round(t - self.pass_since, 2), "hold_sec": hold, "box": list(o.box), "tid": o.tid, "label": o.name,
+                "score": o.score, "class_id": o.cls, "ioa": round(r, 3), "speed_px": round(speed, 1),
+                "min_ioa": min_ioa, "reason": "empty_chassis_passing_under_load"}
+
     def _log_plc(self, target):
         """PLC로 고른 YT가 바뀔 때 한 줄 남깁니다(plc_lanes 보정·오탐 분석용: 양하 때 CPS 차선 = 트롤리 차선이어야 맞음)."""
         note = None if target is None else (
@@ -7377,6 +7465,21 @@ class YTHeadCrushDetector(_YTDetectorBase):
                     'unit': None, 'cycle': drop["carry"], 'window': 'vision', 'hit': vhit, 'hold_sec': drop["hold_sec"],
                     'min_ioa': drop["min_ioa"], 'footprint': vhit["box"], 'head_box': vhit["head_box"],
                     'vision_state': vs["state"], 'lane': vs["lane"], 'size': vs["size"], 's': vs["s"], 'plc': None,
+                },
+            })
+        phit = (drop or {}).get("pass_hit")
+        if phit is not None and phit["sec"] >= phit["hold_sec"]:
+            # 빈 샤시 통과(12/10 사용자): 헤드압착 창이 열린 동안 예상 착지 자리 F 아래를 지나가는 빈·반 샤시
+            alarm = _yt_event_object(phit["label"], phit["box"], phit["score"], phit["tid"], phit["class_id"])
+            triggered.append({
+                'tid': alarm['tid'], 'bbox': [float(v) for v in phit["box"]],
+                'frame': frame.copy() if frame is not None else None, 'fid': fid,
+                'privacy_tracks': kwargs.get('privacy_tracks', []), 'privacy_fid': fid, 'objects': [alarm],
+                'decision_trace': {
+                    'detector': 'YTHeadCrushDetector', 'reason': phit["reason"], 'direction': phit["reason"],
+                    'unit': None, 'cycle': drop.get("carry"), 'window': 'pass', 'hit': phit, 'hold_sec': phit["hold_sec"],
+                    'min_ioa': phit["min_ioa"], 'footprint': drop.get("box"), 'chassis_box': phit["box"], 'head_box': None,
+                    'vision_state': (drop.get("vision") or {}).get("state"), 'lane': drop.get("lane"), 'plc': None,
                 },
             })
         for unit in snapshot.get("units", []):
