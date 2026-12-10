@@ -5210,6 +5210,12 @@ YT_DEFAULT_CONFIG = {
     "vision_min_ioa": 0.6,
     "vision_head_score": 0.5,
     "vision_min_shift": 0.1,
+    # 헤드를 못 본 YT(12/10 사용자, 3호기 236은 12/09 착지 42번 모두 헤드 못 봄): vision_nohead_chassis를 켜면 그 차선에 선 온 샤시
+    # (길이가 40ft 착지 상자 × vision_nohead_full_ratio 이상)의 헤드 쪽 끝(lane_dir: -1 화면 위·왼쪽, 1 아래·오른쪽)보다 F가
+    # vision_min_shift × L0 넘게 나가면 셈. 반 길이 물체(20ft·반 샤시)를 기준으로 쓰면 정상 작업에서 약 210px 넘쳐 보여 뺌
+    # (12/09 재생: 216 41사이클 중 14:27:35 위험 장면 하나만, 236 42사이클 0). 헤드 방향이 작업마다 바뀌는 카메라(226·246)는 끔.
+    "vision_nohead_chassis": False,
+    "vision_nohead_full_ratio": 0.8,
     # YT 통과(12/10 사용자, YTDischargeMonitor._pass_chassis): 헤드압착 창이 열려 F가 있을 때 그 아래를 지나가는 YT(헤드·빈·반 샤시)가
     # pass_chassis_hold_sec 넘게 보이면 헤드압착. 지나감 = 앞뒤 끝이 같은 쪽으로 1초에 F 길이 × pass_chassis_min_speed 넘게 움직임.
     # 착지 자리 아래 섰던 것(짐 받는 YT·짐 받고 떠나는 YT)은 뺍니다. hold 0이면 끔.
@@ -6186,20 +6192,30 @@ class VisionCraneState:
             # 기준 자리 R: 그 차선에 선 샤시·컨테이너, 없으면 배운 착지 상자. 예상 착지 자리 F가 R보다 헤드 쪽으로 착지 길이 ×
             # vision_min_shift 넘게 나가고 헤드와 vision_min_ioa 넘게 겹칠 때만 셈. 겹침만 보면 원근으로 샤시 끝에 걸쳐 잡힌 헤드가
             # 정상 하역에서도 F 안에 들어감(12/09 236 09:03 샤시 위 끝 헤드 상자 겹침 0.98, 216 차선 아래 헤드 0.4).
+            # 헤드를 못 보면(vision_nohead_chassis): 그 차선에 선 온 샤시(반 길이 물체 제외)의 헤드 쪽 끝(lane_dir)으로 나간 거리만 봄.
             head = self._standing(self.heads, ln["id"], t)
-            base = self._standing(self.bases, ln["id"], t) or (ln["landing"].get(self.size) or chassis)
+            standing = self._standing(self.bases, ln["id"], t)
+            base = standing or (ln["landing"].get(self.size) or chassis)
             driver = [head] if head is not None else []
             shift, ioa = 0.0, 0.0
+            a = 1 if axis == "y" else 0
+            L0 = float(ln["L0"].get(self.size) or next(iter(ln["L0"].values())))
             if head is not None:
-                a = 1 if axis == "y" else 0
                 shift = (base[a] - f[a]) if _yt_center(head)[a] < _yt_center(base)[a] else (f[a + 2] - base[a + 2])
                 ioa = _yt_intersection(head, f) / max(_yt_box_area(head), 1e-6)
-            L0 = float(ln["L0"].get(self.size) or next(iter(ln["L0"].values())))
-            if (self.state in self.HIT_COUNT and ioa >= float(cfg["vision_min_ioa"])
+                head_ok = ioa >= float(cfg["vision_min_ioa"])
+            else:
+                side = int(cfg.get("lane_dir") or 0)
+                head_ok = (bool(cfg.get("vision_nohead_chassis")) and side != 0 and standing is not None and f is not None
+                           and standing[a + 2] - standing[a] >= float(cfg["vision_nohead_full_ratio"]) * length)
+                if head_ok:
+                    shift = (standing[a] - f[a]) if side < 0 else (f[a + 2] - standing[a + 2])
+            if (self.state in self.HIT_COUNT and head_ok
                     and shift >= float(cfg["vision_min_shift"]) * L0):
                 self.hit_since = self.hit_since if self.hit_since is not None else t
                 hit = {"sec": t - self.hit_since, "box": list(f), "head_box": head, "ioa": round(ioa, 3),
-                       "shift_px": round(shift, 1), "base_box": [round(v, 1) for v in base], "reason": "head_under_load"}
+                       "shift_px": round(shift, 1), "base_box": [round(v, 1) for v in base],
+                       "reason": "head_under_load" if head is not None else "head_unseen_chassis"}
             else:
                 self.hit_since = None
         else:
@@ -6228,8 +6244,9 @@ class YTGridZones:
       HDS는 approach·landed 동안 켜고(작업 종류와 관계없이, 영상으로는 선적을 못 가림), 빈 샤시로 양하가 확인되지 않은 사이클은
       컨테이너를 들고 올라가는 동안(LOAD_LIFT)도 켭니다. 헤드압착은 approach 동안과 양하 착지 동안. 빈 스프레더가 올라가기 시작하면 끕니다.
     - 작업구역 W = 그 차선 배운 40ft 착지 자리 열(고정) × 예상 착지 상자 F(1초 가운데값) 행, 옆 위험구역 D = W 열 ± grid_side_cols,
-      행 ± grid_side_rows. 차 진행 차로 T = 최근 2초에 1행 넘게 차선 방향으로 달린 YT의 열 × 차 앞쪽 끝부터 진행 방향 화면 끝 행
-      (사용자 "진행 방향 뒤쪽은 위험이 아님"). 운전자 하차 = 멈춘 채 실제로 본 헤드 자리(짐작 안 함, 화면 밖으로 달려 나간 헤드 안 씀)를
+      행 ± grid_side_rows. 차 진행 차로 T = 최근 2초에 1행 넘게 차선 방향으로 달린 YT가 실제로 선 차선(점선 한 칸 = 2열, 상자가
+      비스듬히 넓게 잡혀도) × 지금 차 앞쪽 끝(헤드)부터 진행 방향 화면 끝 행(사용자 "진행 방향 뒤쪽은 위험이 아님", 12/10 "헤드 앞부터,
+      차선 2칸"). 운전자 하차 = 멈춘 채 실제로 본 헤드 자리(짐작 안 함, 화면 밖으로 달려 나간 헤드 안 씀)를
       옆 헤드 폭 × driver_zone_ratio, 앞뒤 헤드 길이 × driver_zone_len_ratio 키운 칸, HDS와 같은 때.
     - 카메라 밀림: grid_drift_check_sec마다 흰 점선 조각을 격자 열에 맞춰 재고, 3번 이어 grid_drift_min_px 넘게 밀리면 격자와 학습 지도를
       같은 값으로 옮깁니다(12/09 236 09:22:14 갠트리 이동 중 카메라가 17px 돌아감)."""
@@ -6254,6 +6271,12 @@ class YTGridZones:
         self.rows, self.flip = int(grid.get("rows", 20)), bool(grid.get("flip", False))
         self.offset = float(grid.get("offset_px", 0.0))   # ref px, 카메라 밀림을 더함
         self.vision, self.cfg, self.name = vision, cfg, name
+        # 높은 물체가 화면에서 밀리는 쪽(+1 오른쪽, -1 왼쪽, 0 모름): 착지 스프레더 → 컨테이너 dx(vision_map sp_to_ground)의 반대 부호.
+        # 12/10 216·236 오른쪽, 226·246 왼쪽(236은 헤드가 빈 샤시보다 오른쪽 끝이 +29px로 같은 쪽)
+        dxs = [float(g["dx"]) for ln in (getattr(vision, "lanes", None) or []) for g in (ln.get("sp_to_ground") or {}).values()
+               if isinstance(g, dict) and g.get("dx") is not None]
+        dx = float(np.median(dxs)) if dxs else 0.0
+        self.lean = -1 if dx > 10 else (1 if dx < -10 else 0)
         self.W = self.H = None
         self.sx = self.sy = 1.0
         self.phase, self.op = "idle", None
@@ -6576,7 +6599,7 @@ class YTGridZones:
         head_names = set(cfg["head_classes"])
         names = head_names | set(cfg["empty_chassis_classes"]) | set(cfg["container_classes"])
         work = self.cols_of(self._lane_land()) if self.vision.lanes else None
-        rh, alive, cur = self.rh(), set(), {}
+        rh, alive, cur, raw, young = self.rh(), set(), {}, {}, set()
         for o in objects:
             if o.name not in names or (o.name in cfg["container_classes"] and hang(o.box)):
                 continue
@@ -6590,6 +6613,9 @@ class YTGridZones:
             bm = [float(np.median([x[3][k] for x in last])) for k in range(4)]
             self.seen[tid] = (t, bm, o.name)
             cur[tid] = (o.name in head_names, bm, self._rigid_dir(q, rh))
+            raw[tid] = list(o.box)
+            if q[-1][0] - q[0][0] < 1.0:
+                young.add(tid)
             if o.name in head_names and work:
                 cc = self.cols_of(bm)
                 if cc and cc[1] >= work[0] - 1 and cc[0] <= work[1] + 1:
@@ -6604,10 +6630,17 @@ class YTGridZones:
             if tid in members:
                 self.moving.pop(tid, None)   # 헤드가 보이는 YT의 샤시·짐은 헤드로 판단(상자가 바뀌어도 안 달림)
                 continue
-            box, rev = bm, None
+            box, rev, rbox = bm, None, raw[tid]
             if is_head:
                 parts = [bm] + [cur[x][1] for x in groups.get(tid, [])]
                 box = [min(p[0] for p in parts), min(p[1] for p in parts), max(p[2] for p in parts), max(p[3] for p in parts)]
+                rparts = [rbox] + [raw[x] for x in groups.get(tid, [])]
+                rbox = [min(p[0] for p in rparts), min(p[1] for p in rparts), max(p[2] for p in rparts), max(p[3] for p in rparts)]
+                if not d and tid in young:
+                    # 헤드 추적 번호가 1초 안에 새로 붙으면(달리는 헤드는 번호가 자주 바뀜, 236 20:14:47~49 194→199→200) 헤드만으로
+                    # 달림을 못 보니, 묶인 짐·샤시가 모두 같은 쪽으로 통째로 달리면 그 방향을 씀
+                    ds = {cur[x][2] for x in groups.get(tid, [])} - {0}
+                    d = ds.pop() if len(ds) == 1 else 0
                 rev = bool(d) and ((bm[1] + bm[3]) / 2 - (box[1] + box[3]) / 2) * d < 0
             if d:
                 if tid not in self.moving and work and not rev:   # 후진은 차선 방향 표에 안 넣음
@@ -6617,9 +6650,9 @@ class YTGridZones:
                 if rev and (tid not in self.moving or self.moving[tid][2] != d):
                     logger.info(f"[YT GRID] {self.name} 후진하는 YT(헤드 {tid}, {'아래' if d > 0 else '위'}로): "
                                 f"샤시 끝부터 차 진행 차로를 그림")
-                self.moving[tid] = (t, box, d)
+                self.moving[tid] = (t, box, d, rbox)
             elif tid in self.moving:
-                self.moving[tid] = (self.moving[tid][0], box, self.moving[tid][2])
+                self.moving[tid] = (self.moving[tid][0], box, self.moving[tid][2], rbox)
         for tid in list(self.moving):
             if tid not in alive or t - self.moving[tid][0] > 3.0:
                 del self.moving[tid]
@@ -6628,11 +6661,28 @@ class YTGridZones:
                 del self.seen[tid]
                 self.trk.pop(tid, None)
         out = {}
-        for tid, (_, b, dirn) in self.moving.items():
-            cc, rr = self.cols_of(b), self.rows_of(b)
+        for tid, (_, b, dirn, rb) in self.moving.items():
+            # 열은 차가 실제로 선 차선(점선 한 칸, 1초 가운데 상자로), 행은 지금 상자 앞 끝부터(1초 가운데값은 달리는 만큼 뒤처짐)
+            cc, rr = self.cols_of(b) and self._ground_lane(b), self.rows_of(rb)
             if cc and rr:
                 out[tid] = (cc[0], cc[1], rr[1], self.rows - 1) if dirn > 0 else (cc[0], cc[1], 0, rr[0])
         return out
+
+    def _ground_lane(self, box):
+        """달리는 차가 실제로 선 차선의 열 (c0, c1): 점선 한 칸이 차선 하나(vision_grid lanes가 있으면 그 차선).
+        위에서 비스듬히 봐서 차 상자는 높이만큼 한쪽으로 넓게 잡혀(236 차선 하나 = 2열인데 상자가 4열에 걸침, 12/10 사용자 "실제 차선
+        차폭 2칸인데 4칸으로 잡음"), 밀리지 않는 쪽 상자 끝(땅에 닿은 차 옆면)에서 점선 칸 폭 0.3만큼 들어간 점이 든 차선을 고릅니다.
+        밀리는 쪽을 모르면(self.lean 0) 상자와 가장 많이 겹친 차선."""
+        y = (box[1] + box[3]) / 2.0
+        spans = self.lanes or [(k, k + 1) for k in range(len(self.dash_bounds) - 1)]
+        xs = [(self.X(a * self.split, y), self.X(b * self.split, y), a, b) for a, b in spans]
+        if self.lean:
+            g = float(np.median([(xb - xa) / (b - a) for xa, xb, a, b in xs]))
+            p = box[0] + 0.3 * g if self.lean > 0 else box[2] - 0.3 * g
+            best = min(xs, key=lambda s: 0.0 if s[0] <= p <= s[1] else min(abs(p - s[0]), abs(p - s[1])))
+        else:
+            best = max(xs, key=lambda s: min(box[2], s[1]) - max(box[0], s[0]))
+        return best[2] * self.split, best[3] * self.split - 1
 
     def _rigid_dir(self, q, rh):
         """2초 기록 q(t, cx, cy, 상자)의 상자가 통째로 세로로 한 행(rh) 넘게 움직였으면 방향(+1 아래, -1 위), 아니면 0.
@@ -6665,7 +6715,9 @@ class YTGridZones:
     @staticmethod
     def _yt_groups(cur):
         """헤드 추적 번호 → 같은 YT로 묶은 샤시·컨테이너 번호들. 헤드와 가로로 (좁은 폭의) 절반 넘게 겹치고, 헤드나 이미 묶인 상자와
-        세로 틈이 좁은 폭의 절반 안이면 붙입니다(가까운 것부터, 한 상자는 헤드 하나에만, 헤드끼리는 안 묶음)."""
+        세로 틈이 좁은 폭 안이면 붙입니다(가까운 것부터, 한 상자는 헤드 하나에만, 헤드끼리는 안 묶음). 12/10 탑 3대 기록에서 헤드와
+        바로 뒤 짐·샤시 틈은 좁은 폭의 0.4~0.9배(236 20ft 둘 실은 YT 71px = 0.6배), 다른 차는 1.1배 넘어서 폭 하나로 자릅니다
+        (절반이던 때는 짐이 따로 달려 구역이 차 가운데부터 생김)."""
         heads = {tid: v[1] for tid, v in cur.items() if v[0]}
         rest = {tid: v[1] for tid, v in cur.items() if not v[0]}
         groups = {h: [] for h in heads}
@@ -6677,7 +6729,7 @@ class YTGridZones:
                     if min(hb[2], b[2]) - max(hb[0], b[0]) < 0.5 * w:
                         continue
                     gap = min(max(0.0, max(p[1], b[1]) - min(p[3], b[3])) for p in [hb] + [cur[x][1] for x in groups[h]])
-                    if gap <= 0.5 * w and (best is None or gap < best[0]):
+                    if gap <= w and (best is None or gap < best[0]):
                         best = (gap, tid, h)
             if best is None:
                 break
@@ -6733,7 +6785,7 @@ class YTGridZones:
         for tid, rng in v["T"].items():
             q = self.quad(*rng)
             out.append(({"uid": f"T{tid}", "cycle": 0, "chassis_box": [q[0][0], q[0][1], q[2][0], q[2][1]], "plc": None,
-                         "grid": "traffic"}, q))
+                         "grid": "traffic", "lean": self.lean}, q))
         return out
 
     # ---------- 카메라 밀림 ----------
@@ -7564,8 +7616,9 @@ class YTHeadCrushDetector(_YTDetectorBase):
         vhit = (drop or {}).get("vision_hit")
         if vhit is not None and vhit["sec"] >= drop["hold_sec"]:
             # 영상 크레인 상태(VisionCraneState): 내려오는 짐의 예상 착지 자리에 그 차선 헤드가 hold_sec 넘게 들어감
-            head_id = TOPDOWN_CLASS_NAMES.index("YT_HEADER")
-            alarm = _yt_event_object("YT_HEADER", vhit["head_box"], 1.0, 0, head_id)
+            # 헤드를 못 보고 샤시로 센 경우(head_unseen_chassis)는 그 샤시가 알람 물체
+            label, obj = ("YT_HEADER", vhit["head_box"]) if vhit["head_box"] is not None else ("YT_CHASSIS_EMPTY", vhit["base_box"])
+            alarm = _yt_event_object(label, obj, 1.0, 0, TOPDOWN_CLASS_NAMES.index(label))
             vs = drop["vision"]
             triggered.append({
                 'tid': alarm['tid'], 'bbox': [float(v) for v in vhit["box"]],
@@ -7880,10 +7933,16 @@ class YTZonePersonDetector(_YTDetectorBase):
         full = bool(self.config.get("grid_person_full_inside", True))
         for person in persons:
             x1, y1, x2, y2 = person.box[:4]
-            corners = ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
-            # 격자 구역(작업·하차·차로)은 사람 상자 네 모서리가 모두 안이어야(12/10 사용자), 격자가 아닌 구역은 조금만 겹쳐도 안
+            # 격자 구역(작업·하차·차로)은 사람 상자 네 모서리가 모두 안이어야(12/10 사용자), 격자가 아닌 구역은 조금만 겹쳐도 안.
+            # 차 진행 차로(차선 2열)는 비스듬히 봐서 사람 상자도 머리 쪽이 lean 쪽으로 밀리니, 발이 있는 반대쪽 절반만 봄(12/10 236
+            # 20:30:02·246 04:03:57: 차 앞 같은 차선에 선 사람 상자가 기우는 쪽 차선 경계를 2~6px 넘어 빠지던 것)
+            def corners(unit):
+                lean = unit.get("lean") or 0
+                a = (x1 + x2) / 2 if lean < 0 else x1
+                b = (x1 + x2) / 2 if lean > 0 else x2
+                return ((a, y1), (b, y1), (b, y2), (a, y2))
             hits = [(unit, zone) for unit, zone in zones
-                    if (all(point_in_polygon(zone, x, y) for x, y in corners) if full and unit.get("grid")
+                    if (all(point_in_polygon(zone, x, y) for x, y in corners(unit)) if full and unit.get("grid")
                         else _yt_box_touches_polygon(person.box, zone))]
             if not hits:
                 continue
