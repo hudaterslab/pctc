@@ -6472,6 +6472,12 @@ class YTGridZones:
             self.lane_since = None
             self.lost = self.lost if self.lost is not None else t
             if (self.phase in ("approach", "rise") and t - self.lost > 1.5) or (self.phase == "landed" and t - self.lost > 5.0):
+                if self.phase == "rise":
+                    # 작업이 끝남(짐 들고·놓고 올라가 떠남): 이번 작업 YT 헤드 기억도 끝내고 그 뒤에 다시 본 헤드로만 새로 기억.
+                    # 떠나는 YT 헤드가 안 잡히면 지움 분기를 못 타 다음 작업 다가옴에 빈 차선 하차 구역(12/12 4-2 04:38·04:45)
+                    if self.head_mem is not None:
+                        logger.info(f"[YT GRID] {self.name} 하차 구역 헤드 기억 지움: 작업이 끝남")
+                    self.head_mem, self.head_gone = None, t
                 self._set_phase("idle", t, "스프레더가 작업 차선에서 안 잡힘")
         else:
             self.lost = None
