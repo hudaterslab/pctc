@@ -5250,6 +5250,10 @@ YT_DEFAULT_CONFIG = {
     "grid_stop_window_sec": 4.0,
     "grid_stop_s_max": 1.3,
     "grid_stop_memory_sec": 10.0,
+    # 컨테이너가 내려가는 중이면 높이 기준보다 높아도 셈: 초당 s가 이만큼 넘게 줄고 s ≤ grid_stop_desc_s_max(0이면 끔).
+    # 216·236·246은 착지 자리가 화면 끝에 가까워 s 1.13~1.21부터 스프레더 상자가 잘려 높이가 낮게 읽힘(12/11 계산), 높이 기준은 226에서만 뜻이 있음
+    "grid_stop_desc_rate": 0.0,
+    "grid_stop_desc_s_max": 1.6,
     # 영상 크레인 상태의 HDS 위험구역 폭(사람 진입 설정): 작업 차선(YT가 선 차선) 전체 + 좌우로 이 차선 수만큼(12/09 사용자: 작업 차선과
     # 좌우 차선 절반씩). 차선 폭은 vision_map 차선의 lane_px(녹화에서 옆 차선 YT 간격으로 잼, 착지 높이 px). lane_px가 없으면
     # danger_zone_width_ratio(40ft 길이 비율)를 씁니다. 바닥 흰 점선은 차선이 아니라 약 2.5m 눈금입니다(12/05).
@@ -6982,7 +6986,11 @@ class YTNormalStop:
             self.sp_hist.popleft()
         old = [x for x in self.sp_hist if t - x[0] >= 0.8]
         rising = bool(old) and s - old[-1][1] > 0.03
-        if not 0.85 <= s <= float(self.cfg["grid_stop_s_max"]) or rising:
+        # 내려가는 중(초당 grid_stop_desc_rate 넘게 s가 줄어듦)이면 grid_stop_desc_s_max까지 셈(0이면 끔, 12/11 사용자 "내려가는 속도 0.01로")
+        dr = float(self.cfg.get("grid_stop_desc_rate") or 0.0)
+        falling = (dr > 0 and bool(old) and (old[-1][1] - s) / max(t - old[-1][0], 1e-6) >= dr
+                   and s <= float(self.cfg.get("grid_stop_desc_s_max", 1.6)))
+        if s < 0.85 or rising or not (s <= float(self.cfg["grid_stop_s_max"]) or falling):
             return None, s, None
         return self._lane_of(*_yt_center(gb)), s, gb
 
