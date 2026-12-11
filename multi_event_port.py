@@ -6472,6 +6472,12 @@ class YTGridZones:
             self.lane_since = None
             self.lost = self.lost if self.lost is not None else t
             if (self.phase in ("approach", "rise") and t - self.lost > 1.5) or (self.phase == "landed" and t - self.lost > 5.0):
+                if self.phase == "rise":
+                    # 작업이 끝남(짐 들고·놓고 올라가 떠남): 이번 작업 YT 헤드 기억도 끝내고 그 뒤에 다시 본 헤드로만 새로 기억.
+                    # 떠나는 YT 헤드가 안 잡히면 지움 분기를 못 타 다음 작업 다가옴에 빈 차선 하차 구역(12/12 4-2 04:38·04:45)
+                    if self.head_mem is not None:
+                        logger.info(f"[YT GRID] {self.name} 하차 구역 헤드 기억 지움: 작업이 끝남")
+                    self.head_mem, self.head_gone = None, t
                 self._set_phase("idle", t, "스프레더가 작업 차선에서 안 잡힘")
         else:
             self.lost = None
@@ -7534,7 +7540,10 @@ class YTDischargeMonitor:
         if box is not None:
             self.pass_F = (t, list(box))
         Fs = self.pass_F[1] if self.pass_F is not None and t - self.pass_F[0] <= 30.0 else None   # 섰는지 보는 착지 자리
-        Fo = box if box is not None and drop.get("open") else None                               # 지나감을 세는 자리(창 열림)
+        # 지나감을 세는 자리(창 열림). 영상 방식에서 빈 스프레더가 높이 떠(HIGH) 기다리는 동안은 안 셈: 격자 approach는 HIGH에도 창을 열어
+        # 선적 자리로 들어오는 실은 YT의 헤드가 F를 지나가며 울렸음(12/10 22:12:10 246)
+        high = (drop.get("vision") or {}).get("state") == VisionCraneState.HIGH if drop is not None else False
+        Fo = box if box is not None and drop.get("open") and not high else None
         min_ioa = float(cfg["pass_chassis_min_ioa"])
 
         def ioa(b, F):
