@@ -5216,8 +5216,12 @@ YT_DEFAULT_CONFIG = {
     "vision_map": None,
     "vision_lost_sec": 1.5,
     # 12/10 22시 사용자 "0.5로 바꾸고": 12/09 현장 시험 헤드압착 3장면(216 14:27·226 14:13·14:23)을 13클래스 검출로 다시 돌리면 0.6은
-    # 226 14:23 하나만, 0.5는 셋 다 잡음(12/09 4.5시간 재생에서 0.5로 늘어난 다른 알람 0)
-    "vision_min_ioa": 0.5,
+    # 226 14:23 하나만, 0.5는 셋 다 잡음(12/09 4.5시간 재생에서 0.5로 늘어난 다른 알람 0).
+    # 12/11 사용자 "둘 다 푼 걸로" → 0.4(짐이 높을 때는 예상 착지 자리가 헤드와 0.3~0.48만 겹쳐 셈이 늦음, vision_hit_carry_high와 함께:
+    # 12/09 시험 216 14:27 4.0초·226 14:13 1.2초·14:23 1.8초 빨라짐, 탑 4대 이벤트 클립 100개 새 알람 0)
+    "vision_min_ioa": 0.4,
+    # 짐 든 스프레더가 차선 위 s 1.3보다 높게 떠 있어도(CARRY_HIGH) 헤드압착 시간을 셈(12/11 사용자). 거짓이면 예전처럼 1.3 아래부터
+    "vision_hit_carry_high": True,
     # 고정물(vision_map.fixed)을 거의 품은 스프레더 상자에서 고정물 쪽을 잘라 낸 뒤 남은 폭이 이보다 좁으면 스프레더로 안 봄(px, 1280 화면).
     # 12/10 236: 크레인 구조물만 잡힌 상자를 자르면 55~63px 띠가 남아 "높이 뜬 스프레더"로 보고 위험구역을 켰음. 구조물에 걸친 진짜 스프레더는 122px 남음
     "vision_fixed_min_width": 80,
@@ -5225,6 +5229,8 @@ YT_DEFAULT_CONFIG = {
     "vision_fixed_full_ratio": 0.85,
     "vision_head_score": 0.5,
     "vision_min_shift": 0.1,
+    # 헤드압착 셈 이어 세기(초, 12/11 사용자): 셈 조건이 이 시간 이하로 끊겼다 다시 맞으면 처음부터 다시 세지 않고 이어 셈. 0이면 끔.
+    "vision_hit_gap_sec": 0.0,
     # 헤드를 못 본 YT(12/10 사용자, 3호기 236은 12/09 착지 42번 모두 헤드 못 봄): vision_nohead_chassis를 켜면 그 차선에 선 온 샤시
     # (길이가 40ft 착지 상자 × vision_nohead_full_ratio 이상)의 헤드 쪽 끝(lane_dir: -1 화면 위·왼쪽, 1 아래·오른쪽)보다 F가
     # vision_min_shift × L0 넘게 나가면 셈. 반 길이 물체(20ft·반 샤시)를 기준으로 쓰면 정상 작업에서 약 210px 넘쳐 보여 뺌
@@ -6025,6 +6031,7 @@ class VisionCraneState:
         self.hist = deque()   # (t, cx, cy, 길이, 길이/폭, 상자), 3초
         self.state, self.since, self.lane, self.size, self.s = self.UNKNOWN, None, None, None, None
         self.last_sp = self.loaded_at = self.land_since = self.hit_since = None
+        self.chain = None     # 헤드압착 이어 세기 [처음 시작, 마지막으로 맞은 시각](chain_hit)
         self.pending = None   # (바꿀 상태, 처음 본 시각): 0.5초 이어져야 바꿈(LANDED는 land_since로 1.5초)
         self.heads = {}       # 차선 id → [그 자리에 처음 본 시각, 마지막으로 본 시각, 헤드 상자, 처음 본 자리 상자]
         self.bases = {}       # 차선 id → 같은 꼴: 그 차선에 선 샤시·컨테이너(헤드압착 기준 자리)
@@ -6049,7 +6056,13 @@ class VisionCraneState:
             if calculate_iou(b, q) >= 0.5:
                 return None
             if _yt_intersection(b, q) >= 0.6 * _yt_box_area(q) and b[2] - b[0] > q[2] - q[0]:
-                if _yt_center(q)[0] > _yt_center(b)[0]:
+                qc = _yt_center(q)[0]
+                keep_left = qc > _yt_center(b)[0]
+                # 상자 가운데가 고정물 가운데와 거의 같으면 1~2px 떨림에 남길 쪽이 바뀌어 차선이 잡혔다 빠짐: 차선 쪽을 남김
+                # (12/11 3-2 15:58 헤드압착 시험: 짐이 헤드 위·구조물 한가운데에 13초 떠 있는 동안 차선이 2초만 잡혀 미탐)
+                if abs(qc - _yt_center(b)[0]) <= float(self.cfg.get("vision_fixed_tie_px", 15)) and self.lanes:
+                    keep_left = min((sum(ln["x_band"]) / 2.0 for ln in self.lanes), key=lambda x: abs(x - qc)) < qc
+                if keep_left:
                     b[2] = q[0]
                 else:
                     b[0] = q[2]
@@ -6097,6 +6110,38 @@ class VisionCraneState:
         if t - seen[1] <= 0.5 or (seen[1] - seen[0] >= 2.0 and t - seen[1] <= float(self.cfg["head_memory_sec"])):
             return seen[2]
         return None
+
+    def chain_hit(self, t, drop):
+        """헤드압착 셈 이어 세기(12/11 사용자): 판정기로 가는 셈(격자 단계로 거른 뒤 vision_hit)이 vision_hit_gap_sec 이하로 끊겼다
+        다시 맞으면 처음 시작부터 셈(끊긴 동안도 시간에 넣음). 0이면 끔(지금과 같음).
+        12/11 3-2 16:05 시험은 셈이 1.3초 끊겨 알람이 3초 늦었고, 12/09 226 14:13 시험은 겹침이 0.5 언저리를 오가 여러 번 처음부터 다시 셈."""
+        gap = float(self.cfg.get("vision_hit_gap_sec") or 0)
+        hit = drop.get("vision_hit")
+        if hit is None:
+            if self.chain is not None and t - self.chain[1] > gap:
+                self.chain = None
+            return
+        start = t - float(hit["sec"])
+        if self.chain is None or start - self.chain[1] > gap:
+            self.chain = [start, t]
+        self.chain[1] = t
+        hit["sec"] = t - self.chain[0]
+
+    def _held_base(self, lane_id, t):
+        """짐에 가려 head_memory_sec 넘게 못 본 선 샤시·컨테이너라도, 지금(0.5초 안) 보이는 그 차선 헤드가 그 앞 끝에 붙어 있으면
+        (가로 겹침 헤드 폭 절반 이상, 앞 끝과 틈이 헤드 길이 이하) 차가 그대로 선 것이라 그 자리를 계속 씀. 차가 움직이면 헤드가 떨어져 끝남.
+        12/11 3-2 헤드압착 시험: 15:58 짐이 헤드 위에 13초 떠 있는 사이 샤시 기억이 끝나 기준이 배운 착지 자리로 바뀌어 미탐,
+        16:05는 기억이 끝나기 0.53초 전에 알람. 감시 유닛 chassis_box는 옛 자리가 남아 있어(16:05 유닛 438) 쓰지 않음."""
+        seen, h = self.bases.get(lane_id), self.heads.get(lane_id)
+        if seen is None or h is None or seen[1] - seen[0] < 2.0 or t - h[1] > 0.5:
+            return None
+        base, head = seen[2], h[2]
+        a = 1 if base[3] - base[1] >= base[2] - base[0] else 0   # 차선 방향 축(세로 차선이면 y)
+        o = 1 - a
+        if min(base[o + 2], head[o + 2]) - max(base[o], head[o]) < 0.5 * (head[o + 2] - head[o]):
+            return None
+        gap = base[a] - head[a + 2] if _yt_center(head)[a] < _yt_center(base)[a] else head[a] - base[a + 2]
+        return base if -0.5 * (head[a + 2] - head[a]) <= gap <= head[a + 2] - head[a] else None
 
     def update(self, t, spreaders, containers, heads, frame_size, bases=()):
         cfg = self.cfg
@@ -6226,7 +6271,7 @@ class VisionCraneState:
             # 정상 하역에서도 F 안에 들어감(12/09 236 09:03 샤시 위 끝 헤드 상자 겹침 0.98, 216 차선 아래 헤드 0.4).
             # 헤드를 못 보면(vision_nohead_chassis): 그 차선에 선 온 샤시(반 길이 물체 제외)의 헤드 쪽 끝(lane_dir)으로 나간 거리만 봄.
             head = self._standing(self.heads, ln["id"], t)
-            standing = self._standing(self.bases, ln["id"], t)
+            standing = self._standing(self.bases, ln["id"], t) or self._held_base(ln["id"], t)
             base = standing or (ln["landing"].get(self.size) or chassis)
             driver = [head] if head is not None else []
             shift, ioa = 0.0, 0.0
@@ -6242,7 +6287,8 @@ class VisionCraneState:
                            and standing[a + 2] - standing[a] >= float(cfg["vision_nohead_full_ratio"]) * length)
                 if head_ok:
                     shift = (standing[a] - f[a]) if side < 0 else (f[a + 2] - standing[a + 2])
-            if (self.state in self.HIT_COUNT and head_ok
+            counting = self.state in self.HIT_COUNT or (self.state == self.CARRY_HIGH and cfg.get("vision_hit_carry_high"))
+            if (counting and head_ok
                     and shift >= float(cfg["vision_min_shift"]) * L0):
                 self.hit_since = self.hit_since if self.hit_since is not None else t
                 hit = {"sec": t - self.hit_since, "box": list(f), "head_box": head, "ioa": round(ioa, 3),
@@ -7065,6 +7111,7 @@ class YTDischargeMonitor:
                 drop = self.vision.update(t, spreaders, containers, heads, frame_size, bases=chassis + containers)
                 if self.grid is not None:
                     self.grid.update(t, drop, objects, frame_size)   # 켜는 시점(open·hds_open)과 칸 구역
+                self.vision.chain_hit(t, drop)
             proxy = self._usable_proxy(frame_size) if drop is None and target is None and frame_size else None
             locked = cfg["keep_while_locked"] and plc is not None and plc["spreader_twistLock"] is True
             for unit in self.units:
