@@ -6049,7 +6049,13 @@ class VisionCraneState:
             if calculate_iou(b, q) >= 0.5:
                 return None
             if _yt_intersection(b, q) >= 0.6 * _yt_box_area(q) and b[2] - b[0] > q[2] - q[0]:
-                if _yt_center(q)[0] > _yt_center(b)[0]:
+                qc = _yt_center(q)[0]
+                keep_left = qc > _yt_center(b)[0]
+                # 상자 가운데가 고정물 가운데와 거의 같으면 1~2px 떨림에 남길 쪽이 바뀌어 차선이 잡혔다 빠짐: 차선 쪽을 남김
+                # (12/11 3-2 15:58 헤드압착 시험: 짐이 헤드 위·구조물 한가운데에 13초 떠 있는 동안 차선이 2초만 잡혀 미탐)
+                if abs(qc - _yt_center(b)[0]) <= float(self.cfg.get("vision_fixed_tie_px", 15)) and self.lanes:
+                    keep_left = min((sum(ln["x_band"]) / 2.0 for ln in self.lanes), key=lambda x: abs(x - qc)) < qc
+                if keep_left:
                     b[2] = q[0]
                 else:
                     b[0] = q[2]
@@ -6097,6 +6103,22 @@ class VisionCraneState:
         if t - seen[1] <= 0.5 or (seen[1] - seen[0] >= 2.0 and t - seen[1] <= float(self.cfg["head_memory_sec"])):
             return seen[2]
         return None
+
+    def _held_base(self, lane_id, t):
+        """짐에 가려 head_memory_sec 넘게 못 본 선 샤시·컨테이너라도, 지금(0.5초 안) 보이는 그 차선 헤드가 그 앞 끝에 붙어 있으면
+        (가로 겹침 헤드 폭 절반 이상, 앞 끝과 틈이 헤드 길이 이하) 차가 그대로 선 것이라 그 자리를 계속 씀. 차가 움직이면 헤드가 떨어져 끝남.
+        12/11 3-2 헤드압착 시험: 15:58 짐이 헤드 위에 13초 떠 있는 사이 샤시 기억이 끝나 기준이 배운 착지 자리로 바뀌어 미탐,
+        16:05는 기억이 끝나기 0.53초 전에 알람. 감시 유닛 chassis_box는 옛 자리가 남아 있어(16:05 유닛 438) 쓰지 않음."""
+        seen, h = self.bases.get(lane_id), self.heads.get(lane_id)
+        if seen is None or h is None or seen[1] - seen[0] < 2.0 or t - h[1] > 0.5:
+            return None
+        base, head = seen[2], h[2]
+        a = 1 if base[3] - base[1] >= base[2] - base[0] else 0   # 차선 방향 축(세로 차선이면 y)
+        o = 1 - a
+        if min(base[o + 2], head[o + 2]) - max(base[o], head[o]) < 0.5 * (head[o + 2] - head[o]):
+            return None
+        gap = base[a] - head[a + 2] if _yt_center(head)[a] < _yt_center(base)[a] else head[a] - base[a + 2]
+        return base if -0.5 * (head[a + 2] - head[a]) <= gap <= head[a + 2] - head[a] else None
 
     def update(self, t, spreaders, containers, heads, frame_size, bases=()):
         cfg = self.cfg
@@ -6226,7 +6248,7 @@ class VisionCraneState:
             # 정상 하역에서도 F 안에 들어감(12/09 236 09:03 샤시 위 끝 헤드 상자 겹침 0.98, 216 차선 아래 헤드 0.4).
             # 헤드를 못 보면(vision_nohead_chassis): 그 차선에 선 온 샤시(반 길이 물체 제외)의 헤드 쪽 끝(lane_dir)으로 나간 거리만 봄.
             head = self._standing(self.heads, ln["id"], t)
-            standing = self._standing(self.bases, ln["id"], t)
+            standing = self._standing(self.bases, ln["id"], t) or self._held_base(ln["id"], t)
             base = standing or (ln["landing"].get(self.size) or chassis)
             driver = [head] if head is not None else []
             shift, ioa = 0.0, 0.0
