@@ -5225,6 +5225,8 @@ YT_DEFAULT_CONFIG = {
     "vision_fixed_full_ratio": 0.85,
     "vision_head_score": 0.5,
     "vision_min_shift": 0.1,
+    # 헤드압착 셈 이어 세기(초, 12/11 사용자): 셈 조건이 이 시간 이하로 끊겼다 다시 맞으면 처음부터 다시 세지 않고 이어 셈. 0이면 끔.
+    "vision_hit_gap_sec": 0.0,
     # 헤드를 못 본 YT(12/10 사용자, 3호기 236은 12/09 착지 42번 모두 헤드 못 봄): vision_nohead_chassis를 켜면 그 차선에 선 온 샤시
     # (길이가 40ft 착지 상자 × vision_nohead_full_ratio 이상)의 헤드 쪽 끝(lane_dir: -1 화면 위·왼쪽, 1 아래·오른쪽)보다 F가
     # vision_min_shift × L0 넘게 나가면 셈. 반 길이 물체(20ft·반 샤시)를 기준으로 쓰면 정상 작업에서 약 210px 넘쳐 보여 뺌
@@ -6025,6 +6027,7 @@ class VisionCraneState:
         self.hist = deque()   # (t, cx, cy, 길이, 길이/폭, 상자), 3초
         self.state, self.since, self.lane, self.size, self.s = self.UNKNOWN, None, None, None, None
         self.last_sp = self.loaded_at = self.land_since = self.hit_since = None
+        self.chain = None     # 헤드압착 이어 세기 [처음 시작, 마지막으로 맞은 시각](chain_hit)
         self.pending = None   # (바꿀 상태, 처음 본 시각): 0.5초 이어져야 바꿈(LANDED는 land_since로 1.5초)
         self.heads = {}       # 차선 id → [그 자리에 처음 본 시각, 마지막으로 본 시각, 헤드 상자, 처음 본 자리 상자]
         self.bases = {}       # 차선 id → 같은 꼴: 그 차선에 선 샤시·컨테이너(헤드압착 기준 자리)
@@ -6103,6 +6106,22 @@ class VisionCraneState:
         if t - seen[1] <= 0.5 or (seen[1] - seen[0] >= 2.0 and t - seen[1] <= float(self.cfg["head_memory_sec"])):
             return seen[2]
         return None
+
+    def chain_hit(self, t, drop):
+        """헤드압착 셈 이어 세기(12/11 사용자): 판정기로 가는 셈(격자 단계로 거른 뒤 vision_hit)이 vision_hit_gap_sec 이하로 끊겼다
+        다시 맞으면 처음 시작부터 셈(끊긴 동안도 시간에 넣음). 0이면 끔(지금과 같음).
+        12/11 3-2 16:05 시험은 셈이 1.3초 끊겨 알람이 3초 늦었고, 12/09 226 14:13 시험은 겹침이 0.5 언저리를 오가 여러 번 처음부터 다시 셈."""
+        gap = float(self.cfg.get("vision_hit_gap_sec") or 0)
+        hit = drop.get("vision_hit")
+        if hit is None:
+            if self.chain is not None and t - self.chain[1] > gap:
+                self.chain = None
+            return
+        start = t - float(hit["sec"])
+        if self.chain is None or start - self.chain[1] > gap:
+            self.chain = [start, t]
+        self.chain[1] = t
+        hit["sec"] = t - self.chain[0]
 
     def _held_base(self, lane_id, t):
         """짐에 가려 head_memory_sec 넘게 못 본 선 샤시·컨테이너라도, 지금(0.5초 안) 보이는 그 차선 헤드가 그 앞 끝에 붙어 있으면
@@ -7087,6 +7106,7 @@ class YTDischargeMonitor:
                 drop = self.vision.update(t, spreaders, containers, heads, frame_size, bases=chassis + containers)
                 if self.grid is not None:
                     self.grid.update(t, drop, objects, frame_size)   # 켜는 시점(open·hds_open)과 칸 구역
+                self.vision.chain_hit(t, drop)
             proxy = self._usable_proxy(frame_size) if drop is None and target is None and frame_size else None
             locked = cfg["keep_while_locked"] and plc is not None and plc["spreader_twistLock"] is True
             for unit in self.units:
