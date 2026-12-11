@@ -6365,6 +6365,7 @@ class YTGridZones:
         self.moving, self.seen = {}, {}        # 추적 번호 → (달린 시각, 1초 가운데 상자, 방향) / (본 시각, 상자, 클래스 이름)
         self.hpath = {}                        # 헤드 추적 번호 → [처음 y, 마지막 y, 마지막 상자, 마지막 시각, 마지막 속도 px/초]
         self.head_mem = None                   # (시각, 상자, 진행 방향): 이번 작업 YT의 멈춘 채 실제로 본 헤드
+        self.head_gone = 0.0                   # 기억 자리에서 출발해 나간 헤드를 마지막으로 본 시각: 그보다 먼저 본 헤드로는 기억을 다시 안 세움
         self.votes = deque(maxlen=20)          # 작업 칸을 달린 YT 방향(+1 아래, -1 위)
         self.fh = deque()                      # (t, F) 1초
         self.view = None
@@ -6866,12 +6867,14 @@ class YTGridZones:
             if t - lt > 1.5 and moving and edge(lb):
                 if self.head_mem is not None and lt >= self.head_mem[0] and \
                         abs(fy - (self.head_mem[1][1] + self.head_mem[1][3]) / 2) < hl:
-                    self.head_mem = None
+                    self.head_mem, self.head_gone = None, lt
                     logger.info(f"[YT GRID] {self.name} 하차 구역 헤드 기억 지움: 그 자리에서 출발해 화면 밖으로 나감")
                 del self.hpath[tid]
                 continue
             if moving or not near(lb) or lt - t0 < 0.5:
                 continue   # 0.5초 안 된 헤드는 속도를 몰라 0으로 보이므로 멈춘 헤드로 안 봄(들어오며 처음 잡힌 헤드)
+            if lt <= self.head_gone:
+                continue   # 떠난 YT가 멈춰 있을 때의 예전 추적 번호(12/11 4-2 23:35: 지운 기억이 다음 프레임에 되살아나 빈 차선에 하차 구역)
             if self.head_mem is None or lt >= self.head_mem[0]:
                 self.head_mem = (lt, lb, d)
         if self.head_mem is not None and t - self.head_mem[0] > 180.0:
