@@ -283,11 +283,12 @@ def load_system_config():
         # PCTC 캐빈실 경고음: 이벤트가 나면 지팬스 CPS 단말(TCP 서버 host:port)에 재생할 음성 파일 이름을 보냅니다.
         # host가 비어 있으면(기본) 보내지 않습니다. cps_name·cps_ip는 그 크레인 CPS의 이름·IP(예 "RMQC#102", 비우면 host).
         # sounds: 이벤트 → CPS 단말에 있는 음성 파일 이름(지팬스에 보낸 4가지). 값을 ""로 두면 그 이벤트는 안 보냅니다.
+        # 캐빈실은 YT 이벤트(HDS·헤드압착)만(12/11 사용자). 콘 NG 03_cone_departure.wav·해측 04_seaside_fall.wav는 빈 값.
         # result_wait_sec: 결과 응답(성공)을 기다리는 시간, 지나면 연결을 끊습니다(현장 요구 2초, 11/30. 12/03 다시 확인).
         "cps_alarm": {"host": "", "port": 4010, "cps_name": "", "cps_ip": "", "connect_timeout_sec": 3.0,
                       "result_wait_sec": 2.0,
                       "sounds": {"yt_zone_person": "01_hds_person_zone.wav", "yt_head_crush": "02_yt_head_crush.wav",
-                                 "cone_ng": "03_cone_departure.wav", "seaside_person": "04_seaside_fall.wav",
+                                 "cone_ng": "", "seaside_person": "",
                                  "early_depart": ""}},
         # 현장 스피커 방송 시간대 [시작, 끝](단말 시각 KST). 시작 시각부터 끝 시각 직전까지만 방송하고, 시작이 끝보다 늦으면
         # 자정을 넘깁니다. 시간대 밖에 난 이벤트는 방송만 안 합니다(판정·저장·관제 전송은 그대로). 비우면([]) 항상 방송합니다.
