@@ -5216,8 +5216,12 @@ YT_DEFAULT_CONFIG = {
     "vision_map": None,
     "vision_lost_sec": 1.5,
     # 12/10 22시 사용자 "0.5로 바꾸고": 12/09 현장 시험 헤드압착 3장면(216 14:27·226 14:13·14:23)을 13클래스 검출로 다시 돌리면 0.6은
-    # 226 14:23 하나만, 0.5는 셋 다 잡음(12/09 4.5시간 재생에서 0.5로 늘어난 다른 알람 0)
-    "vision_min_ioa": 0.5,
+    # 226 14:23 하나만, 0.5는 셋 다 잡음(12/09 4.5시간 재생에서 0.5로 늘어난 다른 알람 0).
+    # 12/11 사용자 "둘 다 푼 걸로" → 0.4(짐이 높을 때는 예상 착지 자리가 헤드와 0.3~0.48만 겹쳐 셈이 늦음, vision_hit_carry_high와 함께:
+    # 12/09 시험 216 14:27 4.0초·226 14:13 1.2초·14:23 1.8초 빨라짐, 탑 4대 이벤트 클립 100개 새 알람 0)
+    "vision_min_ioa": 0.4,
+    # 짐 든 스프레더가 차선 위 s 1.3보다 높게 떠 있어도(CARRY_HIGH) 헤드압착 시간을 셈(12/11 사용자). 거짓이면 예전처럼 1.3 아래부터
+    "vision_hit_carry_high": True,
     # 고정물(vision_map.fixed)을 거의 품은 스프레더 상자에서 고정물 쪽을 잘라 낸 뒤 남은 폭이 이보다 좁으면 스프레더로 안 봄(px, 1280 화면).
     # 12/10 236: 크레인 구조물만 잡힌 상자를 자르면 55~63px 띠가 남아 "높이 뜬 스프레더"로 보고 위험구역을 켰음. 구조물에 걸친 진짜 스프레더는 122px 남음
     "vision_fixed_min_width": 80,
@@ -6283,7 +6287,8 @@ class VisionCraneState:
                            and standing[a + 2] - standing[a] >= float(cfg["vision_nohead_full_ratio"]) * length)
                 if head_ok:
                     shift = (standing[a] - f[a]) if side < 0 else (f[a + 2] - standing[a + 2])
-            if (self.state in self.HIT_COUNT and head_ok
+            counting = self.state in self.HIT_COUNT or (self.state == self.CARRY_HIGH and cfg.get("vision_hit_carry_high"))
+            if (counting and head_ok
                     and shift >= float(cfg["vision_min_shift"]) * L0):
                 self.hit_since = self.hit_since if self.hit_since is not None else t
                 hit = {"sec": t - self.hit_since, "box": list(f), "head_box": head, "ioa": round(ioa, 3),
