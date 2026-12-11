@@ -5,9 +5,9 @@
 #   CRANE_ID=1 bash install.sh      : 크레인 ID를 묻지 않고 이 값으로 넣습니다.
 # cctv 번호는 묻지 않습니다. 프로그램이 cameras.csv 줄 순서대로 1, 2, 3...을 붙이므로, 그 번호를 모두 관제 전송 대상으로 넣습니다.
 # 모델은 download.sh로 허깅페이스(HudatersU/port)에서 받습니다(8단계에서 실행, 같은 파일은 건너뜀).
-# 설치가 끝나면 AI 프로그램이 부팅 때마다 백그라운드(화면 없이)로 자동 실행됩니다(port_cctv_ai.service, 10단계).
-#   상태: systemctl status port_cctv_ai     출력 보기: journalctl -u port_cctv_ai -f
-#   화면(--gui)으로 직접 실행하려면 먼저 멈추세요: sudo systemctl stop port_cctv_ai (같이 돌면 NPU 메모리가 넘칩니다)
+# 설치가 끝나면 AI 프로그램이 부팅 때마다 백그라운드(화면 없이)로 자동 실행됩니다(cctv_port.service, 10단계).
+#   상태: systemctl status cctv_port     출력 보기: journalctl -u cctv_port -f
+#   화면(--gui)으로 직접 실행하려면 먼저 멈추세요: sudo systemctl stop cctv_port (같이 돌면 NPU 메모리가 넘칩니다)
 
 # 1. 사용자 및 경로 설정
 ACTUAL_USER=${SUDO_USER:-$USER}
@@ -16,9 +16,9 @@ USER_HOME=$(getent passwd "$ACTUAL_USER" | cut -d: -f6)
 # [수정] 스크립트가 실제 위치한 절대 경로를 동적으로 가져옵니다. (어느 위치에서 실행해도 무방함)
 PROJECT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 
-AI_SERVICE_NAME="port_cctv_ai.service"
+AI_SERVICE_NAME="cctv_port.service"   # 12/11 현장 8대 이름 통일(헬스체크·record.py가 이 이름을 봄)
 AI_SERVICE_PATH="/etc/systemd/system/$AI_SERVICE_NAME"
-OLD_AI_SERVICE_NAME="cctv_ai.service"   # 예전 HAI 설치의 자동 실행 서비스(~/hai/multi_event.py), 10단계에서 지움
+OLD_AI_SERVICE_NAMES="cctv_ai.service port_cctv_ai.service"   # 예전 HAI 설치(~/hai/multi_event.py)와 12/11 전 이름, 10단계에서 지움
 NIC_STABILITY_SERVICE_NAME="hai-nic-stability.service"
 NIC_STABILITY_SERVICE_PATH="/etc/systemd/system/$NIC_STABILITY_SERVICE_NAME"
 NIC_STABILITY_SCRIPT_PATH="/usr/local/sbin/hai-nic-stability.sh"
@@ -555,15 +555,17 @@ echo "-----------------------------------------------------"
 # 화면에 붙을 수 있으면 그 화면에 GUI 창을 띄우고, 못 붙으면 화면 없이 돕니다.
 # 시작할 때 묻는 질문(CLI 디버그 출력, 설정 다시 하기)에는 엔터(기본값 = 아니오)를 넣습니다. 카메라 설정 마법사는 화면이
 # 필요하므로, cameras.json이 없으면 서비스가 시작하지 않습니다(먼저 --gui로 직접 실행해 마법사로 cameras.json을 만드세요).
-# 프로그램 로그는 지금처럼 CCTV_EVENT_ALERT/logs에 남고, 화면 출력은 journalctl -u port_cctv_ai 로 봅니다.
-# 예전 HAI 설치의 cctv_ai.service(~/hai/multi_event.py, 더 이상 안 씀)는 끄고 지웁니다(같이 돌면 NPU 메모리가 넘칩니다).
-if [ -f "/etc/systemd/system/$OLD_AI_SERVICE_NAME" ]; then
+# 프로그램 로그는 지금처럼 CCTV_EVENT_ALERT/logs에 남고, 화면 출력은 journalctl -u cctv_port 로 봅니다.
+# 예전 HAI 설치의 cctv_ai.service(~/hai/multi_event.py, 더 이상 안 씀)와 12/11 전 이름 port_cctv_ai.service는
+# 끄고 지웁니다(같이 돌면 NPU 메모리가 넘칩니다).
+for OLD_AI_SERVICE_NAME in $OLD_AI_SERVICE_NAMES; do
+    [ -f "/etc/systemd/system/$OLD_AI_SERVICE_NAME" ] || continue
     sudo systemctl disable --now "$OLD_AI_SERVICE_NAME" 2>/dev/null || true
     sudo rm -f "/etc/systemd/system/$OLD_AI_SERVICE_NAME"
     sudo systemctl daemon-reload
     sudo systemctl reset-failed "$OLD_AI_SERVICE_NAME" 2>/dev/null || true
     echo "-> 예전 자동 실행 서비스($OLD_AI_SERVICE_NAME)를 지웠습니다."
-fi
+done
 
 sudo bash -c "cat > $AI_SERVICE_PATH" << EOL
 [Unit]
