@@ -2750,10 +2750,11 @@ class VideoRecorder:
         self.thread = threading.Thread(target=self._writer_loop, daemon=True)
         self.thread.start()
 
-    def update(self, frame, infer_meta=None, timestamp=None):
+    def update(self, frame, infer_meta=None, timestamp=None, orig=None):
+        """orig: 상자·글자를 그리지 않은 같은 크기 원본. 주면 이벤트 영상 옆에 <이름>_orig.mp4로 남깁니다(단말에만, 12/12 사용자)."""
         if frame is None: return
         ts = timestamp or time.time()
-        item = (frame.copy(), infer_meta, ts)
+        item = (frame.copy(), infer_meta, ts, None if orig is None else orig.copy())
         with self.lock:
             self.buffer.append(item)
             while self.buffer and self.buffer[0][2] < ts - self.pre_sec - 2.0:
@@ -2843,6 +2844,7 @@ class VideoRecorder:
             stem = f"{base}_{n}"
         h, w = frame.shape[:2]
         state = {"clip": clip, "fpath": stem + ".mp4", "raw": stem + ".mp4v.mp4", "size": (w, h),
+                 "orig_path": stem + "_orig.mp4", "orig_raw": stem + "_orig.mp4v.mp4", "orig_writer": None,
                  "infer_log_path": stem + ".infer.jsonl", "meta_path": stem + ".meta.json",
                  "frames": 0, "first_ts": None, "last_ts": None, "infer_log": None, "ts": [],
                  "writer": cv2.VideoWriter(stem + ".mp4v.mp4", cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h))}
@@ -2852,10 +2854,15 @@ class VideoRecorder:
 
     def _write_entry(self, entry, item):
         """구간에 화면 한 장을 씁니다. 파일은 첫 화면이 올 때 엽니다."""
-        frame, infer_meta, ts = item
+        frame, infer_meta, ts, orig = item
         if entry["state"] is None:
             entry["state"] = self._open_clip(entry["clip"], frame, entry["fps"])
         state = entry["state"]
+        if orig is not None:
+            if state["orig_writer"] is None:
+                state["orig_writer"] = cv2.VideoWriter(state["orig_raw"], cv2.VideoWriter_fourcc(*'mp4v'), entry["fps"],
+                                                       (orig.shape[1], orig.shape[0]))
+            state["orig_writer"].write(orig)
         if state["infer_log"] and infer_meta is not None:
             try:
                 log_record = dict(infer_meta)
@@ -2872,20 +2879,37 @@ class VideoRecorder:
     def _close_clip(self, state):
         """파일을 닫고, H.264 변환·meta 저장·전송 예약은 VIDEO_FINISH_POOL에 맡깁니다(변환하는 동안 녹화 스레드가 밀리지 않게)."""
         state["writer"].release()
+        if state["orig_writer"] is not None:
+            state["orig_writer"].release()
         if state["infer_log"]:
             state["infer_log"].close()
         if state["clip"].get("on_raw_done"):
-            # 묶음 4분할 영상용 녹화(ConeGroupVideo): 변환·전송 없이 mp4v 임시 파일 상태만 넘깁니다.
+            # 묶음 4분할 영상용 녹화(ConeGroupVideo): 변환·전송 없이 mp4v 임시 파일 상태만 넘깁니다. 원본은 카메라별로 따로 마무리.
+            if state["orig_writer"] is not None:
+                VIDEO_FINISH_POOL.submit(self._finish_orig, state)
             state["clip"]["on_raw_done"](state)
             return
         VIDEO_FINISH_POOL.submit(self._finish_closed_clip, state)
 
+    @staticmethod
+    def _clip_fps(state):
+        """재생 속도 = 실제로 녹화한 장수 ÷ 걸린 시간. 1분 구간이면 영상도 약 1분입니다."""
+        frames, span = state["frames"], state["last_ts"] - state["first_ts"]
+        return (frames - 1) / span if frames > 1 and span > 0 else state["clip"]["fps"]
+
+    def _finish_orig(self, state):
+        """그림 없는 원본(mp4v 임시)을 H.264 <이름>_orig.mp4로 바꿉니다(관제로는 안 보냄). 실패하면 mp4v를 그대로 그 이름으로."""
+        if state["orig_writer"] is None:
+            return
+        try:
+            self._finish_clip(state["orig_raw"], state["orig_path"], self._clip_fps(state))
+        except Exception as e:
+            logger.error(f"[VIDEO] {self.ip} 원본 영상 마무리 실패: {e}")
+
     def _finish_closed_clip(self, state):
         try:
             clip, frames = state["clip"], state["frames"]
-            span = state["last_ts"] - state["first_ts"]
-            # 재생 속도 = 실제로 녹화한 장수 ÷ 걸린 시간. 1분 구간이면 영상도 약 1분입니다.
-            fps = (frames - 1) / span if frames > 1 and span > 0 else clip["fps"]
+            fps = self._clip_fps(state)
             meta = clip["meta"]
             rect_cfg = meta.get("rectify") if isinstance(meta, dict) else None
             if rect_cfg:
@@ -2901,17 +2925,20 @@ class VideoRecorder:
             codec = self._finish_clip(state["raw"], state["fpath"], fps)
             if isinstance(meta, dict):
                 meta.update({"video_path": state["fpath"], "infer_log_path": state["infer_log_path"],
-                             "recorded_fps": round(fps, 3), "video_frames": frames, "video_codec": codec})
+                             "recorded_fps": round(fps, 3), "video_frames": frames, "video_codec": codec,
+                             "orig_video_path": state["orig_path"] if state["orig_writer"] is not None else None})
                 try:
                     with open(state["meta_path"], 'w', encoding='utf-8') as f_meta:
                         json.dump(to_json_safe(meta), f_meta, indent=4, ensure_ascii=False)
                 except Exception as e:
                     logger.error(f"메타데이터 저장 실패: {e}")
             logger.info(f"[VIDEO] {os.path.basename(state['fpath'])} {frames}장 {frames / fps:.1f}초({fps:.1f}fps, {codec}) "
-                        f"이벤트 앞 {clip['time'] - state['first_ts']:.1f}초·뒤 {state['last_ts'] - clip['time']:.1f}초")
+                        f"이벤트 앞 {clip['time'] - state['first_ts']:.1f}초·뒤 {state['last_ts'] - clip['time']:.1f}초"
+                        f"{', 원본 ' + os.path.basename(state['orig_path']) if state['orig_writer'] is not None else ''}")
             self._queue_video_upload(state["fpath"], frames, state["size"], meta, codec, fps)
         except Exception as e:
             logger.error(f"[VIDEO] {self.ip} 영상 마무리 실패: {e}")
+        self._finish_orig(state)   # 관제 전송 예약 뒤에(원본 변환이 전송을 늦추지 않게)
 
     def _handle_item(self, entries, item):
         """녹화 스레드가 받은 것 하나(구간 시작·끝 또는 화면)를 처리합니다."""
@@ -12457,7 +12484,8 @@ def main():
                         record_fr = c.draw(display_source.copy(), t_main, t_topdown, alarms, True,
                                            inference_shape=inference_shape, for_record=True, fresh=fresh)
                         c.recorder.update(record_frame_from_display(record_fr, (fr.shape[1], fr.shape[0])),
-                                          infer_meta, timestamp=now_time)
+                                          infer_meta, timestamp=now_time,
+                                          orig=record_frame_from_display(display_source, (fr.shape[1], fr.shape[0])))
 
                 if is_gui_mode:
                     last_rendered_frames[c.ip] = display_fr
