@@ -9284,6 +9284,12 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
                         # YT 작업 차선 ROI(초록, 선택): 있으면 그 안의 YT만 감시하고, 없으면 화면 전체를 감시합니다.
                         if guarded_input("YT 작업 차선 ROI(초록)를 설정하시겠습니까? (없으면 화면 전체 감시) [y/N]: ").strip().lower() == 'y':
                             roi_p = get_roi_points_scaled(frames[local_idx], f"YT Work Lane (green) - CAM: {ip}")
+                    elif not events or NO_HELMET_EVENT in events or NO_VEST_EVENT in events:
+                        # 안전모·조끼: ROI가 있으면 발과 머리가 그 안인 사람만 봄(없으면 화면 전체). 이벤트 없는 카메라(언더 실빔 등)는
+                        # 화면(노랑)·관제 ROI 사진에만 씀(12/12 사용자)
+                        what = "안전모·조끼는 이 안의 사람만 판정, 없으면 화면 전체" if events else "화면 표시용, 판정 없음"
+                        if guarded_input(f"ROI(노랑)를 설정하시겠습니까? ({what}) [y/N]: ").strip().lower() == 'y':
+                            roi_p = get_roi_points_scaled(frames[local_idx], f"ROI (yellow) - CAM: {ip}")
                     # 콘 미제거 출차는 ROI 없이 화면 전체에서 컨테이너·콘을 찾습니다.
                     # YT 위험구역(5번, 노랑)은 그리지 않습니다. 감시가 시작되면 빈 샤시로 자동으로 만듭니다.
                     old_conf = configs.get(ip) or {}
