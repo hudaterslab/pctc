@@ -5256,6 +5256,9 @@ YT_DEFAULT_CONFIG = {
     "vision_fixed_full_ratio": 0.85,
     "vision_head_score": 0.5,
     "vision_min_shift": 0.1,
+    # 짐 아래 헤드(head_under_load)는 헤드가 같은 자리(IoU 0.5)에 이 초 넘게 있었을 때만 셈(12/12 사용자 "둘 다 고침"): 떠 있는 짐 아래로
+    # 지나가는 YT 헤드가 0.3초 만에 울렸음(3-2 14:22~14:29, 1-2 09:30·09:57). 시험 장면은 헤드가 20초 넘게 서 있어 안 늦어짐(12/12 검토 E4a). 0이면 끔
+    "vision_head_stand_sec": 0.5,
     # 헤드압착 셈 이어 세기(초, 12/11 사용자): 셈 조건이 이 시간 이하로 끊겼다 다시 맞으면 처음부터 다시 세지 않고 이어 셈. 0이면 끔.
     "vision_hit_gap_sec": 0.0,
     # 헤드를 못 본 YT(12/10 사용자, 3호기 236은 12/09 착지 42번 모두 헤드 못 봄): vision_nohead_chassis를 켜면 그 차선에 선 온 샤시
@@ -5270,6 +5273,9 @@ YT_DEFAULT_CONFIG = {
     "pass_chassis_hold_sec": 2.0,
     "pass_chassis_min_ioa": 0.3,
     "pass_chassis_min_speed": 0.05,
+    # 영상 방식 YT 통과는 스프레더가 실제로 내려오는 중(최근 4초 중 가장 높던 s보다 이만큼 넘게 낮음)일 때만 셈(12/12 사용자 "둘 다 고침":
+    # 3-2 14:22~14:24 스프레더가 s 1.22 안팎에 떠 있는 동안 지나가는 YT마다 울림, 떠 있을 때 s는 ±0.03 흔들림). 0이면 예전처럼(HIGH만 뺌)
+    "pass_chassis_desc_drop": 0.08,
     # 영상 크레인 상태의 HDS 위험구역 폭(사람 진입 설정): 작업 차선(YT가 선 차선) 전체 + 좌우로 이 차선 수만큼(12/09 사용자: 작업 차선과
     # 좌우 차선 절반씩). 차선 폭은 vision_map 차선의 lane_px(녹화에서 옆 차선 YT 간격으로 잼, 착지 높이 px). lane_px가 없으면
     # danger_zone_width_ratio(40ft 길이 비율)를 씁니다. 바닥 흰 점선은 차선이 아니라 약 2.5m 눈금입니다(12/05).
@@ -6056,6 +6062,7 @@ class VisionCraneState:
         self.lanes = [ln for ln in vmap.get("lanes") or [] if ln.get("L0") and ln.get("descent")]
         self.fixed, self.parking = vmap.get("fixed") or [], vmap.get("parking") or []
         self.hist = deque()   # (t, cx, cy, 길이, 길이/폭, 상자), 3초
+        self.s_hist = deque() # (t, s) 4초: 실제로 내려오는 중인지(pass_chassis_desc_drop)
         self.state, self.since, self.lane, self.size, self.s = self.UNKNOWN, None, None, None, None
         self.last_sp = self.loaded_at = self.land_since = self.hit_since = None
         self.chain = None     # 헤드압착 이어 세기 [처음 시작, 마지막으로 맞은 시각](chain_hit)
@@ -6304,7 +6311,10 @@ class VisionCraneState:
             shift, ioa = 0.0, 0.0
             a = 1 if axis == "y" else 0
             L0 = float(ln["L0"].get(self.size) or next(iter(ln["L0"].values())))
-            if head is not None:
+            hs = float(cfg.get("vision_head_stand_sec") or 0)
+            if head is not None and hs > 0 and self.heads[ln["id"]][1] - self.heads[ln["id"]][0] < hs:
+                head_ok = False   # 들어오며 지나가는 헤드(같은 자리에 아직 hs초 안 됨): 짐 아래로 달려 들어오는 YT는 YT 통과로 셈
+            elif head is not None:
                 shift = (base[a] - f[a]) if _yt_center(head)[a] < _yt_center(base)[a] else (f[a + 2] - base[a + 2])
                 ioa = _yt_intersection(head, f) / max(_yt_box_area(head), 1e-6)
                 head_ok = ioa >= float(cfg["vision_min_ioa"])
@@ -6325,6 +6335,11 @@ class VisionCraneState:
                 self.hit_since = None
         else:
             self.hit_since = None
+        if self.s is not None:
+            self.s_hist.append((t, self.s))
+        while self.s_hist and t - self.s_hist[0][0] > 4.0:
+            self.s_hist.popleft()
+        desc = self.s is not None and max(v for _, v in self.s_hist) - self.s > float(cfg.get("pass_chassis_desc_drop") or 0)
         return {"open": ln is not None and self.state in self.HEAD_CRUSH,
                 "kind": "carry" if self.state in (self.DISCHARGE_DOWN, self.LOAD_LIFT, self.CARRY_HIGH) else "loading",
                 "box": f, "hds_zone": zone, "hds_open": hds_open, "carry": self.carry,
@@ -6336,7 +6351,7 @@ class VisionCraneState:
                 "lane_box": chassis, "lane_axis": axis, "lane_px": None if ln is None else ln.get("lane_px"),
                 "lane_len": None if chassis is None else max(chassis[2] - chassis[0], chassis[3] - chassis[1]),
                 "vision": {"state": self.state, "s": None if self.s is None else round(self.s, 3), "lane": self.lane,
-                           "size": self.size, "since": self.since, "grab": self.grab_state(t)},
+                           "size": self.size, "since": self.since, "grab": self.grab_state(t), "desc": desc},
                 "vision_hit": hit, "driver_heads": driver}
 
 
@@ -7542,8 +7557,11 @@ class YTDischargeMonitor:
         Fs = self.pass_F[1] if self.pass_F is not None and t - self.pass_F[0] <= 30.0 else None   # 섰는지 보는 착지 자리
         # 지나감을 세는 자리(창 열림). 영상 방식에서 빈 스프레더가 높이 떠(HIGH) 기다리는 동안은 안 셈: 격자 approach는 HIGH에도 창을 열어
         # 선적 자리로 들어오는 실은 YT의 헤드가 F를 지나가며 울렸음(12/10 22:12:10 246)
-        high = (drop.get("vision") or {}).get("state") == VisionCraneState.HIGH if drop is not None else False
-        Fo = box if box is not None and drop.get("open") and not high else None
+        vis = drop.get("vision") if drop is not None else None
+        high = (vis or {}).get("state") == VisionCraneState.HIGH
+        # 영상 방식은 스프레더가 실제로 내려오는 중일 때만(pass_chassis_desc_drop, 12/12 3-2: 떠 있는 동안 지나가는 YT마다 울림)
+        hover = vis is not None and float(cfg.get("pass_chassis_desc_drop") or 0) > 0 and not vis.get("desc")
+        Fo = box if box is not None and drop.get("open") and not high and not hover else None
         min_ioa = float(cfg["pass_chassis_min_ioa"])
 
         def ioa(b, F):
