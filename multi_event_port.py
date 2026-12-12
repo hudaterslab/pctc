@@ -5304,6 +5304,10 @@ YT_DEFAULT_CONFIG = {
     # 3분 기억 헤드(head_seen)보다 먼저 씀. 그 헤드를 실제로 본 지 이 초 안일 때만(유닛은 그 자리에 스프레더·짐만 보여도 남아, YT가
     # 떠난 빈 자리에 구역이 남지 않게). 0이면 끔(예전처럼 3분 기억 헤드)
     "driver_unit_head_sec": 60.0,
+    # PLC 방식(2-2 226) 하차 칸 헤드도 그 헤드를 실제로 본 지 이 초 안인 유닛만(12/12 사용자 "승인"): 들어올 때 화면 위에서 잠깐 잡힌 헤드를
+    # 유닛이 32~308초 기억해 위쪽에 하차 구역이 생겨 오탐 6건(10:19~15:33). 10초면 그 6건이 빠지고 실제 헤드 옆 2건은 남음,
+    # 대신 위험구역 켬 동안 14%는 하차 구역이 꺼짐(후보 유닛 모두 헤드를 본 지 10초 넘음). 0이면 끔(예전처럼 기억한 헤드 모두)
+    "plc_driver_head_sec": 10.0,
     # 격자 구역(작업+옆 위험구역·운전자 하차·차 진행 차로)은 사람 상자 전체가 들어와야 안으로 봄(12/10 사용자 "사람 객체가
     # 다 들어왔을 때", 이어서 "전부 완전 진입"). False면 예전처럼 조금만 겹쳐도 안. 격자가 아닌 구역(PLC·스프레더 방식)은 늘 조금만 겹쳐도 안.
     "grid_person_full_inside": True,
@@ -7245,8 +7249,10 @@ class YTDischargeMonitor:
                     # PLC 낙하 위치 방식(2-2 226): 켜는 시점은 PLC, 위험구역은 격자 칸(12/10 사용자 "2번"). 하차 헤드는 driver_zones와
                     # 같은 기준(감시 중, 샤시가 F에 걸림, 헤드를 본 YT)
                     F = drop.get("box")
+                    sec = float(cfg.get("plc_driver_head_sec") or 0)
                     heads = [yt_unit_head(u) for u in self.snapshot["units"] if F is not None and u["armed"]
-                             and u["chassis_source"] != "chassis_only" and _yt_intersection(u["chassis_box"], F) > 0]
+                             and u["chassis_source"] != "chassis_only" and _yt_intersection(u["chassis_box"], F) > 0
+                             and (sec <= 0 or (u.get("head_seen_ago") is not None and u["head_seen_ago"] <= sec))]
                     self.grid.update_plc(t, drop, heads, frame_size)
                 else:
                     self.grid.use_unit_heads(self.snapshot["units"])
