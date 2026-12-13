@@ -6419,6 +6419,17 @@ YT_DEFAULT_CONFIG = {
     "grid_op_from_yt": False,
     # 하차 구역 헤드 기억(head_mem)을 같은 차선에 다른 자리 헤드가 보이면 지움(12/13 사용자: 옛 자리 기억으로 오탐). 거짓이면 그대로
     "grid_head_mem_refresh": False,
+    # 차선별 차량진입(12/13 사용자, grid_op_from_yt와 같이 켬): YT가 차선 한쪽 화면 끝으로 전진해 들어오면 켜고(방향은 그 차량진입마다 정함)
+    # 헤드와 뒷부분(샤시·YT 위 컨테이너)이 둘 다 반대쪽 출구 끝으로 나가거나 들어온 끝으로 후진해 나가야 끔. 양하작업은 차량진입 동안 YT가 entry_stop_sec 서 있고 빈 샤시에 컨테이너 든 스프레더가
+    # 올 때만 켜고, 차량진입이 꺼지거나 착지 뒤 빈 스프레더가 올라가면 해제. 작업 구분이 선적이면 헤드압착 끄고 HDS는 컨테이너 들고 올라갈
+    # 때만. 헤드가 출구로 나가고 샤시만 남으면 그 차선만 샤시 출구 쪽 끝을 헤드 자리로(head_unseen_chassis). 거짓이면 grid_op_from_yt 그대로
+    "grid_entry_state": False,
+    "entry_max_sec": 600.0,   # 차량진입 최대 유지
+    "entry_lost_sec": 30.0,   # 출구로 나간 흔적 없이 차선에 아무것도 안 보인 지 이만큼이면 끔(앱 시작 뒤 이 안에 선 YT는 입구 없이 켬)
+    # 양하작업을 켜려면 YT(헤드·샤시·컨테이너 가운데)가 이만큼 entry_stop_px(1280×720 기준) 안에서만 움직여야 함(지나가기만 하는 YT 거름,
+    # 위치 맞추는 작은 앞뒤 허용). 0이면 안 봄. 12/13 감독 세션 "일단 1초", 재생 0·1·2초 견준 뒤 정함
+    "entry_stop_sec": 1.0,
+    "entry_stop_px": 30.0,
     # 운전자 하차 칸을 양옆에서 이만큼 열씩 덜어냄(12/10 사용자 "주황색 구역 폭을 2칸 줄여줘" → 1, 헤드 자체 열보다 좁아지지는 않음)
     "grid_driver_trim_cols": 1,
     # 운전자 하차 칸 크기 [열, 행](12/10 20시 사용자 "운전자 위험구역은 5*5로"): 헤드 가운데가 있는 칸을 가운데로 한 고정 크기 칸.
@@ -7211,6 +7222,7 @@ class VisionCraneState:
         self.grab_at = self.empty_at = None   # 마지막으로 짐 집은 / 빈 스프레더를 고른 시각
         self.grab_size = None                 # 짐 크기("20"/"40")
         self.cut_logged = None                # 고정물 잘라 낸 띠를 버린 로그를 마지막으로 남긴 시각(1분에 한 줄)
+        self.nohead = {}                      # 차선 id → 진행 방향: 헤드가 출구로 나가 샤시만 남은 차량진입 차선(격자가 씀, grid_entry_state)
 
     def _clean(self, box):
         """고정물과 0.5 넘게 겹치면 버리고, 고정물을 거의 품은 상자(합쳐짐, 236)는 고정물 쪽을 잘라 냅니다(지도 학습과 같음).
@@ -7453,8 +7465,8 @@ class VisionCraneState:
                 ioa = _yt_intersection(head, f) / max(_yt_box_area(head), 1e-6)
                 head_ok = ioa >= float(cfg["vision_min_ioa"])
             else:
-                side = int(cfg.get("lane_dir") or 0)
-                head_ok = (bool(cfg.get("vision_nohead_chassis")) and side != 0 and standing is not None and f is not None
+                side = self.nohead.get(ln["id"]) or int(cfg.get("lane_dir") or 0)
+                head_ok = ((bool(cfg.get("vision_nohead_chassis")) or ln["id"] in self.nohead) and side != 0 and standing is not None and f is not None
                            and standing[a + 2] - standing[a] >= float(cfg["vision_nohead_full_ratio"]) * length)
                 if head_ok:
                     shift = (standing[a] - f[a]) if side < 0 else (f[a + 2] - standing[a + 2])
@@ -7553,6 +7565,10 @@ class YTGridZones:
         self.ytlog, self.yt_last = {}, {}      # (grid_op_from_yt) 차선 id → (t, 실은 것 "LOAD"/"DISCHARGE") 기록 / YT를 마지막으로 본 시각
         self.flow = None                       # 양하작업 [차선 id, 시작 시각]
         self.fwd = {}                          # 추적 번호 → (상자, 방향): 앞으로 달리는 YT(양하작업 해제)
+        # (grid_entry_state) 차선 id → 차량진입 상태 / 추적 번호 → 처음·마지막 상자·2초 기록 / (차선, 클래스 이름) → 가운데 기록(섬)
+        self.entry, self.etrk, self.estill = {}, {}, {}
+        self.t_start = self.wl = None          # 처음 판정 시각 / 마지막 작업 차선(스프레더가 고른 차선)
+        self.flow_note = None                  # 마지막 양하작업 해제 (시각, 까닭) 화면 표시
 
     # ---------- 격자 ----------
     def _scale(self, frame_size):
@@ -7638,11 +7654,146 @@ class YTGridZones:
     def _flow_end(self, t, why):
         """양하작업 해제: 그 차선 헤드·샤시 기억(격자 head_mem, VisionCraneState heads·bases)과 헤드압착 셈을 지움."""
         lid = self.flow[0]
-        logger.info(f"[YT GRID] {self.name} 양하작업 해제: 차선 {lid}, 실은 것 빈 샤시, 근거({why})")
+        logger.info(f"[YT GRID] {self.name} 양하작업 해제: 차선 {lid}, 작업 구분 양하, 근거({why})")
         self.flow, self.fwd, self.head_mem, self.head_gone = None, {}, None, t
         self.vision.heads.pop(lid, None)
         self.vision.bases.pop(lid, None)
         self.vision.hit_since = None
+
+    def _entry_set(self, lid, on, t, why, note=None, d=None, head_ok=True):
+        """(grid_entry_state) 차선 lid 차량진입을 켜거나 끔(켤 때 그 차량진입의 진행 방향 d). 끌 때 그 차선 양하작업도 해제."""
+        e = self.entry[lid]
+        logger.info(f"[YT GRID] {self.name} 차량진입 {'켜짐' if on else '꺼짐'}: 차선 {lid}, 근거({why})"
+                    + (f", 진행 방향 {'아래' if d > 0 else '위'}" if on and d else ""))
+        e.update(on=on, dir=d if on else None, head_ok=head_ok, exit={}, back={}, cargo=None, again=None)
+        if on:
+            e.update(t_on=t, stood=e["stopped"])
+        else:
+            e.update(stopped=False, stood=False)
+            if self.flow is not None and self.flow[0] == lid:
+                self.flow_note = (t, note or "ENTRY OFF")
+                self._flow_end(t, f"차량진입 꺼짐: {why}")
+
+    def _forget(self, lid, t):
+        """차선 lid의 헤드 기억(격자 head_mem, VisionCraneState heads·bases)을 지움(다음 YT·후진 이탈)."""
+        self.head_mem, self.head_gone = None, t
+        self.vision.heads.pop(lid, None)
+        self.vision.bases.pop(lid, None)
+
+    def _entry(self, t, objects, hang):
+        """(grid_entry_state, 12/13 사용자) 차선별 차량진입. 차선은 넓힌 띠(_band) 안이고 실제로 선 차선(_ground_lane)이 그 차선 착지 자리와
+        같은 헤드·샤시·YT 위 컨테이너만 셈(옆 차선 YT 뺌). 진행 방향은 차량진입마다 정하고 그동안 고정(설정 lane_dir·투표 안 씀).
+        켬: 헤드나 샤시(실은 컨테이너 포함)가 차선 위·아래 어느 쪽 화면 끝(한 행 안)에서 처음 잡혀 두 행 넘게 한 방향으로만 움직임. 들어온
+        끝이 입구, 반대 끝이 출구. 헤드가 앞이면 전진이라 켜고, 샤시가 앞이고 헤드가 뒤면 후진으로 들어온 것이라 안 켬(단계 규칙). 헤드가
+        안 보이면 일단 켜고 헤드가 뒤에 보이면 끔. 앱 시작 entry_lost_sec 안에 이미 선 YT도 켬(방향은 샤시 → 헤드 쪽, 모르면 처음 움직일 때).
+        한 번 선 차량 뒤에 다른 헤드가 들어오면 다음 YT라 앞 차량(헤드 기억)을 정리하고 그 방향으로 다시 켬.
+        끔: 헤드와 뒷부분(샤시·YT 위 컨테이너 한 덩어리, 마지막으로 보인 것)이 둘 다 출구 쪽 화면 끝(6px 안)으로 움직이다 사라짐, 또는 둘 다
+        입구 쪽 끝으로 거꾸로 사라짐(후진 이탈). 차선 가운데서 사라진 것은 나감이 아님. 위치 맞추는 앞뒤는 방향을 안 바꿈. 그 밖에
+        entry_max_sec 넘음, entry_lost_sec 넘게 차선에 아무것도 안 보임(가려진 끊김은 이 안에서 참음).
+        섬(stopped, 양하작업을 켤 때만 봄): 헤드·샤시·컨테이너 클래스별 가운데가 entry_stop_sec 동안 entry_stop_px 안에서만 움직임(작은 앞뒤 허용)."""
+        cfg, rh, H = self.cfg, self.rh(), self.H
+        heads = set(cfg["head_classes"])
+        names = heads | set(cfg["empty_chassis_classes"]) | set(cfg["container_classes"])
+        stop_sec, lost = float(cfg.get("entry_stop_sec", 1.0)), float(cfg.get("entry_lost_sec", 30.0))
+        stop_px = float(cfg.get("entry_stop_px", 30.0)) * self.sy
+        self.t_start = t if self.t_start is None else self.t_start
+        cy = lambda b: (b[1] + b[3]) / 2
+        alive, now = set(), {}
+        for o in objects:
+            if o.name not in names or (o.name in cfg["container_classes"] and hang(o.box)):
+                continue
+            b, lid = list(o.box), self._band(o.box)
+            if lid is None or self._ground_lane(b) != self._ground_lane(self._lane_land(lid)):
+                continue
+            tid, kind = int(o.tid), ("head" if o.name in heads else "chassis")
+            alive.add(tid)
+            k = self.etrk.setdefault(tid, {"q": deque(), "born": b, "in": False, "dirs": set()})
+            k.update(box=b, lane=lid, kind=kind)
+            k["q"].append((t, (b[0] + b[2]) / 2, cy(b), b))
+            while t - k["q"][0][0] > 2.0:
+                k["q"].popleft()
+            d = self._rigid_dir(k["q"], rh)
+            k["dirs"] |= {d} - {0}
+            now.setdefault(lid, []).append((tid, k))
+            e = self.entry.setdefault(lid, {"on": False, "t_on": None, "dir": None, "head_ok": True, "seen": t, "exit": {}, "back": {},
+                                            "cargo": None, "stopped": False, "stood": False, "again": None})
+            e["seen"] = t
+            q = self.estill.setdefault((lid, o.name), deque())
+            q.append((t, (b[0] + b[2]) / 2, cy(b)))
+            while t - q[0][0] > stop_sec + 0.5:
+                q.popleft()
+        for lid, ks in now.items():
+            e = self.entry[lid]
+            hs = [cy(k["box"]) for _, k in ks if k["kind"] == "head"]
+            cs = [cy(k["box"]) for _, k in ks if k["kind"] == "chassis"]
+            # 헤드가 앞(진행 방향 d 쪽)이면 1, 샤시가 앞이면 -1, 둘 중 하나가 안 보이면 0
+            front = lambda d: 0 if not (hs and cs) else (1 if (max(hs) if d > 0 else -min(hs)) > (max(cs) if d > 0 else -min(cs)) else -1)
+            for tid, k in ks:
+                b0, moved = k["born"], cy(k["box"]) - cy(k["born"])
+                d = 1 if b0[1] <= rh else (-1 if b0[3] >= H - rh else 0)   # 위 끝에서 잡히면 아래로, 아래 끝이면 위로 들어옴
+                if k["in"] or not d or k["dirs"] != {d} or moved * d < 2 * rh:
+                    continue
+                k["in"] = True
+                f = front(d)
+                if f < 0:
+                    logger.info(f"[YT GRID] {self.name} 차선 {lid} {k['kind']} {tid}: 후진으로 들어옴(샤시가 앞) → 차량진입 안 켬")
+                    continue
+                if not e["on"]:
+                    self._entry_set(lid, True, t, f"{k['kind']} {tid} {'위' if d > 0 else '아래'} 끝에서 들어옴", d=d, head_ok=f > 0 or bool(hs))
+                elif k["kind"] == "head" and e["stood"]:
+                    self._entry_set(lid, False, t, f"다음 YT 헤드 {tid}가 들어옴")
+                    self._forget(lid, t)
+                    self._entry_set(lid, True, t, f"다음 YT 헤드 {tid}가 {'위' if d > 0 else '아래'} 끝에서 들어옴", d=d)
+            if e["on"] and e["dir"] and not e["head_ok"] and hs and cs:
+                # 샤시만 보고 켠 차량진입에 헤드가 보임: 헤드가 뒤면 후진으로 들어온 것
+                if front(e["dir"]) < 0:
+                    self._entry_set(lid, False, t, "후진으로 들어옴(헤드가 뒤에 보임)")
+                else:
+                    e["head_ok"] = True
+            if e["on"] and e["dir"] is None:
+                # 시작 직후 선 YT: 샤시 → 헤드 쪽이 앞, 모르면 처음 두 행 넘게 한 방향으로 움직인 쪽
+                if hs and cs:
+                    e["dir"] = 1 if max(hs) > max(cs) else -1
+                else:
+                    e["dir"] = next((min(k["dirs"]) for _, k in ks if len(k["dirs"]) == 1 and
+                                     abs(cy(k["box"]) - cy(k["born"])) >= 2 * rh), None)
+        left = {(k["lane"], k["kind"]) for x, k in self.etrk.items() if x in alive}
+        for tid in [x for x in self.etrk if x not in alive]:
+            k = self.etrk.pop(tid)
+            e, b = self.entry.get(k["lane"]), k["box"]
+            if not (e and e["on"] and e["dir"]) or (k["lane"], k["kind"]) in left:
+                continue   # 뒷부분(샤시·YT 위 컨테이너 한 덩어리)은 마지막으로 보인 것이 나가야 함: 양하 뒤 컨테이너가 샤시를 덮어 샤시는 중간에서 끊김
+            q0 = next(x for x in k["q"] if k["q"][-1][0] - x[0] <= 1.0)
+            for s, store, where in ((e["dir"], "exit", "출구 쪽 화면 끝으로 나감"), (-e["dir"], "back", "입구 쪽 화면 끝으로 후진해 나감")):
+                # s 쪽 화면 끝에 닿아 사라졌고 사라지기 전 1초 동안 뒤 끝(화면 끝에 안 잘린 끝)이 반 행 넘게 s 쪽으로 움직임(서 있다 출발해 바로
+                # 나가는 헤드는 2초 통째 달림(_rigid_dir)을 못 채움)
+                end = 1 if s > 0 else 3
+                if ((b[3] >= H - 6) if s > 0 else (b[1] <= 6)) and (b[end] - q0[3][end]) * s >= rh / 2:
+                    e[store][k["kind"]] = t
+                    logger.info(f"[YT GRID] {self.name} 차선 {k['lane']} {k['kind']} {tid} {where}")
+                    if len(e["exit"]) == 2:
+                        self._entry_set(k["lane"], False, t, "헤드·뒷부분(샤시·YT 위 컨테이너) 둘 다 출구 쪽 화면 끝으로 나감")
+                    elif len(e["back"]) == 2:
+                        self._entry_set(k["lane"], False, t, "후진 이탈: 헤드·뒷부분 둘 다 입구 쪽 화면 끝으로 나감")
+                        self._forget(k["lane"], t)
+                    break
+        for lid, e in self.entry.items():
+            # 섬: 클래스별 기록이 entry_stop_sec를 채운 것 중 하나라도 가운데 움직임이 stop_px 안이면 섬, 채운 것이 다 벗어나면 안 섬,
+            # 채운 것이 없으면(가려짐·새로 보임) 그대로
+            full = [[x for x in q if q[-1][0] - x[0] <= stop_sec] for (l, _), q in self.estill.items()
+                    if l == lid and q and t - q[-1][0] <= 0.5 and q[-1][0] - q[0][0] >= stop_sec - 1e-6]
+            if full:
+                e["stopped"] = any(max(x[1] for x in w) - min(x[1] for x in w) <= stop_px and
+                                   max(x[2] for x in w) - min(x[2] for x in w) <= stop_px for w in full)
+                e["stood"] = e["stood"] or e["stopped"]
+            if not e["on"]:
+                if e["t_on"] is None and e["stopped"] and t - self.t_start <= lost:
+                    self._entry_set(lid, True, t, f"앱 시작 직후 이미 선 YT({stop_sec:g}초)")
+            elif t - e["t_on"] > float(cfg.get("entry_max_sec", 600.0)):
+                self._entry_set(lid, False, t, f"최대 유지 {float(cfg.get('entry_max_sec', 600.0)):g}초 넘음")
+            elif t - e["seen"] > lost:
+                self._entry_set(lid, False, t, f"{lost:g}초 넘게 차선에 YT 안 보임")
+        self.vision.nohead = {lid: e["dir"] for lid, e in self.entry.items() if e["on"] and e["dir"] and "head" in e["exit"]}
 
     # ---------- 판정 ----------
     def update(self, t, drop, objects, frame_size):
@@ -7673,8 +7824,12 @@ class YTGridZones:
             while q and t - q[0][0] > 3.0:
                 q.popleft()
         on = bool(cfg.get("grid_op_from_yt"))
+        ent = on and bool(cfg.get("grid_entry_state"))
         if on:
             self._yt_log(t, objects, hang)
+        if ent:
+            self.wl = lane if lane is not None else self.wl
+            self._entry(t, objects, hang)
         # 단계
         if lane is None or state == "UNKNOWN":
             self.lane_since = None
@@ -7733,19 +7888,52 @@ class YTGridZones:
             # YT 먼저 보기(12/13 사용자): 빈 샤시 YT 위로 컨테이너 든 스프레더가 내려오면(DISCHARGE_DOWN = 컨테이너 집은 스프레더이거나
             # 스프레더 상자 안 컨테이너, 9클래스도 됨) 양하작업(YT가 떠날 때까지, 실은 것 고정)
             cargo = self._cargo(lane, t) if lane is not None else None
-            if self.flow is None and cargo == "DISCHARGE" and state == "DISCHARGE_DOWN":
+            e = self.entry.get(lane) if ent and lane is not None else None
+            if e is not None and e["on"]:
+                # 차량진입 동안은 처음 정해진 작업 구분을 고정: 몇 초 None이면 지금 규칙으로 돌아가 216 12/12 02:59·05:16 헤드압착이 다시 켜지고,
+                # 매달린 컨테이너를 YT 위로 잘못 세면 LOAD↔DISCHARGE가 뒤집힘(20ft 들기를 빈 SPREADER로 잡으면 LOAD로 헤드압착 꺼짐, 실은
+                # 컨테이너가 스프레더에 가려 빠지면 DISCHARGE로 양하작업 켜짐). 차량진입이 꺼지면 풂
+                e["cargo"] = e["cargo"] or cargo
+                cargo = e["cargo"]
+            for lid, ee in self.entry.items():
+                if ee["again"] == "wait" and lane != lid:
+                    ee["again"] = "left"   # 빈 스프레더가 올라가 해제된 뒤 스프레더가 그 차선을 떠남: 새 컨테이너를 들고 오면 다시 켬
+            if ent:
+                # 차량진입(12/13 사용자): 그 차선 차량진입 + YT 섬 + 빈 샤시(또는 빈 스프레더 해제 뒤 스프레더가 떠났다 옴) + 컨테이너 든
+                # 스프레더가 그 차선 위(떠 있을 때부터, DISCHARGE_DOWN만 기다리면 시험 3장면·216 양하 HDS 6건을 놓침)
+                if self.flow is None and e is not None and e["on"] and e["stopped"] and state in ("CARRY_HIGH", "DISCHARGE_DOWN") \
+                        and (e["again"] == "left" or (e["again"] is None and cargo == "DISCHARGE")):
+                    self.flow = [lane, t]
+                    logger.info(f"[YT GRID] {self.name} 양하작업 시작: 차선 {lane}, 근거(차량진입 {t - e['t_on']:.1f}초, YT 섬, "
+                                f"{'빈 스프레더 해제 뒤 다시 옴' if e['again'] else '작업 구분 양하(빈 샤시)'}, 컨테이너 든 스프레더 {state})")
+                elif self.flow is not None and lane == self.flow[0] and state == "AFTER_DISCHARGE":
+                    # 착지 뒤 빈 스프레더가 올라감(12/13 사용자 "박스 크기가 커지면 해제"). AFTER_DISCHARGE는 LANDED에서만 오므로 그 작업에
+                    # 착지가 있었던 것. 같은 차량이 남아 있어도 스프레더가 차선을 떠났다 컨테이너를 들고 올 때까지 다시 안 켬
+                    self.flow_note = (t, "EMPTY SPREADER UP")
+                    self._flow_end(t, f"빈 스프레더 올라감({state}, s {vs.get('s')})")
+                    e["again"] = "wait"
+            elif self.flow is None and cargo == "DISCHARGE" and state == "DISCHARGE_DOWN":
                 self.flow = [lane, t]
                 q = self.ytlog[lane]
-                logger.info(f"[YT GRID] {self.name} 양하작업 시작: 차선 {lane}, 실은 것 빈 샤시, 근거(최근 YT 관측 {len(q)}번 중 빈 샤시 "
+                logger.info(f"[YT GRID] {self.name} 양하작업 시작: 차선 {lane}, 작업 구분 양하, 근거(최근 YT 관측 {len(q)}번 중 빈 샤시 "
                             f"{sum(k == 'DISCHARGE' for _, k in q)}번, 컨테이너 든 스프레더 {state})")
             elif self.flow is not None and lane != self.flow[0] and \
                     t - self.yt_last.get(self.flow[0], -1e9) > YT_LANE_ACTIVE_SEC:
                 self._flow_end(t, f"스프레더가 그 차선에 없고(차선 {lane}, {state}) {YT_LANE_ACTIVE_SEC:g}초 넘게 YT 안 보임")
             # 양하작업 동안 켬, 선적이면 끔, 빈 샤시 위에 컨테이너 집은 스프레더(grab True)가 떠 있으면 내려오기 전까지 끔(12/13 사용자). 그 밖
             # (실은 것 모름, 빈 SPREADER로 보임 = 20ft 들기를 SPREADER로 잡는 경우 포함, 9클래스)은 위 단계 규칙 그대로(놓치지 않는 쪽)
-            by_yt = self.flow is not None or cargo == "LOAD" or (cargo == "DISCHARGE" and vs.get("grab") is True)
-            if by_yt:
-                head_on = hds_on = self.flow is not None
+            if ent:
+                # 차량진입: 양하작업 동안 켬. 선적이면 헤드압착 끄고 HDS는 컨테이너 들고 올라갈 때(rise, LOAD_LIFT = s 1.3까지)만(위 짐 상태로
+                # 가른 선적과 같음, 12/13 사용자). 그 밖은 단계 규칙
+                by_yt = self.flow is not None or cargo == "LOAD"
+                if self.flow is not None:
+                    head_on = hds_on = True
+                elif cargo == "LOAD":
+                    head_on, hds_on = False, self.phase == "rise" and state == "LOAD_LIFT"
+            else:
+                by_yt = self.flow is not None or cargo == "LOAD" or (cargo == "DISCHARGE" and vs.get("grab") is True)
+                if by_yt:
+                    head_on = hds_on = self.flow is not None
         drop["open"], drop["hds_open"] = head_on, hds_on
         if not head_on and drop.get("vision_hit") is not None:
             # 헤드압착은 화면에 켠 구간(HEAD CRUSH)에서만 셈: 상태 머신의 셈(HIT_COUNT)을 단계에 맞춤(12/10 발견한 어긋남)
@@ -7785,6 +7973,8 @@ class YTGridZones:
             self.view.update(cargo=cargo, flow=("양하 진행중" if state == "DISCHARGE_DOWN" else "양하작업") if self.flow else None)
             if by_yt:
                 self.view.update(op="DISCHARGE" if self.flow else cargo, op_src="yt")
+        if ent:
+            self.view.update(entry={lid: e["t_on"] if e["on"] else None for lid, e in self.entry.items()}, flow_end=self.flow_note)
 
     def update_plc(self, t, drop, heads, frame_size):
         """PLC 낙하 위치 방식(2-2 226, 12/10 사용자 "2번"): 켜는 시점은 PLC 창(open·hds_open) 그대로 두고 구역만 격자 칸으로 좁힙니다.
@@ -7996,6 +8186,10 @@ class YTGridZones:
         groups = self._yt_groups(cur)
         members = {m for ms in groups.values() for m in ms}
         keep, still = bool(cfg.get("grid_op_from_yt")), {}   # 작업 차선 띠에 선 YT도 보이는 동안 차 진행 차로 유지(12/13 사용자)
+        ent = keep and bool(cfg.get("grid_entry_state"))
+        # 차량진입이면 선 YT 유지는 실제로 작업 차선(스프레더가 고른 차선의 점선 칸)에 선 것만: 넓힌 띠는 옆 차선까지 걸쳐 246 2→19건
+        wl = self._ground_lane(self._lane_land(self.flow[0] if self.flow is not None else self.wl)) if ent and self.vision.lanes else None
+        inwork = (lambda b: self._ground_lane(b) == wl) if ent else (lambda b: self._band(b) is not None)
         for tid, (is_head, bm, d) in cur.items():
             if tid in members:
                 self.moving.pop(tid, None)   # 헤드가 보이는 YT의 샤시·짐은 헤드로 판단(상자가 바뀌어도 안 달림)
@@ -8023,9 +8217,9 @@ class YTGridZones:
                 self.moving[tid] = (t, box, d, rbox)
             elif tid in self.moving:
                 self.moving[tid] = (self.moving[tid][0], box, self.moving[tid][2], rbox)
-            elif keep and self._band(box) is not None:
+            elif keep and inwork(box):
                 still[tid] = (box, rbox)   # 이 번호로 달린 적 없는 선 YT(번호가 자주 바뀜): 차선 방향으로 그림
-            if self.flow is not None:
+            if self.flow is not None and not ent:   # 차량진입이면 해제는 차량진입 꺼짐(_entry)
                 # 양하작업 해제 (a): 그 차선(실제 차선 2열) YT가 앞으로(후진 아님) 달려 뒤 끝이 착지 자리 앞 끝을 지남. 헤드만 보이면 안 셈
                 # (샤시가 매달린 컨테이너에 가려 헤드 상자만 조금 움직여도 지난 것으로 보임). 헤드 없는 상자는 차선 방향과 같을 때만 앞
                 land = self._lane_land(self.flow[0])
@@ -8042,7 +8236,7 @@ class YTGridZones:
                 if self.flow is not None and ((b[3] >= self.H - 6) if d > 0 else (b[1] <= 6)):
                     self._flow_end(t, f"YT {tid} 앞으로 달리다 화면 끝으로 나감")
         for tid in list(self.moving):
-            if tid not in alive or (t - self.moving[tid][0] > 3.0 and not (keep and self._band(self.moving[tid][1]) is not None)):
+            if tid not in alive or (t - self.moving[tid][0] > 3.0 and not (keep and inwork(self.moving[tid][1]))):
                 del self.moving[tid]
         for tid in list(self.seen):
             if t - self.seen[tid][0] > 5.0:
@@ -9552,6 +9746,14 @@ def yt_draw_overlay(image, snapshot, scale=(1.0, 1.0), ui=1.0):
         s = "-" if vision["s"] is None else f"{vision['s']:.2f}"
         flow = " DISCHARGE IN PROGRESS" if (snapshot.get("grid") or {}).get("flow") == "양하 진행중" else ""   # 양하작업(grid_op_from_yt)
         cv2.putText(image, f"CRANE {vision['state']} lane {vision['lane']} s {s}{flow}", (th(10), th(24)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6 * ui, (255, 0, 255), th(2))
+    grid = snapshot.get("grid") or {}
+    if grid.get("entry") is not None:
+        # 차선별 차량진입(grid_entry_state)과 마지막 양하작업 해제 까닭, 그 아래 줄
+        hms = lambda x: time.strftime("%H:%M:%S", time.localtime(x))
+        txt = " | ".join(f"L{k} ON {hms(v)}" if v is not None else f"L{k} OFF" for k, v in grid["entry"].items()) or "-"
+        end = grid.get("flow_end")
+        cv2.putText(image, f"ENTRY {txt}" + (f" | FLOW END {end[1]} {hms(end[0])}" if end else ""), (th(10), th(48)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6 * ui, (255, 0, 255), th(2))
     return image
 
