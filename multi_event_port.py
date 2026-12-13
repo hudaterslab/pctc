@@ -601,28 +601,6 @@ logger.addHandler(queue_handler)
 LOG_LISTENER = QueueListener(log_queue, file_handler, stream_handler, respect_handler_level=True)
 LOG_LISTENER.start()
 
-def graceful_shutdown():
-    """시스템 종료 시 스레드 풀과 로거를 안전하게 정리합니다."""
-    # 방송 중인 스피커 통화부터 끊습니다(BYE). 방송 스레드는 앱과 함께 사라져, 안 끊으면 스피커가 통화를 붙잡고
-    # 다음 방송을 486 Busy로 거절합니다(3호기 12/08, 방송 중에 GUI 앱을 껐을 때). SIGTERM은 main의 on_sigterm이 Ctrl-C처럼
-    # 이리로 보냅니다. SIGKILL·전원 끊김은 다음 실행이 남은 통화를 끊고(site_sound_hangup_leftovers), 그 전에도 스피커가
-    # 세션 타이머로 약 88초 뒤 스스로 끊습니다(SITE_SOUND_SESSION_EXPIRES).
-    site_sound_hang_up_all("앱을 끄며")
-    logger.info("[SYSTEM] Waiting for background I/O tasks to finish.")
-    # 영상 마무리·사진 저장이 전송을 예약하므로, 전송 풀은 마지막에 닫습니다.
-    for pool in (VIDEO_FINISH_POOL, IMAGE_SAVER_POOL, EVENT_SEND_POOL):
-        try:
-            pool.shutdown(wait=True)
-        except Exception:
-            pass
-    try:
-        LOG_LISTENER.stop()
-    except Exception:
-        pass
-
-atexit.register(graceful_shutdown)
-
-
 # ============================================================================
 # § [3/20] util — 공통 함수  (나중 파일: port_cctv/util.py)
 # § 담은 것: 카메라 주소·ROI 좌표·IoU·JSON 변환·이벤트 id, 이벤트 기록(audit)·통신 통계, 보관 정리, 모자이크
@@ -12120,10 +12098,33 @@ class HealthCheckDaemon:
 
 # ============================================================================
 # § [20/20] app — 앱 시작  (나중 파일: port_cctv/app.py)
-# § 담은 것: GUI 모드 고르기, 중복 실행 잠금, main(카메라 워커·워치독·화면)
+# § 담은 것: 종료 정리(graceful_shutdown, atexit: 스피커 통화 끊기·실행기·로그 닫기), GUI 모드 고르기, 중복 실행 잠금, main(카메라 워커·워치독·화면)
 # § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer, plc, container_ocr, receiver_io, media, reader, events_base, cone_ng, early_depart, yt, seaside, ppe, registry, camera, wizard, health)만
 # § 나눌 때: multi_event_port.py는 진입 파일로 남아 이름을 다시 내보냄
 # ============================================================================
+# 종료 정리는 현장 스피커(receiver_io)·실행기(config)·로그(log)를 모두 닫으므로 앱 섹션에 둡니다.
+def graceful_shutdown():
+    """시스템 종료 시 스레드 풀과 로거를 안전하게 정리합니다."""
+    # 방송 중인 스피커 통화부터 끊습니다(BYE). 방송 스레드는 앱과 함께 사라져, 안 끊으면 스피커가 통화를 붙잡고
+    # 다음 방송을 486 Busy로 거절합니다(3호기 12/08, 방송 중에 GUI 앱을 껐을 때). SIGTERM은 main의 on_sigterm이 Ctrl-C처럼
+    # 이리로 보냅니다. SIGKILL·전원 끊김은 다음 실행이 남은 통화를 끊고(site_sound_hangup_leftovers), 그 전에도 스피커가
+    # 세션 타이머로 약 88초 뒤 스스로 끊습니다(SITE_SOUND_SESSION_EXPIRES).
+    site_sound_hang_up_all("앱을 끄며")
+    logger.info("[SYSTEM] Waiting for background I/O tasks to finish.")
+    # 영상 마무리·사진 저장이 전송을 예약하므로, 전송 풀은 마지막에 닫습니다.
+    for pool in (VIDEO_FINISH_POOL, IMAGE_SAVER_POOL, EVENT_SEND_POOL):
+        try:
+            pool.shutdown(wait=True)
+        except Exception:
+            pass
+    try:
+        LOG_LISTENER.stop()
+    except Exception:
+        pass
+
+atexit.register(graceful_shutdown)
+
+
 def resolve_gui_mode(cli_gui):
     """--gui이거나 system_config.json gui.display(예 ":0") 화면에 붙을 수 있으면 GUI 모드(11/29).
     붙을 수 있을 때만 DISPLAY·XAUTHORITY를 넣고, 못 붙으면 경고하고 화면 없이 돕니다(로그아웃 등으로 판정이 멈추지 않게)."""
