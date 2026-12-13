@@ -8071,8 +8071,8 @@ class YTGridZones:
         """PLC 낙하 위치 방식(2-2 226, 12/10 사용자 "2번"): 켜는 시점은 PLC 창(open·hds_open) 그대로 두고 구역만 격자 칸으로 좁힙니다.
         작업 칸 = PLC F가 걸친 열·행, 옆 위험구역 = ± grid_side_cols·grid_side_rows(영상 방식과 같음), 하차 = heads(감시 중이고
         샤시가 F에 걸린, 헤드를 본 YT). 차 진행 차로(T)는 PLC 창이 닫혀도 구역이 생겨 범위가 넓어지므로 안 넣습니다.
-        (12/13 사용자) 차량진입(grid_entry_state)을 영상 방식과 같은 헤드·샤시 트랙으로 갱신하고, F가 고른 차선에 차량진입이 없으면
-        작업 칸·옆 위험구역·하차 칸을 비웁니다(헤드압착 창은 그대로). 작업 칸 폭은 plc_work_cols(2면 F 가운데가 든 점선 한 칸)."""
+        (12/13 사용자) 차량진입(grid_entry_state)을 영상 방식과 같은 헤드·샤시 트랙으로 갱신하고, F가 고른 차선(영상 지도에 있는 차선만)에
+        차량진입이 없으면 작업 칸·옆 위험구역·하차 칸을 비웁니다(헤드압착 창은 그대로). 작업 칸 폭은 plc_work_cols(2면 점선 한 칸)."""
         self._scale(frame_size)
         cfg = self.cfg
         ent = bool(cfg.get("grid_op_from_yt")) and bool(cfg.get("grid_entry_state"))
@@ -8083,15 +8083,21 @@ class YTGridZones:
         F = drop.get("box")
         lane = self.lane_cols(F) if F is not None else None
         cc = lane[0] if lane else (self.cols_of(F) if F is not None else None)
+        # F가 고른 격자 차선에 대응하는 영상 지도 차선(없으면 막지 않음: 지도 없는 차선·차선 목록 밖 F는 예전 PLC 그대로)
+        mapped = [ln["id"] for ln in self.vision.lanes if self._ground_lane(self._lane_land(ln["id"])) == lane[0]] if ent and lane else []
+        on = [lid for lid in mapped if self.entry.get(lid, {}).get("on")]
         if lane and int(cfg["plc_work_cols"]) < cc[1] - cc[0] + 1:
-            # F 가운데가 든 점선 한 칸(차 진행 차로 2열과 같음), 차선 밖이면 차선 안 가장 가까운 칸
-            y, cx = (F[1] + F[3]) / 2.0, (F[0] + F[2]) / 2.0
+            # 점선 한 칸(차 진행 차로 2열과 같음): 그 차선에 차량진입한 YT의 샤시(없으면 헤드) 가운데가 든 칸(바닥 기준, 12/13 사용자),
+            # 그 YT를 못 찾으면 F 가운데가 든 칸. 차선 밖이면 차선 안 가장 가까운 칸
+            ks = [k for k in self.etrk.values() if k["lane"] in on]
+            ks = [k for k in ks if k["kind"] == "chassis"] or ks
+            b = max((k["box"] for k in ks), key=_yt_box_area) if ks else F
+            y, cx = (b[1] + b[3]) / 2.0, (b[0] + b[2]) / 2.0
             k = next((k for k in range(len(self.dash_bounds) - 2) if cx < self.X((k + 1) * self.split, y)), len(self.dash_bounds) - 2)
             c0 = min(max(k * self.split, cc[0]), cc[1] + 1 - self.split)
             cc = (c0, c0 + self.split - 1)
         W_, D_ = self._work_cells(cc, self.rows_of(F)) if F is not None else (None, None)
-        gated = ent and not any(e["on"] for lid, e in self.entry.items()
-                                if lane and self._ground_lane(self._lane_land(lid)) == lane[0])
+        gated = bool(mapped) and not on
         if gated:
             W_ = D_ = None
         drv = self._driver_cells(heads) if drop["hds_open"] and D_ else []
@@ -8608,7 +8614,7 @@ class YTDischargeMonitor:
         # 화면 속 차선 방향(단위 벡터, 앞뒤 구별 없음): 헤드가 헤드 길이 이상 실제로 달린 이동(_YTUnit.travel)을 모아 정합니다
         # (11/30). 위험구역(노랑)을 차선과 평행한 사변형으로 그리는 데 씁니다(yt_lane_polygon). 켠 뒤 YT가 한 대 달리기 전에는 None.
         self.lane_dir = None
-        self._mode = None          # 지난 프레임 판정 방식("plc"/"vision", 격자 있을 때): 바뀌면 격자·영상 상태를 비움(reset_job)
+        self._mode = None          # 지난 프레임 판정 방식("plc"/"vision", 격자 있을 때): 바뀌면 격자·영상 상태를 비움(reset_job, grid_entry_state 켤 때만)
 
     def _learn_lane(self, vec):
         n = math.hypot(*vec)
@@ -8714,7 +8720,7 @@ class YTDischargeMonitor:
             drop = self._plc_drop(t, plc, frame_size)
             if self.grid is not None and frame_size:
                 mode = "vision" if drop is None and target is None else "plc"
-                if self._mode not in (None, mode):
+                if self._mode not in (None, mode) and cfg.get("grid_entry_state"):
                     self.grid.reset_job(t, f"{self._mode} → {mode}")
                 self._mode = mode
             if drop is None and target is None and self.vision is not None and frame_size:
