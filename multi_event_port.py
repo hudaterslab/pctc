@@ -7769,13 +7769,14 @@ class YTGridZones:
                 continue
             b, lid = list(o.box), self._band(o.box)
             if foot:
-                # PLC 방식(12/13 밤 사용자 "bbox와 그리드 좌표계가 달라서"): 상자 가운데·밀리는 쪽 끝 대신 바닥 발자국(가운데 x, 헤드 쪽 끝 y)이
-                # 든 격자 차선으로 견줌. head_end가 top이면 위 끝, 아니면 아래 끝
+                # PLC 방식(12/13 밤 사용자 "bbox와 그리드 좌표계가 달라서"): 상자 가운데(넓힌 띠는 이웃 차선과 겹침)·밀리는 쪽 끝 대신 바닥
+                # 발자국(가운데 x, 헤드 쪽 끝 y, head_end가 top이면 위 끝)이 든 격자 차선으로 영상 지도 차선을 고름
                 fx, fy = (b[0] + b[2]) / 2.0, b[1] if (cfg.get("plc_drop") or {}).get("head_end") == "top" else b[3]
                 spans = self.lanes or [(k, k + 1) for k in range(len(self.dash_bounds) - 1)]
                 gl = next(((a * self.split, e * self.split - 1) for a, e in spans
                            if self.X(a * self.split, fy) <= fx <= self.X(e * self.split, fy)), None)
-                if lid is None or gl != self._ground_lane(self._lane_land(lid)):
+                lid = next((ln["id"] for ln in self.vision.lanes if gl and self._ground_lane(self._lane_land(ln["id"])) == gl), None)
+                if lid is None:
                     continue
             elif lid is None or self._ground_lane(b) != self._ground_lane(self._lane_land(lid)):
                 continue
