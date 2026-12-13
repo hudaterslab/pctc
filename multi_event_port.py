@@ -7593,6 +7593,7 @@ class YTGridZones:
         self.grab_seen, self.flow_land, self.empty_since, self.put_lane, self.put_prev = False, False, None, None, None
         self.job_done = False                  # (grid_entry_state) 내려놓아 작업이 끝남: 다음 들기 상자·차량진입이 바뀔 때까지 선 YT 차로 안 그림
         self.plc_F = None                      # PLC 방식 이번 프레임 F(격자 차선 키의 _lane_land 높이)
+        self.plc_wc = {}                       # PLC 방식 차선 키 → 마지막으로 정한 작업 칸 열(YT가 잠깐 가려도 4열 유지)
 
     # ---------- 격자 ----------
     def _scale(self, frame_size):
@@ -7652,18 +7653,19 @@ class YTGridZones:
     def _plc_work_cols(self, key):
         """PLC 방식 작업 칸 열(12/13 밤 사용자 "작업 차선은 2칸, 위험 차선은 좌우 2칸 더해 4칸"): 차선 key의 차량진입 YT(샤시, 없으면 헤드,
         여럿이면 큰 상자) 바닥 발자국이 기울어진 격자에서 든 점선 한 칸 ± grid_work_lane_pad_cols(차선 밖이어도 더하고, 격자 끝이면 안쪽으로 밀어 폭 유지).
-        그 YT가 지금 안 보이면 None."""
+        그 YT가 지금 안 보이면 그 차선에서 마지막으로 정한 열(없으면 None)."""
         ks = [k for k in self.etrk.values() if k["lane"] == key]
         ks = [k for k in ks if k["kind"] == "chassis"] or ks
         if not ks:
-            return None
+            return self.plc_wc.get(key)
         fx, fy = self._foot(max((k["box"] for k in ks), key=_yt_box_area))
         n = len(self.dash_bounds) - 1
         c = next((k for k in range(n - 1) if fx < self.X((k + 1) * self.split, fy)), n - 1) * self.split
         pad = int(self.cfg.get("grid_work_lane_pad_cols", 1) or 0)
         w = min(self.split + 2 * pad, self.ncols)
         c0 = min(max(0, c - pad), self.ncols - w)   # 옆 열이 격자 밖이면 안쪽으로 밀어 폭 유지(사용자 "위험 차선 4칸")
-        return c0, c0 + w - 1
+        self.plc_wc[key] = (c0, c0 + w - 1)
+        return self.plc_wc[key]
 
     def _band_plc(self, box):
         """PLC 방식의 _band(12/13 밤 사용자 "차선 그리드가 기울어져 있어 반듯한 상자로 하면 안 맞음"): 바닥 발자국 점(가운데 x, 헤드 쪽 끝 y,
@@ -7772,6 +7774,7 @@ class YTGridZones:
         self.phase, self.op, self.op_src = "idle", None, None
         self.lane_since = self.lost = self.approach_t = self.wl = None
         self.fh.clear()
+        self.plc_wc = {}
         for e in self.entry.values():
             e["again"] = None
         v = self.vision
