@@ -10462,7 +10462,6 @@ class Camera:
             handler.roi_lines = roi_lines or []
 
 
-
     def _reader_spec(self):
         """이 카메라 이벤트들의 수신 이름표(BaseEventDetector.stream_spec)를 합쳐 수신기 하나를 정합니다.
         반환 (수신기 클래스, 초당 장수 상한(None = 전부), 원본 가로 상한).
@@ -12243,6 +12242,179 @@ def acquire_single_instance_lock():
     return None
 
 
+class AppContext:
+    """main()이 한 번 만들고 모델 올리기·카메라 만들기·추론·카메라 워커가 같이 쓰는 앱 상태(예전에는 main 안 클로저가 잡던 값)."""
+
+    def __init__(self, models_cfg):
+        self.models_cfg = models_cfg     # SYS_CFG["models"](모델 키 -> 파일)
+        self.event_models = {}           # 모델 키 -> YoLoDeepX. 설정된 이벤트가 쓰는 모델만, 실행 중 이벤트가 더해지면 더 올림
+        self.d_face = None               # 얼굴 가리기 모델(face.dxnn)
+        self.d_plate = None              # 번호판 가리기 모델(plate.dxnn)
+        self.runtime = {"target_fps": None}   # 메인 스레드와 카메라 워커가 같이 보는 목표 FPS
+
+
+def load_event_models(app, events):
+    for key in event_model_keys(events):
+        if key in app.event_models:
+            continue
+        topdown = key == TOPDOWN_MODEL
+        app.event_models[key] = YoLoDeepX(
+            resolve_model_path(app.models_cfg[key]),
+            output_format=get_model_output_format(key),
+            pool_size=get_model_engine_pool_size(key),
+            use_ort=SYS_CFG["model_use_ort"].get(key) if topdown else None,
+            match_input_shape=topdown,
+            max_det=1000 if topdown else None,
+        )
+        if key == TOPDOWN_MODEL:
+            # 올린 topdown이 9클래스(이름표)인지 봅니다. 다르면 클래스 번호가 어긋나 경고합니다.
+            check_topdown_class_count(app.event_models[key].raw_yolo_num_classes())
+        apply_class_confidences(app.event_models[key], key)
+        # 단말 system_config.json의 점수 기준은 적힌 클래스만 써서, 11/29 전 파일이면 차량이 안 나옵니다.
+        if key == HANJIN_MODEL and (NO_HELMET_EVENT in events or NO_VEST_EVENT in events) and not any(
+                name in (SYS_CFG["model_confidences"].get(key) or {}) for name in ("normalvehicle", "trunklinetruck")):
+            logger.warning("[HELMET] model_confidences.HANJIN_V2에 normalvehicle·trunklinetruck이 없어 "
+                           "운전석 안 사람을 안전모 판정에서 빼지 못함(예: \"normalvehicle\": 0.3, \"trunklinetruck\": 0.3)")
+
+
+def make_camera(app, ip, conf, cam_id):
+    events = conf.get('events', [])
+    return Camera(
+        ip, conf,
+        None,
+        app.d_face, app.d_plate, cam_id=cam_id,
+        det_topdown=app.event_models.get(person_pass_model(events)) if person_pass_model(events) else None,
+        det_helmet=app.event_models.get(HELMET_MODEL) if NO_HELMET_EVENT in events else None,
+    )
+
+
+def run_camera_inference(app, cam, fr, source_fr=None):
+    """카메라에 설정된 이벤트가 쓰는 모델만 추론합니다. YT: topdown, 해측·안전모·조끼: 한진 사람 모델.
+    topdown 검출은 topdown 이벤트가 없는 카메라(또는 모델을 못 올렸을 때) None입니다."""
+    d_main_res = np.empty((0, 6))
+    d_topdown = None
+    h, w = fr.shape[:2]
+    # 안전모·조끼 판정이 쓸 값: 이 프레임과 짝인 원본 화면, 이번 프레임에 조끼 모델을 돌렸는지(아래에서 돌리면 True)
+    cam.logic_source_frame, cam.last_vest_fresh = source_fr, False
+    if any(name in cam.events for name in PERSON_TOPDOWN_EVENTS):
+        # YT 양하 감시 중이 아닌 동안은 초당 idle_infer_fps장만 추론하고,
+        # 그 사이 프레임은 직전 검출을 다시 씁니다(Camera.backreach_inference_due).
+        # 화면용: 이번 프레임에 새로 추론했는지(아니면 직전 검출을 다시 씀, Camera.draw가 얕게 그림)
+        cam.topdown_fresh = cam.backreach_inference_due()
+        if cam.topdown_fresh:
+            key = person_pass_model(cam.events)
+            model = app.event_models.get(key)
+            if model is None:
+                cam.last_topdown_res = cam.last_vehicle_res = None
+            elif key == HANJIN_MODEL:   # 해측·안전모 카메라: 한진 모델의 사람만 topdown PERSON으로
+                rows = model.infer(fr)
+                cam.last_topdown_res = hanjin_persons_as_topdown(rows)
+                det = detection_array(rows)
+                cam.last_vehicle_res = det[np.isin(det[:, 5].astype(int), HANJIN_VEHICLE_IDS)]
+            else:
+                cam.last_topdown_res = detection_array(model.infer(fr))
+            # 안전모 머리는 사람과 같은 프레임(같은 프레임의 원본 source_fr)에서 사람 머리 둘레만 잘라 찾습니다.
+            # 같은 워커 스레드에서 바로 run_logic이 읽습니다(last_topdown_res와 같음).
+            crop = app.event_models.get(PPE_CROP_MODEL)
+            if crop is not None and (NO_HELMET_EVENT in cam.events or NO_VEST_EVENT in cam.events):
+                # 사람 크롭 PPE 모델(12/07): 한 번 돌려 안전모·조끼를 같이 봅니다(매 프레임, 옛 조끼 0.5초 간격 없음).
+                hres, vres, wins = ppe_crop_detections(crop, fr, source_fr, cam.last_topdown_res)
+                cam.last_helmet_res = hres if NO_HELMET_EVENT in cam.events else None
+                if NO_VEST_EVENT in cam.events:
+                    cam.last_vest_res, cam.last_vest_windows, cam.last_vest_fresh = vres, wins, True
+            elif NO_HELMET_EVENT in cam.events:
+                helmet = app.event_models.get(HELMET_MODEL)
+                cam.last_helmet_res = helmet_on_person_crops(helmet, fr, source_fr, cam.last_topdown_res) \
+                    if helmet is not None else None
+            if NO_VEST_EVENT in cam.events and crop is None:
+                # 조끼는 천천히 바뀌어 vest_infer_interval_sec마다만 돌리고 그 사이 프레임은 미착용을 세지 않습니다(사람 몸 가운데 크롭).
+                vest, h = app.event_models.get(VEST_MODEL), cam.handlers.get(NO_VEST_EVENT)
+                interval = float(h.config.get("vest_infer_interval_sec", 0.5)) if h is not None else 0.5
+                now_m = time.monotonic()
+                if vest is None:
+                    cam.last_vest_res, cam.last_vest_windows = None, []
+                elif cam._vest_infer_t is None or now_m - cam._vest_infer_t >= interval:
+                    wins = []
+                    cam.last_vest_res = helmet_on_person_crops(vest, fr, source_fr, cam.last_topdown_res,
+                                                               center_frac=0.4, windows=wins)
+                    cam.last_vest_windows, cam._vest_infer_t = wins, now_m
+                    cam.last_vest_fresh = True
+        d_topdown = cam.last_topdown_res
+    return d_main_res, d_topdown
+
+
+class LatestItemBuffer:
+    """마지막 하나만 들고 있는 칸(메인 → 카메라 워커 프레임, 워커 → 메인 결과). 새 것이 오면 덮어씁니다."""
+    def __init__(self):
+        self.item = None
+        self.has_new = False
+        self.lock = threading.Lock()
+
+    def put(self, item):
+        with self.lock:
+            self.item = item
+            self.has_new = True
+
+    def get(self):
+        with self.lock:
+            if not self.has_new:
+                return None
+            self.has_new = False
+            return self.item
+
+
+class CameraWorker(threading.Thread):
+    """카메라 한 대의 추론과 판정(run_camera_inference → Camera.run_logic)을 맡는 스레드."""
+    def __init__(self, cam, app):
+        super().__init__(daemon=True)
+        self.cam = cam
+        self.app = app
+        self.frame_buffer = LatestItemBuffer()
+        self.result_buffer = LatestItemBuffer()
+        self.running = True
+        self.pacer = FramePacer()  # AI 처리 간격 맞추기(일찍 온 프레임은 버리지 않고 기다림)
+
+    def run(self):
+        while self.running:
+            item = self.frame_buffer.get()
+
+            # 새로운 프레임이 없다면 즉시 GIL을 해제(Release)하여 다른 스레드에 양보
+            if item is None:
+                time.sleep(0.005)
+                continue
+
+            # 초당 target_fps번 이하로 처리합니다. 일찍 온 프레임은 버리지 않고 처리 시각까지 기다렸다가,
+            # 그 사이 더 새 프레임이 왔으면 그것을 처리합니다(FramePacer).
+            interval = 1.0 / max(1.0, self.app.runtime.get("target_fps", 10.0))
+            wait = self.pacer.delay(time.monotonic())
+            if wait > 0:
+                time.sleep(wait)
+                item = self.frame_buffer.get() or item
+            self.pacer.processed(time.monotonic(), interval)
+            fr, fid, connected, source_fr = item
+
+            if not connected or fr is None or not self.cam.events:
+                self.result_buffer.put((fr, fid, connected, [], None, {}, [], None, source_fr))
+                continue
+
+            try:
+                # 추론과 로직을 한 워커에서 순차 처리하여 스레드 통신 오버헤드 제거
+                d_main_res, d_topdown = run_camera_inference(self.app, self.cam, fr, source_fr)
+                t_main, t_topdown, alarms, new_events = self.cam.run_logic(fr, fid, d_main_res, d_topdown)
+                infer_meta = self.cam.build_inference_log(fid, fr, d_main_res, d_topdown, t_main, t_topdown, alarms, new_events)
+                # 수신기의 프레임 메타(받은 시각)를 덧붙입니다.
+                infer_meta["frame_timing"] = to_json_safe(self.cam.current_frame_meta)
+                # 화면용: 이번 프레임 상자를 새로 추론했는지(False면 직전 검출을 다시 쓴 것, Camera.draw가 얕게 그림)
+                infer_meta["draw_fresh"] = {
+                    "topdown": bool(getattr(self.cam, "topdown_fresh", True)),
+                    "cone": bool(getattr(self.cam.handlers.get(CONE_NG_EVENT), "overlay_fresh", True))}
+
+                self.result_buffer.put((fr, fid, connected, t_main, t_topdown, alarms, new_events, infer_meta, source_fr))
+            except Exception as e:
+                logger.error(f"[Worker Error] CAM {self.cam.cam_id}: {e}\n{traceback.format_exc()}")
+                self.result_buffer.put((fr, fid, connected, [], None, {}, [], None, source_fr))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Edge AI CCTV Event Detection (DeepX NPU)")
     parser.add_argument('--gui', action='store_true', help="GUI 모드를 활성화하여 모니터에 영상을 렌더링합니다.")
@@ -12302,35 +12474,14 @@ def main():
     models_cfg = SYS_CFG["models"]
     # 설정된 이벤트가 쓰는 모델만 올립니다(event_model_keys). YT: topdown(같은 엔진을 같이 씀), 해측·안전모·조끼: 한진 사람 모델. 콘 NG의 side·cone은 첫 콘 프레임에서 ConeObserver가 올립니다.
     # 실행 중 cameras.json에 이벤트가 추가되면 load_event_models가 그때 모델을 올립니다.
-    event_models = {}
+    app = AppContext(models_cfg)
+    event_models = app.event_models   # 같은 dict(load_event_models가 채움)
 
-    def load_event_models(events):
-        for key in event_model_keys(events):
-            if key in event_models:
-                continue
-            topdown = key == TOPDOWN_MODEL
-            event_models[key] = YoLoDeepX(
-                resolve_model_path(models_cfg[key]),
-                output_format=get_model_output_format(key),
-                pool_size=get_model_engine_pool_size(key),
-                use_ort=SYS_CFG["model_use_ort"].get(key) if topdown else None,
-                match_input_shape=topdown,
-                max_det=1000 if topdown else None,
-            )
-            if key == TOPDOWN_MODEL:
-                # 올린 topdown이 9클래스(이름표)인지 봅니다. 다르면 클래스 번호가 어긋나 경고합니다.
-                check_topdown_class_count(event_models[key].raw_yolo_num_classes())
-            apply_class_confidences(event_models[key], key)
-            # 단말 system_config.json의 점수 기준은 적힌 클래스만 써서, 11/29 전 파일이면 차량이 안 나옵니다.
-            if key == HANJIN_MODEL and (NO_HELMET_EVENT in events or NO_VEST_EVENT in events) and not any(
-                    name in (SYS_CFG["model_confidences"].get(key) or {}) for name in ("normalvehicle", "trunklinetruck")):
-                logger.warning("[HELMET] model_confidences.HANJIN_V2에 normalvehicle·trunklinetruck이 없어 "
-                               "운전석 안 사람을 안전모 판정에서 빼지 못함(예: \"normalvehicle\": 0.3, \"trunklinetruck\": 0.3)")
 
     configured_events = {evt for conf in camera_configs.values() if isinstance(conf, dict) for evt in conf.get('events', [])}
     try:
         logger.info(f"DeepX 모델을 NPU 메모리로 할당 중... (설정된 이벤트: {sorted(configured_events)})")
-        load_event_models(configured_events)
+        load_event_models(app, configured_events)
 
         # 얼굴(face.dxnn, PPU)과 번호판(plate.dxnn, raw YOLO: 앞 4칸이 중심 x·y·폭·높이) 모델.
         d_face = YoLoDeepX(
@@ -12345,19 +12496,11 @@ def main():
         )
         apply_class_confidences(d_face, "FACE")
         apply_class_confidences(d_plate, "PLATE")
+        app.d_face, app.d_plate = d_face, d_plate
     except Exception as e:
         logger.error(f"모델 로드 실패. 경로를 확인하십시오: {e}")
         return
 
-    def make_camera(ip, conf, cam_id):
-        events = conf.get('events', [])
-        return Camera(
-            ip, conf,
-            None,
-            d_face, d_plate, cam_id=cam_id,
-            det_topdown=event_models.get(person_pass_model(events)) if person_pass_model(events) else None,
-            det_helmet=event_models.get(HELMET_MODEL) if NO_HELMET_EVENT in events else None,
-        )
 
     cams = []
     for i, rtsp in enumerate(rtsp_list):
@@ -12369,7 +12512,7 @@ def main():
         if not conf:
             continue
         conf['url'] = rtsp
-        cams.append(make_camera(ip, conf, i + 1))
+        cams.append(make_camera(app, ip, conf, i + 1))
         # 카메라 이름(변수 ip)은 IP가 아니라 RTSP 주소로 만든 이름(예: 173_cam1)입니다.
         logger.info(
             f"[CAMERA LOADED] cam={i+1} name={ip} events={','.join(conf.get('events', [])) or '-'} "
@@ -12425,135 +12568,16 @@ def main():
     run_output_retention_cleanup(output_retention_days)
 
 
-    def run_camera_inference(cam, fr, source_fr=None):
-        """카메라에 설정된 이벤트가 쓰는 모델만 추론합니다. YT: topdown, 해측·안전모·조끼: 한진 사람 모델.
-        topdown 검출은 topdown 이벤트가 없는 카메라(또는 모델을 못 올렸을 때) None입니다."""
-        d_main_res = np.empty((0, 6))
-        d_topdown = None
-        h, w = fr.shape[:2]
-        # 안전모·조끼 판정이 쓸 값: 이 프레임과 짝인 원본 화면, 이번 프레임에 조끼 모델을 돌렸는지(아래에서 돌리면 True)
-        cam.logic_source_frame, cam.last_vest_fresh = source_fr, False
-        if any(name in cam.events for name in PERSON_TOPDOWN_EVENTS):
-            # YT 양하 감시 중이 아닌 동안은 초당 idle_infer_fps장만 추론하고,
-            # 그 사이 프레임은 직전 검출을 다시 씁니다(Camera.backreach_inference_due).
-            # 화면용: 이번 프레임에 새로 추론했는지(아니면 직전 검출을 다시 씀, Camera.draw가 얕게 그림)
-            cam.topdown_fresh = cam.backreach_inference_due()
-            if cam.topdown_fresh:
-                key = person_pass_model(cam.events)
-                model = event_models.get(key)
-                if model is None:
-                    cam.last_topdown_res = cam.last_vehicle_res = None
-                elif key == HANJIN_MODEL:   # 해측·안전모 카메라: 한진 모델의 사람만 topdown PERSON으로
-                    rows = model.infer(fr)
-                    cam.last_topdown_res = hanjin_persons_as_topdown(rows)
-                    det = detection_array(rows)
-                    cam.last_vehicle_res = det[np.isin(det[:, 5].astype(int), HANJIN_VEHICLE_IDS)]
-                else:
-                    cam.last_topdown_res = detection_array(model.infer(fr))
-                # 안전모 머리는 사람과 같은 프레임(같은 프레임의 원본 source_fr)에서 사람 머리 둘레만 잘라 찾습니다.
-                # 같은 워커 스레드에서 바로 run_logic이 읽습니다(last_topdown_res와 같음).
-                crop = event_models.get(PPE_CROP_MODEL)
-                if crop is not None and (NO_HELMET_EVENT in cam.events or NO_VEST_EVENT in cam.events):
-                    # 사람 크롭 PPE 모델(12/07): 한 번 돌려 안전모·조끼를 같이 봅니다(매 프레임, 옛 조끼 0.5초 간격 없음).
-                    hres, vres, wins = ppe_crop_detections(crop, fr, source_fr, cam.last_topdown_res)
-                    cam.last_helmet_res = hres if NO_HELMET_EVENT in cam.events else None
-                    if NO_VEST_EVENT in cam.events:
-                        cam.last_vest_res, cam.last_vest_windows, cam.last_vest_fresh = vres, wins, True
-                elif NO_HELMET_EVENT in cam.events:
-                    helmet = event_models.get(HELMET_MODEL)
-                    cam.last_helmet_res = helmet_on_person_crops(helmet, fr, source_fr, cam.last_topdown_res) \
-                        if helmet is not None else None
-                if NO_VEST_EVENT in cam.events and crop is None:
-                    # 조끼는 천천히 바뀌어 vest_infer_interval_sec마다만 돌리고 그 사이 프레임은 미착용을 세지 않습니다(사람 몸 가운데 크롭).
-                    vest, h = event_models.get(VEST_MODEL), cam.handlers.get(NO_VEST_EVENT)
-                    interval = float(h.config.get("vest_infer_interval_sec", 0.5)) if h is not None else 0.5
-                    now_m = time.monotonic()
-                    if vest is None:
-                        cam.last_vest_res, cam.last_vest_windows = None, []
-                    elif cam._vest_infer_t is None or now_m - cam._vest_infer_t >= interval:
-                        wins = []
-                        cam.last_vest_res = helmet_on_person_crops(vest, fr, source_fr, cam.last_topdown_res,
-                                                                   center_frac=0.4, windows=wins)
-                        cam.last_vest_windows, cam._vest_infer_t = wins, now_m
-                        cam.last_vest_fresh = True
-            d_topdown = cam.last_topdown_res
-        return d_main_res, d_topdown
-
     # 메인 스레드와 워커 스레드 간 목표 FPS를 안전하게 공유하기 위한 상태 객체
     system_runtime_state = {"target_fps": sys_target_fps}
+    app.runtime = system_runtime_state   # 카메라 워커가 읽음(같은 dict)
 
-    class LatestItemBuffer:
-        def __init__(self):
-            self.item = None
-            self.has_new = False
-            self.lock = threading.Lock()
-
-        def put(self, item):
-            with self.lock:
-                self.item = item
-                self.has_new = True
-
-        def get(self):
-            with self.lock:
-                if not self.has_new:
-                    return None
-                self.has_new = False
-                return self.item
-
-    class CameraWorker(threading.Thread):
-        def __init__(self, cam):
-            super().__init__(daemon=True)
-            self.cam = cam
-            self.frame_buffer = LatestItemBuffer()
-            self.result_buffer = LatestItemBuffer()
-            self.running = True
-            self.pacer = FramePacer()  # AI 처리 간격 맞추기(일찍 온 프레임은 버리지 않고 기다림)
-
-        def run(self):
-            while self.running:
-                item = self.frame_buffer.get()
-
-                # 새로운 프레임이 없다면 즉시 GIL을 해제(Release)하여 다른 스레드에 양보
-                if item is None:
-                    time.sleep(0.005)
-                    continue
-
-                # 초당 target_fps번 이하로 처리합니다. 일찍 온 프레임은 버리지 않고 처리 시각까지 기다렸다가,
-                # 그 사이 더 새 프레임이 왔으면 그것을 처리합니다(FramePacer).
-                interval = 1.0 / max(1.0, system_runtime_state.get("target_fps", 10.0))
-                wait = self.pacer.delay(time.monotonic())
-                if wait > 0:
-                    time.sleep(wait)
-                    item = self.frame_buffer.get() or item
-                self.pacer.processed(time.monotonic(), interval)
-                fr, fid, connected, source_fr = item
-
-                if not connected or fr is None or not self.cam.events:
-                    self.result_buffer.put((fr, fid, connected, [], None, {}, [], None, source_fr))
-                    continue
-
-                try:
-                    # 추론과 로직을 한 워커에서 순차 처리하여 스레드 통신 오버헤드 제거
-                    d_main_res, d_topdown = run_camera_inference(self.cam, fr, source_fr)
-                    t_main, t_topdown, alarms, new_events = self.cam.run_logic(fr, fid, d_main_res, d_topdown)
-                    infer_meta = self.cam.build_inference_log(fid, fr, d_main_res, d_topdown, t_main, t_topdown, alarms, new_events)
-                    # 수신기의 프레임 메타(받은 시각)를 덧붙입니다.
-                    infer_meta["frame_timing"] = to_json_safe(self.cam.current_frame_meta)
-                    # 화면용: 이번 프레임 상자를 새로 추론했는지(False면 직전 검출을 다시 쓴 것, Camera.draw가 얕게 그림)
-                    infer_meta["draw_fresh"] = {
-                        "topdown": bool(getattr(self.cam, "topdown_fresh", True)),
-                        "cone": bool(getattr(self.cam.handlers.get(CONE_NG_EVENT), "overlay_fresh", True))}
-
-                    self.result_buffer.put((fr, fid, connected, t_main, t_topdown, alarms, new_events, infer_meta, source_fr))
-                except Exception as e:
-                    logger.error(f"[Worker Error] CAM {self.cam.cam_id}: {e}\n{traceback.format_exc()}")
-                    self.result_buffer.put((fr, fid, connected, [], None, {}, [], None, source_fr))
 
     camera_workers = []
     last_rendered_frames = {}
 
     for c in cams:
-        worker = CameraWorker(c)
+        worker = CameraWorker(c, app)
         worker.start()
         camera_workers.append(worker)
 
@@ -12591,7 +12615,7 @@ def main():
                         for ip_key, new_conf in new_configs.items():
                             drop_unknown_events(new_conf, f"cameras.json {ip_key}")
                         # 새로 추가된 이벤트(콘 NG·YT·해측·안전모·조끼)가 쓰는 모델을 먼저 올립니다.
-                        load_event_models({evt for conf in new_configs.values() if isinstance(conf, dict)
+                        load_event_models(app, {evt for conf in new_configs.values() if isinstance(conf, dict)
                                            for evt in conf.get('events', [])})
                         for c in cams:
                             if c.ip in new_configs:
@@ -12662,8 +12686,8 @@ def main():
                         worker.join(timeout=1.0)
 
                         conf = camera_configs.get(c.ip, c.conf)
-                        new_cam = make_camera(c.ip, conf, c.cam_id)
-                        new_worker = CameraWorker(new_cam)
+                        new_cam = make_camera(app, c.ip, conf, c.cam_id)
+                        new_worker = CameraWorker(new_cam, app)
                         new_worker.start()
 
                         camera_workers[idx] = new_worker
