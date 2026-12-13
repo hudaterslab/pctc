@@ -2,7 +2,11 @@
 # 항만 AI CCTV(multi_event_port.py) 모델 받기 스크립트.
 #   bash download.sh : 허깅페이스 HudatersU/port의 모델(.dxnn, .onnx)을 이 폴더(multi_event_port.py 옆)에 받습니다.
 # 공개 저장소라 로그인은 필요 없습니다. 받을 목록과 sha256은 허깅페이스에서 읽으므로, 모델을 바꿔 올려도 이 파일은 그대로 씁니다.
-# 이미 같은 파일(sha256 같음)이 있으면 건너뛰고, 내용이 다르면 허깅페이스 것으로 바꿉니다.
+# 이미 같은 파일(sha256 같음)이 있으면 건너뜁니다. 내용이 다르면 옛 파일을 <이름>_bak_<YYYYMMDD>.<확장자>로 남기고 허깅페이스
+# 것으로 바꿉니다(예: plate.dxnn → plate_bak_20261213.dxnn). 같은 날 백업이 이미 있으면 그 백업은 덮지 않습니다.
+# 끝날 때(받기가 실패해도) 설정이 가리키는데 이 폴더에 없는 모델을 경고로 찍습니다. 설정은 system_config.json의 models이고,
+# 거기 없는 키는 multi_event_port.py의 기본값입니다. 허깅페이스에 없는 현장 모델(12/13 기준 hanjin_cctv_v2.dxnn,
+# helmet_260622.dxnn, vest.dxnn, ppe3_crop_v8s_320.dxnn)은 이 스크립트로 못 받으니 다른 단말에서 옮겨 넣으세요.
 # 이 저장소는 PCTC 전용입니다(12/03). HJIT 과속·번호판 읽기 모델(SKIP_MODELS)은 받지 않습니다.
 #   HF_REPO=다른/저장소 HF_REVISION=브랜치 bash download.sh : 다른 저장소·브랜치에서 받습니다.
 
@@ -13,6 +17,55 @@ HF_REVISION="${HF_REVISION:-main}"
 PROJECT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 API_URL="https://huggingface.co/api/models/$HF_REPO/tree/$HF_REVISION"
 FILE_URL="https://huggingface.co/$HF_REPO/resolve/$HF_REVISION"
+TODAY=$(date +%Y%m%d)
+
+# 설정이 가리키는 모델 가운데 이 폴더에 없는 것을 경고로 찍습니다(종료 코드는 그대로). 앱처럼 기본값 위에 파일 값을 덮어 봅니다.
+# 기본값은 multi_event_port.py를 글자로만 읽습니다(import하면 앱이 system_config.json을 다시 씀).
+check_config_models() {
+    command -v python3 > /dev/null 2>&1 || return 0
+    python3 - "$PROJECT_DIR" << 'PY' || true
+import ast
+import json
+import os
+import sys
+
+project_dir = sys.argv[1]
+
+
+def default_models():
+    with open(os.path.join(project_dir, "multi_event_port.py"), encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values):
+                if isinstance(key, ast.Constant) and key.value == "models" and isinstance(value, ast.Dict):
+                    return ast.literal_eval(value)
+    raise ValueError('"models" 표를 찾지 못함')
+
+
+try:
+    models = default_models()
+except Exception as exc:
+    models = {}
+    print(f"⚠️ multi_event_port.py에서 기본 모델 목록을 읽지 못했습니다: {exc}")
+try:
+    with open(os.path.join(project_dir, "system_config.json"), encoding="utf-8") as f:
+        file_models = json.load(f).get("models")
+    if isinstance(file_models, dict):
+        models.update(file_models)
+except FileNotFoundError:
+    pass
+except Exception as exc:
+    print(f"⚠️ system_config.json을 읽지 못했습니다: {exc}")
+
+missing = [f"{key}={value}" for key, value in sorted(models.items())
+           if value and not os.path.exists(os.path.join(project_dir, str(value)))]
+if missing:
+    print("⚠️ 설정이 가리키는데 이 폴더에 없는 모델: " + ", ".join(missing))
+    print("   허깅페이스에 없는 모델은 download.sh로 받을 수 없습니다. 다른 단말에서 옮겨 넣으세요.")
+PY
+}
+trap check_config_models EXIT
 
 for cmd in curl python3 sha256sum; do
     if ! command -v "$cmd" > /dev/null 2>&1; then
@@ -33,7 +86,7 @@ fi
 MODELS=$(printf '%s' "$LISTING" | python3 -c '
 import json, sys
 # HJIT 과속(speeding)과 과속 번호판 읽기(펴기·OCR) 모델: PCTC 앱은 쓰지 않습니다. 사진 번호판 가리기는 plate.dxnn을 씁니다.
-SKIP_MODELS = {"speeding.dxnn", "pose_plate.onnx", "plate_ocr.onnx", "plate_rec_flat_64x320.onnx"}
+SKIP_MODELS = {"speeding.dxnn", "pose_plate.onnx", "plate_ocr.onnx"}
 for f in json.load(sys.stdin):
     lfs = f.get("lfs") or {}
     if f["path"] in SKIP_MODELS:
@@ -82,6 +135,20 @@ while read -r name sha size; do
         sleep 5
     done
     if [ -f "$tmp" ] && [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$sha" ]; then
+        # 바꾸기 전에 옛 파일을 남깁니다. 오늘 백업이 이미 있으면 그대로 둡니다(그날 처음 것이 바꾸기 전 원본).
+        if [ -f "$target" ]; then
+            backup="${target%.*}_bak_$TODAY.${target##*.}"
+            if [ -e "$backup" ]; then
+                echo "   오늘 백업이 이미 있어 덮지 않습니다: $(basename "$backup")"
+            elif cp -p "$target" "$backup"; then
+                echo "   옛 파일을 남겼습니다: $(basename "$backup")"
+            else
+                rm -f "$backup"  # 쓰다 만 백업이 다음 실행에서 "이미 있음"으로 보이지 않게
+                echo "   ❌ $name: 옛 파일을 남기지 못해 바꾸지 않았습니다(받은 파일은 .part로 남겨 둠)."
+                FAILED+=("$name")
+                continue
+            fi
+        fi
         mv -f "$tmp" "$target"
         DOWNLOADED=$((DOWNLOADED + 1))
     else
@@ -99,4 +166,4 @@ if [ ${#FAILED[@]} -gt 0 ]; then
     echo " 실패: ${FAILED[*]} (다시 실행하면 실패한 것만 다시 받습니다)"
     exit 1
 fi
-echo " ✅ 모델이 모두 준비됐습니다."
+echo " ✅ 허깅페이스 모델을 모두 받았습니다."
