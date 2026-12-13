@@ -44,28 +44,39 @@ except ImportError:
 
 requests.packages.urllib3.disable_warnings(requests.packages.urllib3.exceptions.InsecureRequestWarning)
 
-API_SEND_STATE = {"consecutive_failures": 0}
-API_SEND_STATE_LOCK = threading.Lock()
-EVENT_AUDIT_LOCK = threading.Lock()
 
-# ==========================================
-# [1] 시스템 기본 설정 및 상수
-# ==========================================
+# ============================================================================
+# § [1/20] config — 설정·상수  (나중 파일: port_cctv/config.py)
+# § 담은 것: 이벤트 이름·모델 클래스 표·관제 상수, 기본 설정(load_system_config)과 SYS_CFG, 공용 실행기(사진 저장·관제 전송·영상 마무리)
+# § 쓰는 섹션: 이 섹션보다 위(없음)만
+# § 나눌 때: import 때 system_config.json을 기본값과 합쳐 다시 씀(install.sh가 이것으로 파일을 만듦). PROJECT_ROOT는 __file__ 기준이라 진입 파일 폴더로 바꿀 것
+# ============================================================================
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+
 CONFIG_COMMON_FILE = os.path.join(PROJECT_ROOT, "system_config.json")
+
 CONFIG_CAMERAS_FILE = os.path.join(PROJECT_ROOT, "cameras.json")
+
 CAMERA_LIST_FILE = os.path.join(PROJECT_ROOT, "cameras.csv")
+
 EVENT_ROOT_DIR = os.path.join(PROJECT_ROOT, "CCTV_EVENT_ALERT")
 
 SCREEN_WIDTH = 1280
+
 SCREEN_HEIGHT = 720
+
 WATCHDOG_TIMEOUT = 30.0
+
 # 사진 가리기(얼굴·번호판)에 쓰는 공통 사람·차량 번호입니다. topdown·side·한진 모델 검출을 이 번호로 바꿔 넘깁니다.
 # (예전 과속 모델 번호를 그대로 쓴 것이라 번호가 띄엄띄엄입니다.)
 ID_G_TRUCK = 0        # trunklinetruck
+
 ID_G_CAR = 1          # normalvehicle
+
 ID_G_PERSON = 6       # person(지금 모델에는 없는 자리)
+
 ID_PERSON_LOW = 7     # lowerbody(지금 모델에는 없는 자리)
+
 # 번호판을 가릴 차량 번호
 TARGET_VEHICLES = [ID_G_CAR, ID_G_TRUCK]
 
@@ -73,91 +84,98 @@ TARGET_VEHICLES = [ID_G_CAR, ID_G_TRUCK]
 # 항만 이벤트(PCTC): 콘 미제거 출차(cone_ng), YT 헤드압착(yt_head_crush, yt_zone_person), 해측 추락, 안전모·조끼, 작업중 트럭출발
 # ------------------------------------------------------------
 CONE_NG_EVENT = "cone_ng"
+
 # YT 헤드압착(협의안 v2 02): 헤드압착 알람과 양하 중 위험구역 사람 진입 알람을 이벤트 둘로 나눴습니다.
 # 쿨다운이 이벤트 이름 단위라서, 하나로 묶으면 사람 알람 때문에 헤드압착 알람이 쿨다운에 막힙니다.
 YT_HEAD_CRUSH_EVENT = "yt_head_crush"
+
 YT_ZONE_PERSON_EVENT = "yt_zone_person"
+
 YT_EVENTS = (YT_HEAD_CRUSH_EVENT, YT_ZONE_PERSON_EVENT)
+
 # 해측 추락 방지: 크레인에서 비스듬히 내려다보는 카메라 묶음(보통 3대)으로 안벽 끝 위험 구역의 사람을 봅니다.
 SEASIDE_PERSON_EVENT = "seaside_person"
+
 # 안전모 미착용(hai multi_event.py HelmetDetector를 옮김, 11/28): 사람은 한진 모델(해측과 같은 사람 자리), 머리는 안전모 전용 모델.
 NO_HELMET_EVENT = "no_helmet"
+
 # 안전조끼 미착용(11/29): 사람은 한진 모델(안전모와 같음), 조끼는 조끼 모델(VEST)을 사람 몸 둘레 원본 크롭에서 돌립니다.
 # 관제 번호가 없어 단말에만 저장합니다(api_event_type None).
 NO_VEST_EVENT = "no_vest"
+
 # 작업중 트럭출발 감지(12/01, 관제 17 EARLY_DEPART): 스프레더가 컨테이너를 잡은 채(트위스트락 잠김) 샤시 높이 근처에 있는데
 # YT가 출발하면 냅니다(양하·적하 모두). PLC로 그 상태인지 보고, 콘(side)·실빔 카메라로 트럭이 움직이는지 봅니다.
 EARLY_DEPART_EVENT = "early_depart"
+
 # 한진 모델 사람만 쓰는 이벤트(topdown 자리에서 한진 모델을 돌림). 해측은 person_model로 topdown도 고를 수 있습니다.
 HANJIN_PERSON_EVENTS = (SEASIDE_PERSON_EVENT, NO_HELMET_EVENT, NO_VEST_EVENT)
+
 # 사람 자리(엔진 결과 last_topdown_res·추적기 trk_topdown)를 쓰는 이벤트입니다.
 PERSON_TOPDOWN_EVENTS = (*YT_EVENTS, *HANJIN_PERSON_EVENTS)
+
 # topdown.dxnn 모델 키(system_config.json models 등의 키)입니다. 이 모델을 쓰는 이벤트(YT)는 모두
 # 엔진 하나와 추적기 하나(Camera.trk_topdown)를 같이 씁니다. 사람·차량도 9클래스 topdown이 찾습니다.
 TOPDOWN_MODEL = "TOPDOWN"
+
 # topdown.dxnn 클래스(1280x736). 0~8은 9클래스 모델과 같고, 13클래스 모델(12/10 train_v1)은 9~12를 더 냅니다.
 # 9클래스 모델도 이 이름표로 그대로 돕니다(9~12를 안 낼 뿐). 트위스트락은 cone.dxnn이 찾습니다.
 TOPDOWN_CLASS_NAMES = ("YT_HEADER", "CONTAINER_40FT", "CONTAINER_20FT", "YT_CHASSIS_EMPTY", "YT_CHASSIS_HALF",
                        "TANK_20FT", "SPREADER", "PERSON", "VEHICLE",
                        "GRAB_SPREADER_20FT", "GRAB_SPREADER_40FT", "FLOOR_CONE_GROUP", "GRAB_SPREADER_TWIN")
+
 # 컨테이너를 집은 스프레더(13클래스): 이름 → 짐 크기(vision_map 착지 키). 트윈(20ft 둘)은 40ft 자리. 상자는 스프레더 상자 그대로.
 TOPDOWN_GRAB = {"GRAB_SPREADER_20FT": "20", "GRAB_SPREADER_40FT": "40", "GRAB_SPREADER_TWIN": "40"}
+
 # 바닥 콘 무더기는 사람 오검출을 막는 네거티브 클래스(12/10 사용자): 점수 기준에 안 넣어 추론에서 버립니다.
 TOPDOWN_NEGATIVE = ("FLOOR_CONE_GROUP",)
+
 # 올린 topdown이 13클래스이고 짐 집은 스프레더 점수 기준이 있으면 True(check_topdown_class_count가 정함): 영상 크레인 상태가
 # 첫 사이클부터 빈 SPREADER를 빈 스프레더로 봅니다. 9클래스면 False(짐 집은 스프레더를 한 번 보기 전까지 짐 상태 모름).
 TOPDOWN_HAS_GRAB = False
+
 # hanjin_cctv_v2.dxnn(한진 CCTV 사람 모델, 옆·비스듬한 시점, 8클래스) 모델 키. 해측 추락 방지 사람 검출의 기본입니다
 # (event_config.seaside_person.person_model). 해측만 켠 카메라는 topdown 자리(엔진 결과·추적기 trk_topdown)에 이 모델을
 # 돌리고, 사람 2종(person·signalman)을 topdown PERSON 번호로 바꿔 넣습니다(hanjin_persons_as_topdown). lowerbody는 쓰지 않습니다(11/26 결정).
 HANJIN_MODEL = "HANJIN_V2"
+
 HANJIN_CLASS_NAMES = ("helmet", "head", "person", "normalvehicle", "lowerbody", "signalman", "trunklinetruck", "xband")
+
 HANJIN_PERSON_IDS = tuple(HANJIN_CLASS_NAMES.index(name) for name in ("person", "signalman"))
+
 HANJIN_VEHICLE_IDS = tuple(HANJIN_CLASS_NAMES.index(name) for name in ("normalvehicle", "trunklinetruck"))
+
 # helmet_260622.dxnn(안전모 전용, PPU, 2클래스) 모델 키. 안전모 미착용 이벤트가 사람 머리의 착용 여부를 봅니다.
 HELMET_MODEL = "HELMET"
+
 HELMET_CLASS_NAMES = ("helmet", "no_helmet")
+
 # 안전조끼 모델(vest.dxnn) 키와 클래스. 173 dataset_align/specialized_dataset/01_PPE(정리본, ACTIVE) 순서로 학습
 # (작업 폴더 dataset_platform/dhkim/261129_vest_dhkim). 조끼 미착용은 vest만 씁니다.
 VEST_MODEL = "VEST"
+
 VEST_CLASS_NAMES = ("helmet", "head", "person", "vest", "lowerbody")
+
 # 사람 크롭 PPE 모델(ppe3_crop_v8s_320.dxnn, 12/07): 사람 상자(좌우 15%·위 10%·아래 5% 여유)를 원본에서 잘라 320으로 한 번 돌려
 # 안전모·맨머리·조끼를 같이 찾습니다. system_config.json models.PPE_CROP에 파일을 적으면 HELMET·VEST 모델 대신 씁니다(없으면 옛 두 모델).
 PPE_CROP_MODEL = "PPE_CROP"
+
 PPE_CROP_CLASS_NAMES = ("helmet", "head", "vest")
+
 # YT·해측 이벤트 tid = 이 값 + topdown 추적 번호(콘 900,000+와 겹치지 않게).
 TOPDOWN_TID_BASE = 3_000_000
+
 # 개인정보 블러용으로 topdown 클래스 번호를 메인 모델 번호로 바꿉니다(사람=얼굴 블러, 차량·YT=번호판 블러).
 TOPDOWN_PRIVACY_CLASS = {TOPDOWN_CLASS_NAMES.index(name): main_id for name, main_id in (
     ("YT_HEADER", ID_G_TRUCK), ("YT_CHASSIS_EMPTY", ID_G_TRUCK), ("YT_CHASSIS_HALF", ID_G_TRUCK),
     ("PERSON", ID_G_PERSON), ("VEHICLE", ID_G_CAR))}
 
 
-def check_topdown_class_count(count):
-    """올린 topdown.dxnn의 클래스 수가 이름표(TOPDOWN_CLASS_NAMES)의 9클래스·13클래스 구성과 맞는지 봅니다. 다르면 클래스
-    번호가 어긋나 YT·사진 블러가 엉뚱한 물체를 보므로 경고합니다(이름표는 그대로). 13클래스인데 짐 집은 스프레더 점수 기준이
-    없으면 그 클래스를 버리게 되므로(model_confidences는 파일에 적힌 클래스만 씀) 알려 줍니다."""
-    global TOPDOWN_HAS_GRAB
-    names = TOPDOWN_CLASS_NAMES
-    TOPDOWN_HAS_GRAB = False
-    if count not in (9, len(names)):
-        logger.warning(f"[MODEL] topdown.dxnn 클래스 수({count})가 이름표(9 또는 {len(names)}클래스)와 달라 클래스 번호가 "
-                       f"맞지 않습니다. 9클래스나 13클래스 topdown을 쓰세요.")
-        return
-    logger.info(f"[MODEL] topdown 클래스 {count}개: {', '.join(names[:count])}")
-    if count == len(names):
-        table = {str(k).lower() for k in (SYS_CFG["model_confidences"].get(TOPDOWN_MODEL) or {})}
-        miss = [n for n in TOPDOWN_GRAB if n.lower() not in table]
-        if miss:
-            logger.warning(f"[MODEL] 13클래스 topdown인데 model_confidences.TOPDOWN에 {', '.join(miss)}가 없어 짐 집은 "
-                           f"스프레더를 버립니다. 영상 크레인 상태가 짐 상태를 쓰려면 넣으세요(SPREADER와 같은 값).")
-        TOPDOWN_HAS_GRAB = not miss
-
-
 # side.dxnn(콘 카메라 화면) 클래스. 콘 NG 컨테이너(0·1), NG 사진 사람(3)을 씁니다.
 SIDE_CLASS_NAMES = ("container", "tank", "spreader", "person", "YT_HEADER")
+
 # container_ocr_detector.dxnn(컨테이너 번호 OCR의 글자 영역) 클래스. 0 BIC 컨테이너 번호, 1 TYPE 크기·형식 코드
 CONTAINER_OCR_DET_CLASS_NAMES = ("BIC", "TYPE")
+
 # 모델의 클래스 이름(model_confidences에 이름으로 적음). 이름이 빈 칸은 아직 없는 클래스입니다(번호로는 적을 수 있음).
 MODEL_CLASS_NAMES = {TOPDOWN_MODEL: TOPDOWN_CLASS_NAMES,
                      HANJIN_MODEL: HANJIN_CLASS_NAMES, HELMET_MODEL: HELMET_CLASS_NAMES, VEST_MODEL: VEST_CLASS_NAMES,
@@ -166,53 +184,6 @@ MODEL_CLASS_NAMES = {TOPDOWN_MODEL: TOPDOWN_CLASS_NAMES,
                      "PLATE": ("plate",), "SIDE": SIDE_CLASS_NAMES, "CONE": ("cone",),
                      "CONTAINER_OCR_DET": CONTAINER_OCR_DET_CLASS_NAMES}
 
-
-def model_class_names(model_key):
-    """모델의 {클래스 번호: 이름}(이름이 빈 칸은 뺌)."""
-    return {index: name for index, name in enumerate(MODEL_CLASS_NAMES.get(model_key, ())) if name}
-
-
-def model_class_ids(model_key):
-    """model_confidences에 쓰는 클래스 이름(소문자) → 번호."""
-    return {name.lower(): index for index, name in model_class_names(model_key).items()}
-
-
-def class_confidences(model_key):
-    """model_confidences.<모델>의 클래스별 값을 {클래스 번호: 기준}으로 바꿉니다. 적지 않은 클래스는 버립니다(infer).
-    모르는 클래스 이름이나 숫자가 아닌 값은 경고하고 뺍니다."""
-    entry = SYS_CFG["model_confidences"].get(model_key)
-    if not isinstance(entry, dict):
-        return {}
-    ids = model_class_ids(model_key)
-    table = {}
-    for key, value in entry.items():
-        name = str(key).strip()
-        if name.isdigit():
-            class_id = int(name)
-        elif name.lower() in ids:
-            class_id = ids[name.lower()]
-        else:
-            logger.warning(f"[MODEL] {model_key} 점수 기준: 모르는 클래스 '{key}'를 뺍니다"
-                           f"(이름: {', '.join(ids) or '없음, 번호로 적기'})")
-            continue
-        try:
-            table[class_id] = float(value)
-        except (TypeError, ValueError):
-            logger.warning(f"[MODEL] {model_key} 점수 기준: '{key}' 값 {value!r}을 숫자로 읽지 못해 뺍니다")
-    return table
-
-
-def apply_class_confidences(model, model_key):
-    """모델에 클래스별 기준(YoLoDeepX.class_conf)을 붙이고, 클래스별 기준을 로그 한 줄로 남깁니다."""
-    model.class_conf = class_confidences(model_key)
-    if not model.class_conf:
-        logger.warning(f"[MODEL] {model_key} 점수 기준: model_confidences.{model_key}에 적힌 클래스가 없어 "
-                       f"이 모델은 아무것도 찾지 않습니다")
-        return
-    names = model_class_names(model_key)
-    logger.info(f"[MODEL] {model_key} 점수 기준: " + ", ".join(
-        f"{names.get(k, k)}({k})={v:g}" for k, v in sorted(model.class_conf.items())))
-
 # 관제 receiver(새 API) 이벤트 번호 → 이름(PCTC). 12(Backreach)·13(과속)은 HJIT 번호라 이 저장소에서 뺐습니다.
 RECEIVER_EVENT_NAMES = {10: "QC_APRON_HDS", 11: "YT_HEAD_CRUSH",
                         14: "SEASIDE_DETECT", 15: "CONTAINER_CONE_DETECT", 16: "PPE_DETECT", 17: "EARLY_DEPART"}
@@ -220,13 +191,16 @@ RECEIVER_EVENT_NAMES = {10: "QC_APRON_HDS", 11: "YT_HEAD_CRUSH",
 # PCTC 관제 receiver 기본 주소(마법사에서 고칠 수 있음). 주소 뒤에 /img·/video·/roi/img·/health를 붙입니다(문서: <루트>/docs).
 # HJIT(인천) 관제는 별도 저장소의 코드가 맡습니다(12/03 분리).
 RECEIVER_DEFAULT_URL = "http://210.182.112.138/pctc/receiver/api/v1/cctv"
+
 # 이벤트 영상(앞뒤 30초)은 헬스체크 응답의 activeStreaming이 true일 때만 관제로 보냅니다. 값을 받기 전과 false면 사진만 보내고
 # 영상은 단말에 그대로 남깁니다(11/25 사용자 결정 "PCTC는 사진만", 11/26 activeStreaming).
 # 헬스체크 응답의 관제 설정(HealthCheckDaemon._apply_active_settings가 채움). 켠 뒤 처음 받기 전과 헬스체크가 실패하는 동안은
 # 마지막 값을 씁니다(처음에는 activeSettings 없음 = 모두 보냄, activeStreaming 없음 = 영상 안 보냄).
 RECEIVER_ACTIVE_SETTINGS = {}      # {관제 이벤트 이름(RECEIVER_EVENT_NAMES 값): bool} false면 그 이벤트는 현장 알람만 끔(receiver_alarm_off)
+
 # {관제 이벤트 이름: 현장 방송 횟수}(헬스체크 응답 activeSettings soundNum, 0 = 방송 안 함(12/11 사용자), 99 = 무한, 12/10 사용자). 받기 전이면 SITE_SOUND_REPEAT
 RECEIVER_SOUND_NUM = {}
+
 RECEIVER_ACTIVE_STREAMING = None   # bool: 이벤트 영상을 관제로 보내는지
 
 
@@ -557,147 +531,42 @@ def load_system_config():
 
 SYS_CFG = load_system_config()
 cv2.setNumThreads(int(SYS_CFG["system_performance"]["opencv_threads"]))
+
 BATCH_SIZE = SYS_CFG["BATCH_SIZE"]
+
 IMAGE_SAVER_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+
 # 관제 전송(이벤트 사진·영상, ROI 사진) 전용. 관제가 느려도 사진 저장(IMAGE_SAVER_POOL)을 막지 않고, 줄에는 파일 경로만
 # 쌓입니다(사진은 저장한 파일을 읽어 보냄). 일꾼이 1개라 사진 → 영상 순서로 보냅니다.
 EVENT_SEND_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="event-send")
+
 # shortcut: 이 1000건은 메모리 줄이라 넘치면 대기열(SQLite)에 적기 전에 버려짐. 관제가 막혀도 보내기가 바로 실패해 줄이 잘 안 차서
 #   그대로 둠. 넘쳤다는 경고가 실제로 나오면 넘친 건도 대기열에 적을 것.
 EVENT_SEND_MAX_PENDING = 1000
+
 # 관제 전송 대기열(12/08 사용자 "SQLite 적용 구현", 12/03 검토): 이벤트 사진·영상을 보내기 직전에 단말 SQLite에 한 줄 적고, 관제가
 # 200·success true를 주면 지웁니다. 끊김·연결 시간 초과·5xx·408·429는 pending으로 남겨 헬스체크가 성공할 때(send_queue_kick)
 # 오래된 것부터 다시 보내고, 앱을 다시 켜도 남습니다. 4xx·success false는 다시 보내도 같아 held, 보관 기간(14일)이 지나 파일이
 # 지워졌으면 expired로 남기고 다시 안 보냅니다(지난 7일 사진 전송 실패 4호기 35%·2호기 13%가 다시 안 보내져 빠졌음, 12/03).
 # ROI 사진·헬스체크는 넣지 않습니다(다음 정기 전송이 대신함). 앱 폴더마다 따로(~/pctc, ~/pctc_ppe), 보관 정리 밖(PROJECT_ROOT).
 SEND_QUEUE_DB = os.path.join(PROJECT_ROOT, "send_queue.sqlite3")
+
 SEND_QUEUE_LOCK = threading.Lock()
+
 SEND_QUEUE_DRAINING = threading.Event()   # 다시 보내기가 전송 줄에 하나만 있게
+
 SEND_QUEUE_META_KEYS = ("event_id", "event_name", "crane_id", "cctv_id", "api_event_type", "collected_at")
+
 # 녹화가 끝난 영상의 H.264 변환·meta 저장·전송 예약. 카메라 녹화 스레드가 변환(1~2초)을 기다리며 화면을 쌓지 않게 따로 둡니다.
 VIDEO_FINISH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-finish")
 
-def polygon_contour(points):
-    """면적이 있는 다각형만 허용합니다. 빈 ROI는 전체 화면을 뜻하지 않습니다."""
-    try:
-        contour = np.asarray(points, dtype=np.float32)
-    except (TypeError, ValueError):
-        return None
-    if contour.ndim != 2 or contour.shape[1] != 2 or len(contour) < 3:
-        return None
-    if not np.isfinite(contour).all() or cv2.contourArea(contour) <= 0:
-        return None
-    return contour
 
-
-def resolve_model_path(model_path):
-    """설정 파일의 모델 경로가 상대 경로면 프로젝트 폴더 기준 절대 경로로 바꿉니다."""
-    if not model_path:
-        return model_path
-    if os.path.isabs(model_path):
-        return model_path
-    return os.path.join(PROJECT_ROOT, model_path)
-
-def get_model_output_format(model_key):
-    return SYS_CFG["model_output_formats"][model_key]
-
-def get_model_engine_pool_size(model_key):
-    """모델 엔진 수(model_engine_pool_sizes). 엔진마다 NPU 메모리를 따로 씁니다."""
-    return max(1, int(SYS_CFG["model_engine_pool_sizes"][model_key]))
-
-def detection_array(rows):
-    """추론 결과 리스트를 트래커/로그가 기대하는 Nx6 numpy 배열 형태로 맞춥니다."""
-    if rows is None or len(rows) == 0:
-        return np.empty((0, 6))
-    return np.array(rows, dtype=float)
-
-
-def shrink_to_receiver_width(img):
-    """관제로 보낼 사진 가로가 receiver.image_max_width(기본 640)보다 크면(YT 1280×720) 비율대로 줄인 사진과 배율을,
-    아니면 (그 사진, 1.0)을 돌려줍니다. 0이면 줄이지 않습니다."""
-    max_w = int((SYS_CFG.get("receiver") or {}).get("image_max_width") or 0)
-    h, w = img.shape[:2]
-    if not max_w or w <= max_w:
-        return img, 1.0
-    s = max_w / float(w)
-    return cv2.resize(img, (max_w, max(1, int(round(h * s)))), interpolation=cv2.INTER_AREA), s
-
-
-def create_roi_snapshot(cam, frame):
-    """현재 카메라 프레임에 ROI와 설정된 이벤트 명만 그립니다(줄인 사진에도 맞게 정규화 좌표로 그림)."""
-    # 보정(rectify)을 켠 카메라도 ROI 사진(/roi/img)과 관제가 주는 roiSettings는 원본 화면 좌표로 둡니다(1·2단계 모두).
-    # 관제가 보정 화면 좌표로 ROI를 그리게 되면 여기와 roiSettings 받는 곳에서 H_f(rectify_matrix)로 바꿔야 합니다.
-    img = frame.copy()
-
-    # 1. ROI Polygon 그리기(해측 카메라는 위험 구역)
-    poly = denormalize_roi_points(control_roi_poly_norm(cam.conf), img.shape[1], img.shape[0])
-    if len(poly) > 2:
-        cv2.polylines(img, [np.array(poly, np.int32)], True, (0, 255, 255), 2)
-
-    # 2. ROI Line 그리기(두 점이 선 하나)
-    lines = denormalize_roi_points(cam.roi_lines_norm, img.shape[1], img.shape[0])
-    for p1, p2 in zip(lines[0::2], lines[1::2]):
-        cv2.line(img, tuple(p1), tuple(p2), (0, 0, 255), 2)
-
-    # 3. 설정된 이벤트 명 좌측 상단에 표시
-    y_pos = 30
-    for evt in cam.events:
-        display_name = EVENT_REGISTRY[evt].gui_name if evt in EVENT_REGISTRY else evt.upper()
-        cv2.putText(img, f"Event: {display_name}", (20, y_pos), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 1)
-        y_pos += 30
-
-    return img
-
-def _send_roi_snapshot_task(cam_id, crane_id, img, roi_info_str, w, h, send_type="hourly"):
-    """관제 서버로 ROI 스냅샷을 백그라운드에서 전송합니다."""
-    if not receiver_send_enabled(cam_id):
-        return False
-    url = receiver_url("roi_snapshot")
-    if not url:
-        return False
-    send_label = {
-        "roi_refresh": "ROI 설정반영 스냅샷",
-        "startup": "시작 ROI 스냅샷",
-        "hourly": "1시간 정기 ROI 스냅샷",
-    }.get(str(send_type), f"ROI 스냅샷({send_type})")
-    try:
-        # 이미지를 메모리 상에서 JPEG 바이너리로 인코딩
-        ok, img_encoded = cv2.imencode('.jpg', img)
-        if not ok:
-            raise ValueError('ROI JPEG encoding failed')
-
-        data = {
-            "craneId": str(crane_id),
-            "cctvId": int(cam_id),
-            "imageWidth": int(w),
-            "imageHeight": int(h),
-            "cctvServerId": str(SYS_CFG["cctv_server_id"]),
-            "isReqRoiSetup": False,
-            "roiInfo": roi_info_str
-        }
-
-        files = {
-            "image": (f"snapshot_cam{cam_id}.jpg", img_encoded.tobytes(), "image/jpeg")
-        }
-
-        resp = requests.post(url, data=data, files=files, verify=SYS_CFG["roi_snapshot"]["verify_tls"],
-                             timeout=SYS_CFG["roi_snapshot"]["timeout_sec"])
-
-        if receiver_response_ok(resp):
-            logger.info(f" [ROI Snapshot][{send_label}] CAM:{cam_id} 전송 성공")
-            return True
-        else:
-            logger.error(
-                f" [ROI Snapshot][{send_label}] CAM:{cam_id} API 에러 "
-                f"({resp.status_code}): {resp.text}"
-            )
-    except Exception as e:
-        logger.error(f" [ROI Snapshot][{send_label}] CAM:{cam_id} 전송 실패: {e}")
-    return False
-
-# ==========================================
-# [2] 로깅 시스템 초기화
-# ==========================================
+# ============================================================================
+# § [2/20] log — 로그  (나중 파일: port_cctv/log.py)
+# § 담은 것: logger, 로그 큐 스레드(LOG_LISTENER)
+# § 쓰는 섹션: 이 섹션보다 위(config)만
+# § 나눌 때: import 때 로그 폴더·스레드를 만듦
+# ============================================================================
 LOG_DIR = SYS_CFG["logging"]["dir"]
 os.makedirs(LOG_DIR, exist_ok=True)
 
@@ -709,9 +578,11 @@ logger.setLevel(logging.DEBUG)
 formatter = logging.Formatter('%(asctime)s | %(levelname)-7s | [%(funcName)s] %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
 
 log_filename = datetime.datetime.now().strftime("cctv_%Y%m%d.log")
+
 log_filepath = os.path.join(LOG_DIR, log_filename)
 
 log_retention_days = max(1, int(SYS_CFG["logging"]["retention_days"]))
+
 file_handler = TimedRotatingFileHandler(log_filepath, when="H", interval=1, backupCount=24 * log_retention_days, encoding='utf-8')
 file_handler.setLevel(logging.DEBUG)
 file_handler.setFormatter(formatter)
@@ -722,6 +593,7 @@ stream_handler.setFormatter(formatter)
 
 # 비동기 로깅을 위한 큐(Queue) 설정
 log_queue = queue.Queue(-1)
+
 queue_handler = QueueHandler(log_queue)
 queue_handler.setLevel(logging.DEBUG)
 logger.addHandler(queue_handler)
@@ -749,6 +621,36 @@ def graceful_shutdown():
         pass
 
 atexit.register(graceful_shutdown)
+
+
+# ============================================================================
+# § [3/20] util — 공통 함수  (나중 파일: port_cctv/util.py)
+# § 담은 것: 카메라 주소·ROI 좌표·IoU·JSON 변환·이벤트 id, 이벤트 기록(audit)·통신 통계, 보관 정리, 모자이크
+# § 쓰는 섹션: 이 섹션보다 위(config, log)만
+# ============================================================================
+API_SEND_STATE = {"consecutive_failures": 0}
+
+API_SEND_STATE_LOCK = threading.Lock()
+
+EVENT_AUDIT_LOCK = threading.Lock()
+
+def polygon_contour(points):
+    """면적이 있는 다각형만 허용합니다. 빈 ROI는 전체 화면을 뜻하지 않습니다."""
+    try:
+        contour = np.asarray(points, dtype=np.float32)
+    except (TypeError, ValueError):
+        return None
+    if contour.ndim != 2 or contour.shape[1] != 2 or len(contour) < 3:
+        return None
+    if not np.isfinite(contour).all() or cv2.contourArea(contour) <= 0:
+        return None
+    return contour
+
+def detection_array(rows):
+    """추론 결과 리스트를 트래커/로그가 기대하는 Nx6 numpy 배열 형태로 맞춥니다."""
+    if rows is None or len(rows) == 0:
+        return np.empty((0, 6))
+    return np.array(rows, dtype=float)
 
 def cleanup_old_files(root_dir, retention_days, label):
     """root_dir 안에서 마지막 수정이 retention_days보다 오래된 파일을 지우고 빈 폴더를 정리합니다."""
@@ -795,9 +697,6 @@ def run_output_retention_cleanup(retention_days):
     cleanup_old_files(EVENT_ROOT_DIR, retention_days, "이벤트 산출물")
     cleanup_old_files(LOG_DIR, retention_days, "실행 로그")
 
-# ==========================================
-# [3] 딥엑스 NPU 엔진 및 환경변수 설정
-# ==========================================
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 os.environ["QT_QPA_PLATFORM"] = "xcb"
 os.environ["OPENCV_LOG_LEVEL"] = "FATAL"
@@ -805,17 +704,6 @@ os.environ["OPENCV_FFMPEG_DEBUG"] = "0"
 # 카메라 메타데이터(Data) 트랙은 받지 않습니다.
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;3000000|max_delay;500000"
 
-# dx_engine이 없으면(NPU 없는 PC) HAS_DX_ENGINE을 False로 두고 계속 실행합니다.
-HAS_DX_ENGINE = False
-try:
-    from dx_engine import InferenceEngine, InferenceOption
-    HAS_DX_ENGINE = True
-except ImportError:
-    logger.warning(" [환경 알림] dx_engine 모듈을 찾을 수 없습니다. 서버(GPU/CPU) 환경으로 간주합니다.")
-
-# ==========================================
-# [4] 공통 유틸리티 함수
-# ==========================================
 def sanitize_camera_url(url: str) -> str:
     """RTSP URL에서 공백과 ASCII가 아닌 글자를 지웁니다."""
     return re.sub(r'\s+', '', str(url or "").encode('ascii', 'ignore').decode('ascii'))
@@ -938,9 +826,13 @@ def make_event_id(cam_id, ip, event_name, tid, fid, ts=None):
 # 판정 뒤 REC_POST_SEC + EVENT_RESULT_EXTRA_SEC에 [EVENT RESULT] 한 줄로, 단계·결과 건수와 통신(헬스체크·PLC_CPS) 성공·실패 수를
 # COMM_STATS_SEC마다 [COMM] 한 줄로 남깁니다. 그 뒤에 온 단계는 이벤트 기록 파일(event_날짜.jsonl)에만 남습니다.
 EVENT_RESULT_EXTRA_SEC = 90.0   # 녹화 끝(REC_POST_SEC) 뒤 영상 인코딩·전송(최대 60초)을 기다리는 시간
+
 COMM_STATS_SEC = 600.0
+
 _EVENT_RESULTS = {}
+
 _COMM_STATS = {"t0": time.monotonic(), "counts": Counter()}
+
 _VERIFY_LOCK = threading.Lock()
 
 
@@ -1108,11 +1000,1083 @@ def create_mosaic_image(images, screen_w=SCREEN_WIDTH, screen_h=SCREEN_HEIGHT):
 
     return mosaic
 
-# ==========================================
-# [5] API 통신 및 이미지 저장
-# ==========================================
+def _write_jsonl_records(path, records):
+    """기록을 JSONL(한 줄에 기록 하나) 파일 끝에 덧붙입니다."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'a', encoding='utf-8') as f:
+            for record in records:
+                f.write(json.dumps(to_json_safe(record), ensure_ascii=False) + "\n")
+    except Exception as e:
+        logger.error(f"[InferLog] JSONL write failed: {path} | {e}")
 
 
+# ============================================================================
+# § [4/20] infer — NPU 추론  (나중 파일: port_cctv/infer.py)
+# § 담은 것: dx_engine 확인(HAS_DX_ENGINE), 모델 경로·출력 형식·클래스 점수 기준, YoLoDeepX, SimpleTracker
+# § 쓰는 섹션: 이 섹션보다 위(config, log, util)만
+# § 나눌 때: dx_engine이 없는 PC에서도 import 되어야 함. check_topdown_class_count가 config의 TOPDOWN_HAS_GRAB을 global로 다시 묶고 yt 섹션이 읽음(나누면 yt가 굳은 값을 봄): RECEIVER_ACTIVE_STREAMING처럼 dict 칸으로 바꿀 것
+# ============================================================================
+def check_topdown_class_count(count):
+    """올린 topdown.dxnn의 클래스 수가 이름표(TOPDOWN_CLASS_NAMES)의 9클래스·13클래스 구성과 맞는지 봅니다. 다르면 클래스
+    번호가 어긋나 YT·사진 블러가 엉뚱한 물체를 보므로 경고합니다(이름표는 그대로). 13클래스인데 짐 집은 스프레더 점수 기준이
+    없으면 그 클래스를 버리게 되므로(model_confidences는 파일에 적힌 클래스만 씀) 알려 줍니다."""
+    global TOPDOWN_HAS_GRAB
+    names = TOPDOWN_CLASS_NAMES
+    TOPDOWN_HAS_GRAB = False
+    if count not in (9, len(names)):
+        logger.warning(f"[MODEL] topdown.dxnn 클래스 수({count})가 이름표(9 또는 {len(names)}클래스)와 달라 클래스 번호가 "
+                       f"맞지 않습니다. 9클래스나 13클래스 topdown을 쓰세요.")
+        return
+    logger.info(f"[MODEL] topdown 클래스 {count}개: {', '.join(names[:count])}")
+    if count == len(names):
+        table = {str(k).lower() for k in (SYS_CFG["model_confidences"].get(TOPDOWN_MODEL) or {})}
+        miss = [n for n in TOPDOWN_GRAB if n.lower() not in table]
+        if miss:
+            logger.warning(f"[MODEL] 13클래스 topdown인데 model_confidences.TOPDOWN에 {', '.join(miss)}가 없어 짐 집은 "
+                           f"스프레더를 버립니다. 영상 크레인 상태가 짐 상태를 쓰려면 넣으세요(SPREADER와 같은 값).")
+        TOPDOWN_HAS_GRAB = not miss
+
+
+def model_class_names(model_key):
+    """모델의 {클래스 번호: 이름}(이름이 빈 칸은 뺌)."""
+    return {index: name for index, name in enumerate(MODEL_CLASS_NAMES.get(model_key, ())) if name}
+
+
+def model_class_ids(model_key):
+    """model_confidences에 쓰는 클래스 이름(소문자) → 번호."""
+    return {name.lower(): index for index, name in model_class_names(model_key).items()}
+
+
+def class_confidences(model_key):
+    """model_confidences.<모델>의 클래스별 값을 {클래스 번호: 기준}으로 바꿉니다. 적지 않은 클래스는 버립니다(infer).
+    모르는 클래스 이름이나 숫자가 아닌 값은 경고하고 뺍니다."""
+    entry = SYS_CFG["model_confidences"].get(model_key)
+    if not isinstance(entry, dict):
+        return {}
+    ids = model_class_ids(model_key)
+    table = {}
+    for key, value in entry.items():
+        name = str(key).strip()
+        if name.isdigit():
+            class_id = int(name)
+        elif name.lower() in ids:
+            class_id = ids[name.lower()]
+        else:
+            logger.warning(f"[MODEL] {model_key} 점수 기준: 모르는 클래스 '{key}'를 뺍니다"
+                           f"(이름: {', '.join(ids) or '없음, 번호로 적기'})")
+            continue
+        try:
+            table[class_id] = float(value)
+        except (TypeError, ValueError):
+            logger.warning(f"[MODEL] {model_key} 점수 기준: '{key}' 값 {value!r}을 숫자로 읽지 못해 뺍니다")
+    return table
+
+
+def apply_class_confidences(model, model_key):
+    """모델에 클래스별 기준(YoLoDeepX.class_conf)을 붙이고, 클래스별 기준을 로그 한 줄로 남깁니다."""
+    model.class_conf = class_confidences(model_key)
+    if not model.class_conf:
+        logger.warning(f"[MODEL] {model_key} 점수 기준: model_confidences.{model_key}에 적힌 클래스가 없어 "
+                       f"이 모델은 아무것도 찾지 않습니다")
+        return
+    names = model_class_names(model_key)
+    logger.info(f"[MODEL] {model_key} 점수 기준: " + ", ".join(
+        f"{names.get(k, k)}({k})={v:g}" for k, v in sorted(model.class_conf.items())))
+
+
+def resolve_model_path(model_path):
+    """설정 파일의 모델 경로가 상대 경로면 프로젝트 폴더 기준 절대 경로로 바꿉니다."""
+    if not model_path:
+        return model_path
+    if os.path.isabs(model_path):
+        return model_path
+    return os.path.join(PROJECT_ROOT, model_path)
+
+def get_model_output_format(model_key):
+    return SYS_CFG["model_output_formats"][model_key]
+
+def get_model_engine_pool_size(model_key):
+    """모델 엔진 수(model_engine_pool_sizes). 엔진마다 NPU 메모리를 따로 씁니다."""
+    return max(1, int(SYS_CFG["model_engine_pool_sizes"][model_key]))
+
+# dx_engine이 없으면(NPU 없는 PC) HAS_DX_ENGINE을 False로 두고 계속 실행합니다.
+HAS_DX_ENGINE = False
+
+try:
+    from dx_engine import InferenceEngine, InferenceOption
+    HAS_DX_ENGINE = True
+except ImportError:
+    logger.warning(" [환경 알림] dx_engine 모듈을 찾을 수 없습니다. 서버(GPU/CPU) 환경으로 간주합니다.")
+
+class YoLoDeepX:
+    # 클래스별 점수 기준 {클래스 번호: 기준}(apply_class_confidences). 적지 않은 클래스는 버립니다.
+    # None(기준을 붙이지 않은 모델)이면 infer의 conf_override 하나를 모든 클래스에 씁니다.
+    class_conf = None
+
+    def __init__(self, engine_path, output_format="yolo", pool_size=1,
+                 use_ort=None, match_input_shape=False, max_det=None):
+        if not HAS_DX_ENGINE:
+            raise RuntimeError("dx_engine is not installed; YoLoDeepX can only run on a DeepX/NPU runtime.")
+
+        self.engine_path = engine_path
+        self.output_format = self._output_format(output_format)
+        self.pool_size = max(1, int(pool_size or 1))
+        self.engine_pool = queue.Queue(maxsize=self.pool_size)
+        self.engines_ref = []
+        self.match_input_shape = match_input_shape
+        self.max_det = max_det
+
+        try:
+            io = InferenceOption()
+            if use_ort is not None:
+                io.use_ort = bool(use_ort)
+            for _ in range(self.pool_size):
+                engine = InferenceEngine(self.engine_path, io)
+                self.engine_pool.put(engine)
+                self.engines_ref.append(engine)
+
+            self._load_input_shape(self.engines_ref[0])
+            logger.info(
+                f"[DeepX] 모델 로드 성공: {os.path.basename(self.engine_path)} "
+                f"(output={self.output_format}, pool={self.pool_size}, "
+                f"input={self.input_width}x{self.input_height})"
+            )
+        except Exception as e:
+            logger.error(f"[DeepX Load Fail] 엔진 초기화 실패 ({engine_path}): {e}")
+            raise e
+
+    def __del__(self):
+        self.release()
+
+    def release(self):
+        while hasattr(self, "engine_pool") and not self.engine_pool.empty():
+            try:
+                self.engine_pool.get_nowait()
+            except Exception:
+                break
+        for engine in getattr(self, "engines_ref", []):
+            try:
+                dispose = getattr(engine, "dispose", None)
+                if callable(dispose):
+                    dispose()
+            except Exception:
+                pass
+        self.engines_ref = []
+
+    @staticmethod
+    def _output_format(output_format):
+        """설정의 출력 형식: "ppu"(장치가 거른 상자 목록) 또는 "yolo"(raw YOLO, 앞 4칸 = 중심 x·y·폭·높이)."""
+        fmt = str(output_format or "").strip().lower()
+        if fmt not in ("ppu", "yolo"):
+            raise ValueError(f"모델 출력 형식은 ppu 또는 yolo여야 합니다: {output_format!r}")
+        return fmt
+
+    def prepare(self, img):
+        """추론 입력 준비: letter_box(비율 유지, 회색 114 여백) → BGR→RGB 텐서. (텐서, 배율, 여백, 원래 크기)를 돌려줍니다."""
+        npu_input, scale, offset = self.letter_box(img)
+        return self._prepare_input_tensor(npu_input), scale, offset, img.shape[:2]
+
+    def infer(self, img, conf_override=None, prepared=None):
+        """prepared(같은 그림을 같은 입력 모양으로 준비한 결과)를 주면 그림 준비를 건너뜁니다."""
+        if prepared is None:
+            if img is None:
+                return np.empty((0,6))
+            prepared = self.prepare(img)
+        input_tensor, scale, offset, (h_orig, w_orig) = prepared
+        engine = self.engine_pool.get()
+
+        try:
+            # 클래스별 기준(model_confidences)이 있으면 그중 가장 낮은 값까지 받은 뒤 클래스마다 거르고, 적지 않은 클래스는
+            # 버립니다. NMS는 클래스마다 따로라, 낮은 점수 상자가 늘어도 다른 클래스·더 높은 점수 상자는 그대로입니다.
+            class_conf = self.class_conf
+            if class_conf is not None and not class_conf:
+                return np.empty((0, 6))
+            run_thres = (min(class_conf.values()) if class_conf
+                         else conf_override if conf_override is not None else 0.40)
+            output_tensor = engine.run([input_tensor])
+
+            if self.output_format == "ppu":
+                raw_dets = self.postprocess_ppu(output_tensor, conf_thres=run_thres)
+            else:
+                raw_dets = self.postprocess(output_tensor, conf_thres=run_thres)
+
+            if not raw_dets:
+                return np.empty((0,6))
+
+            res = []
+            dw, dh = offset
+
+            for box, score, cls_id in raw_dets:
+                if class_conf and float(score) < class_conf.get(int(cls_id), float("inf")):
+                    continue
+                x1 = np.clip((box[0] - dw) / scale, 0, w_orig)
+                y1 = np.clip((box[1] - dh) / scale, 0, h_orig)
+                x2 = np.clip((box[2] - dw) / scale, 0, w_orig)
+                y2 = np.clip((box[3] - dh) / scale, 0, h_orig)
+                res.append([x1, y1, x2, y2, score, cls_id])
+
+            # 클래스별 기준으로 다 걸러져도 (0, 6) 모양으로 돌려줍니다.
+            return np.array(res, dtype=float).reshape(-1, 6)
+        except Exception as e:
+            logger.error(f"NPU Inference Error: {e}")
+            return np.empty((0,6))
+        finally:
+            self.engine_pool.put(engine)
+
+    def raw_yolo_num_classes(self):
+        """raw YOLO 출력([1, 4+클래스 수, 후보 수])의 클래스 수입니다. topdown·콘 모델이 맞는 모델인지 볼 때 씁니다
+        (check_topdown_class_count, ConeObserver). 회색 빈 그림 한 장을 넣어 실제 출력 모양으로 셉니다.
+        raw YOLO가 아니거나 셀 수 없으면 None."""
+        if self.output_format != "yolo" or not self.engines_ref:
+            return None
+        engine = self.engine_pool.get()
+        try:
+            blank = np.full((self.input_height, self.input_width, 3), 114, dtype=np.uint8)
+            outputs = engine.run([self._prepare_input_tensor(blank)])
+            counts = [count for count in (self._raw_yolo_class_count(np.shape(o)) for o in outputs) if count]
+        except Exception as e:
+            logger.warning(f"[DeepX] 클래스 수 확인 실패({os.path.basename(self.engine_path)}): {e}")
+            return None
+        finally:
+            self.engine_pool.put(engine)
+        return counts[0] if counts else None
+
+    @staticmethod
+    def _raw_yolo_class_count(shape):
+        dims = [int(x) for x in shape if int(x) > 1]
+        if len(dims) == 2 and max(dims) >= 1000 and min(dims) > 4:
+            return min(dims) - 4
+        return None
+
+    def _load_input_shape(self, engine):
+        """입력 크기를 읽습니다. 모델은 모두 NHWC [1, 높이, 폭, 3] 입력입니다."""
+        shape = [int(v) for v in engine.get_input_tensors_info()[0]["shape"]]
+        if len(shape) != 4 or shape[-1] != 3:
+            raise ValueError(f"NHWC [1, 높이, 폭, 3] 입력 모델이 아닙니다: {shape}")
+        self.input_height, self.input_width = shape[1], shape[2]
+        # 1280x736은 1280x720 그림을 줄이지 않고 위아래 8px만 채워 넣는 변환본입니다(9클래스 topdown).
+        if self.match_input_shape and shape not in ([1, 1280, 1280, 3], [1, 736, 1280, 3]):
+            raise ValueError(f"topdown 모델은 [1,1280,1280,3] 또는 [1,736,1280,3] NHWC 입력이 필요합니다: {shape}")
+
+    def letter_box(self, img, new_shape=None):
+        if new_shape is None:
+            new_shape = (self.input_height, self.input_width)
+        h, w = img.shape[:2]
+        scale = min(new_shape[0]/h, new_shape[1]/w)
+        if self.match_input_shape:
+            # topdown 모델의 학습/변환 입력과 같은 반올림·중앙 여백입니다.
+            nw, nh = int(round(w * scale)), int(round(h * scale))
+        else:
+            nw, nh = int(w*scale), int(h*scale)
+
+        # 크기가 이미 맞으면(1280x720 그림 → 가로 1280 모델) 크기 바꾸기를 건너뜁니다.
+        resized = img if (nw, nh) == (w, h) else cv2.resize(img, (nw, nh))
+        canvas = np.full((new_shape[0], new_shape[1], 3), 114, dtype=np.uint8)
+
+        dw, dh = (new_shape[1] - nw) // 2, (new_shape[0] - nh) // 2
+        canvas[dh:dh+nh, dw:dw+nw] = resized
+
+        return canvas, scale, (dw, dh)
+
+    def _prepare_input_tensor(self, npu_input):
+        input_tensor = cv2.cvtColor(npu_input, cv2.COLOR_BGR2RGB)
+        # PPU 모델과 topdown은 SDK가 알려 준 입력 모양 [1, 높이, 폭, 3]에 맞춰 배치 차원을 붙입니다.
+        # 그 밖의 raw YOLO 모델(번호판·side·cone)은 HWC 그대로 넣습니다.
+        if self.output_format == "ppu" or self.match_input_shape:
+            input_tensor = input_tensor[np.newaxis]
+        return np.ascontiguousarray(input_tensor, dtype=np.uint8)
+
+    def postprocess(self, output_tensor, conf_thres=0.40, iou_thres=0.45):
+        try:
+            pred = np.array(output_tensor[0])
+
+            # YOLOv8 배열 형태 보정
+            if pred.ndim == 3 and pred.shape[1] < pred.shape[2]:
+                pred = pred.transpose((0, 2, 1))
+            if pred.ndim == 3:
+                pred = pred[0]
+
+            class_scores = pred[:, 4:]
+            if class_scores.shape[1] == 1:
+                # Single-class YOLO heads expose one score column after xywh.
+                scores = class_scores[:, 0]
+                class_ids = np.zeros(scores.shape, dtype=np.int32)
+            else:
+                scores = np.max(class_scores, axis=1)
+                class_ids = np.argmax(class_scores, axis=1)
+
+            # Confidence 필터링
+            mask = scores > conf_thres
+            pred = pred[mask]
+            scores = scores[mask]
+            class_ids = class_ids[mask]
+
+            if len(pred) == 0:
+                return []
+
+            # NMSBoxes 포맷 맞춤 (x_min, y_min, width, height)
+            boxes_xywh = pred[:, :4].copy()
+            boxes_xywh[:, 0] = boxes_xywh[:, 0] - boxes_xywh[:, 2] / 2  # 중심 X -> 최소 X
+            boxes_xywh[:, 1] = boxes_xywh[:, 1] - boxes_xywh[:, 3] / 2  # 중심 Y -> 최소 Y
+
+            # Class-Aware NMS
+            max_wh = 7680
+            class_offset = class_ids * max_wh
+            boxes_shifted = boxes_xywh.copy()
+            boxes_shifted[:, 0] += class_offset
+            boxes_shifted[:, 1] += class_offset
+
+            indices = cv2.dnn.NMSBoxes(boxes_shifted.tolist(), scores.tolist(), conf_thres, iou_thres)
+
+            results = []
+            if len(indices) > 0:
+                for i in indices.flatten()[:self.max_det]:
+                    x_min, y_min, w, h = boxes_xywh[i]
+                    results.append([[x_min, y_min, x_min + w, y_min + h], scores[i], class_ids[i]])
+
+            return results
+        except Exception as e:
+            logger.error(f"NPU Postprocess Error ({os.path.basename(self.engine_path)}): {e}")
+            return []
+
+    def postprocess_ppu(self, output_tensor, conf_thres=0.40, iou_thres=0.45):
+        try:
+            raw_data = output_tensor[0]
+            if isinstance(raw_data, bytes):
+                flat = np.frombuffer(raw_data, dtype=np.uint8).copy()
+            else:
+                flat = np.ascontiguousarray(raw_data).view(np.uint8).ravel().copy()
+
+            if len(flat) == 0:
+                return []
+
+            stride = 32
+            if len(flat) % stride != 0:
+                logger.error(f"[DeepX PPU] 출력 버퍼 길이({len(flat)})가 {stride}의 배수가 아닙니다.")
+                return []
+
+            flat_stride = flat.reshape(len(flat) // stride, stride)
+            boxes_raw = np.ascontiguousarray(flat_stride[:, :16]).view(np.float32).reshape(-1, 4)
+            scores = np.ascontiguousarray(flat_stride[:, 20:24]).view(np.float32).flatten()
+            labels = np.ascontiguousarray(flat_stride[:, 24:28]).view(np.uint32).flatten()
+
+            mask = scores >= conf_thres
+            if not np.any(mask):
+                return []
+
+            boxes_raw = boxes_raw[mask]
+            scores = scores[mask]
+            labels = labels[mask]
+
+            cx = boxes_raw[:, 0]
+            cy = boxes_raw[:, 1]
+            bw = boxes_raw[:, 2]
+            bh = boxes_raw[:, 3]
+
+            x1 = cx - bw * 0.5
+            y1 = cy - bh * 0.5
+            x2 = cx + bw * 0.5
+            y2 = cy + bh * 0.5
+
+            max_wh = 7680
+            class_offset = labels.astype(np.float32) * max_wh
+            boxes_shifted = np.column_stack([x1 + class_offset, y1 + class_offset, bw, bh])
+
+            indices = cv2.dnn.NMSBoxes(boxes_shifted.tolist(), scores.tolist(), conf_thres, iou_thres)
+            if indices is None or len(indices) == 0:
+                return []
+
+            results = []
+            for i in np.array(indices).reshape(-1):
+                results.append([[x1[i], y1[i], x2[i], y2[i]], scores[i], labels[i]])
+
+            return results
+        except Exception as e:
+            logger.error(f"NPU PPU Postprocess Error ({os.path.basename(self.engine_path)}): {e}")
+            return []
+
+class SimpleTracker:
+    def __init__(self, max_lost=30, history_len=60): # 15FPS 기준 약 4초 분량의 궤적 저장
+        self.next_id = 1
+        self.tracks = {}
+        self.max_lost = max_lost
+        self.history_len = history_len
+
+    def update(self, detections):
+        used_dets = set()
+
+        for tid, trk in self.tracks.items():
+            best_iou = 0
+            best_idx = -1
+
+            for i, det in enumerate(detections):
+                if i in used_dets:
+                    continue
+                if int(det[5]) != trk['cls']:
+                    continue
+
+                iou = calculate_iou(trk['bbox'], det[:4])
+                if iou > best_iou:
+                    best_iou = iou
+                    best_idx = i
+
+            if best_iou > 0.2:
+                # 중심점 좌표 계산 및 히스토리에 누적
+                cx = int((detections[best_idx][0] + detections[best_idx][2]) / 2)
+                cy = int((detections[best_idx][1] + detections[best_idx][3]) / 2)
+
+                self.tracks[tid].update({
+                    'bbox': detections[best_idx][:4],
+                    'lost': 0,
+                    'conf': detections[best_idx][4]
+                })
+                self.tracks[tid]['history'].append((cx, cy))
+                used_dets.add(best_idx)
+            else:
+                self.tracks[tid]['lost'] += 1
+
+        self.tracks = {tid: t for tid, t in self.tracks.items() if t['lost'] <= self.max_lost}
+
+        res_tracks = []
+        for i, det in enumerate(detections):
+            if i not in used_dets:
+                cx = int((det[0] + det[2]) / 2)
+                cy = int((det[1] + det[3]) / 2)
+                self.tracks[self.next_id] = {
+                    'bbox': det[:4], 'lost': 0, 'cls': int(det[5]), 'conf': det[4],
+                    'history': deque([(cx, cy)], maxlen=self.history_len) # 신규 객체 궤적 초기화
+                }
+                self.next_id += 1
+
+        for tid, trk in self.tracks.items():
+            if trk['lost'] == 0:
+                res_tracks.append([*trk['bbox'], tid, trk['conf'], trk['cls']])
+
+        return np.array(res_tracks)
+
+
+# ============================================================================
+# § [5/20] plc — PLC·크레인 상태  (나중 파일: port_cctv/plc.py)
+# § 담은 것: PLC·CPS 최신값(PLC_CPS_LATEST)과 읽기(plc_cps_now), 공중 잠김 거르기(PlcAirLock), 크레인 상태(CraneState), 수신 스레드(PlcCpsPoller)
+# § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer)만
+# § 나눌 때: 판정 코드는 plc_cps_now()로만 읽음
+# ============================================================================
+# PCTC 크레인 PLC·CPS 최신 값(인터페이스 서버 GET plc_cps.url, PlcCpsPoller가 채움). 판정에서는 plc_cps_now()로 읽습니다.
+# data: 응답 dict, received_at: 받은 time.time(),
+# plc_changed_at·lane_changed_at: plc_update_at·lane_updated_at이 마지막으로 바뀐 time.monotonic()(앱을 켠 뒤 처음 받은 값은 안 셈),
+# plc_bad·lane_bad: 판정에 못 쓰는 값이면 그 이유(plc_cps_problem), 괜찮으면 None
+# crane: 크레인 상태 요약(CraneState.snapshot, PlcCpsPoller가 PLC를 받을 때마다 통째로 바꿔 넣음, 12/03 그림자 단계)
+PLC_CPS_LATEST = {"data": None, "received_at": None, "plc_changed_at": None, "lane_changed_at": None,
+                  "plc_bad": None, "lane_bad": None, "crane": None}
+
+class PlcAirLock:
+    """착지 신호 없이 잠긴 잠김(공중 잠김, 짐 없는 스프레더)을 가려 판정에 줄 PLC 값을 안 잠긴 것으로 바꿉니다(12/08).
+    update(plc, now, limit)를 PLC 값을 받을 때마다 부르고, 바꾼(또는 그대로인) 값을 돌려받습니다. 앱을 켰을 때 이미 잠겨 있으면
+    잠긴 순간을 못 봐 그대로 둡니다. 재생 스크립트도 이 클래스로 같은 판단을 합니다."""
+
+    def __init__(self):
+        self.land_at = self.prev = None
+        self.air = False
+
+    def update(self, plc, now, limit):
+        if plc is None:
+            return None
+        if plc.get("spreader_landPin") is True:
+            self.land_at = now
+        locked = plc.get("spreader_twistLock") is True
+        if locked and self.prev is False:
+            self.air = bool(limit) and (self.land_at is None or now - self.land_at > float(limit))
+            if self.air:
+                ago = "없음" if self.land_at is None else f"{now - self.land_at:.0f}초 전"
+                logger.info(f"[PLC_CPS] 착지 신호 없이 잠김(마지막 착지 {ago}, 기준 {float(limit):g}초): 짐 없는 잠김으로 보고 "
+                            f"풀릴 때까지 판정에는 안 잠긴 것으로 씀. H={plc.get('hoist_pos')} T={plc.get('trolley_pos')}")
+        elif not locked:
+            self.air = False
+        self.prev = locked
+        return dict(plc, spreader_twistLock=False, air_lock=True) if locked and self.air else plc
+
+
+PLC_AIR_LOCK = PlcAirLock()
+
+PLC_FLAG_KEYS = ("hoist_cmd", "trolley_cmd", "gantry_cmd", "spreader_landPin", "spreader_twistLock",
+                 "spreader_twinMode", "hatchCover_mode")
+
+PLC_INT_KEYS = ("hoist_pos", "trolley_pos", "gantry_pos", "spreader_length")
+
+
+def plc_cps_problem(data):
+    """판정에 쓰기 전 값 검사 → (PLC 문제, 차선 문제), 문제가 없으면 None. 서버는 형식(400)만 보고 범위는 보지 않습니다.
+    위치(mm)는 0점을 몰라(호이스트는 레일 아래로 내려가면 음수일 수 있음) 정수인지만 봅니다."""
+    bad = [k for k in PLC_FLAG_KEYS if not isinstance(data.get(k), bool)]
+    bad += [k for k in PLC_INT_KEYS if type(data.get(k)) is not int]   # bool도 int라서 type으로 봅니다
+    if not bad and data["spreader_length"] not in (20, 40, 45, 400):   # 400 = 트윈(yt_plc_target)
+        bad.append(f"spreader_length={data['spreader_length']}(20·40·45·400(트윈)이 아님)")
+    lane = data.get("lane")
+    return ", ".join(bad) or None, None if type(lane) is int and lane >= 1 else f"lane={lane}"
+
+
+def plc_cps_ingest(data, now):
+    """GET 응답 하나를 PLC_CPS_LATEST에 넣습니다(now = time.monotonic()). 서버는 마지막 값을 계속 돌려주므로,
+    plc_update_at·lane_updated_at이 이전 응답과 달라졌을 때만 새로 들어온 값으로 봅니다."""
+    prev = PLC_CPS_LATEST["data"]
+    bads = dict(zip(("plc", "lane"), plc_cps_problem(data)))
+    changed = {key: prev is not None and data.get(at_key) != prev.get(at_key)
+               for key, at_key in (("plc", "plc_update_at"), ("lane", "lane_updated_at"))}
+    for key, name in (("plc", "PLC"), ("lane", "차선")):
+        if changed[key] and bads[key] and bads[key] != PLC_CPS_LATEST[key + "_bad"]:
+            logger.warning(f"[PLC_CPS] {name} 값 이상이라 판정에 안 씀: {bads[key]}")
+    PLC_CPS_LATEST.update(data=data, received_at=time.time(), plc_bad=bads["plc"], lane_bad=bads["lane"])
+    if not bads["plc"]:
+        PLC_AIR_LOCK.update(data, now, SYS_CFG["plc_cps"].get("air_lock_land_sec"))
+    for key in ("plc", "lane"):
+        if changed[key]:
+            PLC_CPS_LATEST[key + "_changed_at"] = now
+
+
+def plc_cps_now(now=None):
+    """판정에 쓸 PLC·CPS 값 {"plc": 값 dict 또는 None, "lane": CPS 차선 또는 None, "why": {"plc"·"lane": 못 쓰는 이유}}.
+    None이면 그 값 없이 지금까지처럼 영상만으로 판정합니다. 못 쓰는 경우: plc_cps.use_for_events 꺼짐,
+    앱을 켠 뒤 시각(plc_update_at·lane_updated_at)이 한 번도 안 바뀜(서버에 남은 시험 값·옛 값), stale_sec 넘게 안 바뀜(끊김),
+    값 이상(plc_cps_problem)."""
+    cfg, latest = SYS_CFG["plc_cps"], PLC_CPS_LATEST
+    now = time.monotonic() if now is None else now
+    out = {"plc": None, "lane": None, "why": {}}
+    for key in ("plc", "lane"):
+        at, bad = latest[f"{key}_changed_at"], latest[f"{key}_bad"]
+        if not cfg.get("use_for_events"):
+            out["why"][key] = "use_for_events 꺼짐"
+        elif at is None:
+            out["why"][key] = "앱을 켠 뒤 새 값이 안 옴"
+        elif now - at > float(cfg["stale_sec"]):
+            out["why"][key] = f"{now - at:.0f}초째 안 바뀜(기준 {float(cfg['stale_sec']):g}초)"
+        elif bad:
+            out["why"][key] = f"값 이상({bad})"
+    data = latest["data"]
+    if "plc" not in out["why"]:
+        out["plc"] = {k: data[k] for k in PLC_FLAG_KEYS + PLC_INT_KEYS}
+        if PLC_AIR_LOCK.air and out["plc"]["spreader_twistLock"] is True:
+            out["plc"].update(spreader_twistLock=False, air_lock=True)   # 공중 잠김: 짐 없는 잠김(PlcAirLock)
+    if "lane" not in out["why"]:
+        out["lane"] = data["lane"]
+    return out
+
+
+class CraneState:
+    """PLC 값만으로 정하는 크레인 상태(12/03 사용자 설계). update(t, plc)를 PLC를 받을 때마다 부르고, plc가 None이면
+    (끊김·멈춤·값 이상·use_for_events 꺼짐) 모름입니다. H = hoist_pos(클수록 낮음), T = trolley_pos(클수록 바다 쪽).
+    선적·양하는 잠긴 곳으로 나눕니다(차선에서 낮게 잠김 = 선적, 11/28~12/01 잠김→풀림 1,180회 중 차선→배 659·배→차선 432).
+    이벤트 동작(사용자 결정 12/03, 3단계에서 판정에 씀): HDS 구역은 HDS_ZONE 상태에서 켜고 자리는 지금 T를 따름,
+    헤드압착은 HEAD_CRUSH 상태, VIDEO_ONLY 상태는 지금처럼 영상만으로 판정. 같은 규칙의 오프라인 계산기와 검증 결과는
+    docs/deliverables/크레인상태_20261203(git 미추적)에 있습니다."""
+    (UNKNOWN, HIGH, EMPTY_DOWN, EMPTY_HOVER, LANDED, LOAD_LIFT, CARRY_HIGH, DISCHARGE_DOWN, AFTER_DISCHARGE, SHIP_LOW,
+     LAND_OFF_LANE) = ("UNKNOWN", "HIGH", "EMPTY_DOWN", "EMPTY_HOVER", "LANDED", "LOAD_LIFT", "CARRY_HIGH",
+                       "DISCHARGE_DOWN", "AFTER_DISCHARGE", "SHIP_LOW", "LAND_OFF_LANE")
+    KO = {UNKNOWN: "모름", HIGH: "위에서 대기", EMPTY_DOWN: "빈 스프레더 내려옴", EMPTY_HOVER: "빈 스프레더 낮게 멈춤",
+          LANDED: "착지·잠김", LOAD_LIFT: "선적 들어 올림", CARRY_HIGH: "잠김·위", DISCHARGE_DOWN: "양하 내려옴",
+          AFTER_DISCHARGE: "양하 뒤 올라감", SHIP_LOW: "배 쪽 낮음", LAND_OFF_LANE: "육측 차선 밖 낮음"}
+    HDS_ZONE = frozenset((EMPTY_DOWN, LANDED, LOAD_LIFT, DISCHARGE_DOWN))
+    HEAD_CRUSH = frozenset((EMPTY_DOWN, DISCHARGE_DOWN, LOAD_LIFT))
+    VIDEO_ONLY = frozenset((UNKNOWN, LAND_OFF_LANE))
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.state, self.since = self.UNKNOWN, None
+        self.lock_id = 0
+        self.lock_kind = None      # "선적"(차선에서 낮게 잠김) / "선적 운반"(2000을 넘음) / "양하" / None(잠긴 순간을 못 봄)
+        self.locked_prev = self.pin_prev = None   # None = 직전 값을 모름(앱 시작·PLC 복구 직후)
+        self.after_discharge = False
+        self.gantry_at = self.descend_at = None
+        self.lane = None
+        self.recent_h = deque()    # (t, H) descend_win_sec 동안
+
+    def update(self, t, plc):
+        c = self.cfg
+        if plc is None:
+            self.locked_prev = self.pin_prev = self.descend_at = None
+            self.recent_h.clear()
+            return self._set(t, self.UNKNOWN)
+        T, H = plc["trolley_pos"], plc["hoist_pos"]
+        locked, pin = plc["spreader_twistLock"] is True, plc["spreader_landPin"] is True
+        self.lane = next((str(name) for name, lo, hi in c["lanes"] if lo <= T < hi), None)
+        low = H >= c["low_h"]
+        if plc["gantry_cmd"] is True:
+            self.gantry_at = t
+        self.recent_h.append((t, H))
+        while t - self.recent_h[0][0] > c["descend_win_sec"]:
+            self.recent_h.popleft()
+        if H - self.recent_h[0][1] >= c["descend_min"]:
+            self.descend_at = t
+        if locked and self.locked_prev is False:                   # 잠긴 순간
+            self.lock_id += 1
+            self.lock_kind = "선적" if self.lane and low else "양하"
+        elif locked and self.locked_prev is None:                  # 잠긴 채로 시작: 어디서 잠겼는지 모름
+            self.lock_kind = None
+        if locked and not low and self.lock_kind == "선적":        # 선적 들어 올림은 2000을 넘으면 끝
+            self.lock_kind = "선적 운반"
+        if not locked and self.locked_prev:                        # 풀린 순간: 차선에서 낮게 풀리면 양하 끝
+            self.after_discharge = bool(self.lane and low)
+            self.lock_kind = None
+        # 다시 내려앉음(같은 차선 다시 잡기). 양하는 내려앉음과 풀림이 같은 1초에 함께 들어오는 일이 많아 풀린 순간은 뺌
+        if not locked and pin and self.pin_prev is False and self.locked_prev is False:
+            self.after_discharge = False
+        if not low:
+            self.after_discharge = False
+        self.locked_prev, self.pin_prev = locked, pin
+
+        if not low:
+            s = self.CARRY_HIGH if locked else self.HIGH
+        elif not self.lane and not (locked and self.lock_kind == "선적"):
+            s = self.SHIP_LOW if T >= c["ship_t"] else self.LAND_OFF_LANE
+        elif locked:
+            s = self.LANDED if pin else self.LOAD_LIFT if self.lock_kind == "선적" else self.DISCHARGE_DOWN
+        elif self.after_discharge:
+            s = self.AFTER_DISCHARGE
+        elif pin:
+            s = self.LANDED
+        elif self.descend_at is not None and t - self.descend_at <= c["descend_hold_sec"]:
+            s = self.EMPTY_DOWN
+        else:
+            s = self.EMPTY_HOVER                                   # 낮게 멈춤: HDS 안 켬(사용자 12/03)
+        return self._set(t, s)
+
+    def gantry_moving(self, t):
+        return self.gantry_at is not None and t - self.gantry_at <= self.cfg["gantry_hold_sec"]
+
+    def _set(self, t, s):
+        if s != self.state:
+            self.state, self.since = s, t
+        return s
+
+    def snapshot(self, t):
+        return {"state": self.state, "name": self.KO[self.state], "since_sec": round(t - (self.since or t), 1),
+                "lane": self.lane, "lock_id": self.lock_id, "lock_kind": self.lock_kind,
+                "gantry_moving": self.gantry_moving(t)}
+
+
+# 화면에 크레인 상태·PLC 값을 그리는 카메라(PLC를 쓰는 이벤트)와 잠긴 곳 영어 이름(Camera.draw, 글꼴이 한글을 못 그림)
+PLC_HUD_EVENTS = (YT_HEAD_CRUSH_EVENT, YT_ZONE_PERSON_EVENT, CONE_NG_EVENT, EARLY_DEPART_EVENT)
+
+LOCK_KIND_EN = {"선적": "LOAD", "선적 운반": "LOAD CARRY", "양하": "DISCHARGE"}
+
+
+class PlcCpsPoller:
+    def __init__(self, cfg):
+        self.url = str(cfg["url"]).strip()
+        self.interval = max(0.2, float(cfg["interval_sec"]))
+        self.timeout = max(0.5, float(cfg["timeout_sec"]))
+        self.running = True
+        self._failures = 0
+        self._last = None
+        self._usable = None   # (PLC를 판정에 씀, 차선을 판정에 씀). 바뀔 때만 로그
+        self.crane = CraneState(SYS_CFG["crane_state"])
+        self._gantry = False
+        self.thread = threading.Thread(target=self._run, name="plc-cps", daemon=True)
+        self.thread.start()
+
+    def _fetch(self):
+        response = requests.get(self.url, timeout=self.timeout)
+        response.raise_for_status()
+        data = response.json()  # 문서의 StandardResponse가 아니라 값들만 담긴 dict가 옵니다(lane, hoist_pos, ...)
+        if not isinstance(data, dict):
+            raise ValueError(f"JSON 객체가 아닙니다: {str(data)[:200]}")
+        return data
+
+    def _run(self):
+        logger.info(f"[PLC_CPS] 수신 시작 url={self.url} interval={self.interval:g}s")
+        while self.running:
+            started = time.monotonic()
+            try:
+                data = self._fetch()
+            except Exception as e:
+                comm_stat("plc_cps", "failed")
+                self._failures += 1
+                if self._failures == 1:
+                    logger.warning(f"[PLC_CPS] 수신 실패(다시 될 때까지 남기지 않음): {e}")
+            else:
+                comm_stat("plc_cps", "ok")
+                if self._failures:
+                    logger.info(f"[PLC_CPS] 수신 다시 됨 (연속 실패 {self._failures}회 뒤)")
+                    self._failures = 0
+                plc_cps_ingest(data, time.monotonic())
+                # 시각(*_at)만 바뀐 응답은 남기지 않습니다(주기적으로 보내면 매초 한 줄이 됨). 끊김은 아래 판정 사용 로그로 봅니다.
+                values = {k: v for k, v in data.items() if not k.endswith("_at")}
+                if values != self._last:
+                    self._last = values
+                    if all(v is None for v in data.values()):
+                        logger.info("[PLC_CPS] 데이터 없음 (모든 값 null: CPS·PLC가 아직 보내지 않음)")
+                    else:
+                        logger.info("[PLC_CPS] " + " ".join(f"{k}={v}" for k, v in data.items()))
+            state = plc_cps_now()
+            usable = (state["plc"] is not None, state["lane"] is not None)
+            if usable != self._usable:
+                self._usable = usable
+                logger.info("[PLC_CPS] 판정에 씀: " + ", ".join(
+                    f"{name} {'예' if ok else '아니오(' + state['why'][key] + ')'}"
+                    for (key, name), ok in zip((("plc", "PLC"), ("lane", "차선")), usable)))
+            self._update_crane(state["plc"])
+            time.sleep(max(0.0, self.interval - (time.monotonic() - started)))
+
+    def _update_crane(self, plc):
+        """크레인 상태를 갱신하고 PLC_CPS_LATEST["crane"]에 넣습니다(통째로 바꿔 넣어 읽는 쪽은 잠금 없이 읽음)."""
+        crane, now = self.crane, time.monotonic()
+        prev, prev_since = crane.state, crane.since
+        s = crane.update(now, plc)
+        PLC_CPS_LATEST["crane"] = crane.snapshot(now)
+        if s != prev:
+            took = f"{now - prev_since:.0f}초 뒤" if prev_since is not None else "처음"
+            what = ("PLC 없음" if plc is None else
+                    f"T={plc['trolley_pos']} H={plc['hoist_pos']} 잠김 {plc['spreader_twistLock']} "
+                    f"착지 {plc['spreader_landPin']} 차선 {crane.lane or '-'} 잠금 #{crane.lock_id} {crane.lock_kind or ''}")
+            logger.info(f"[CRANE] {crane.KO[prev]} → {crane.KO[s]} ({took}) {what}".rstrip())
+        gantry = crane.gantry_moving(now)
+        if gantry != self._gantry:
+            self._gantry = gantry
+            logger.info(f"[CRANE] 갠트리 이동 {'시작' if gantry else '끝'}")
+
+    def stop(self):
+        self.running = False
+
+
+# ============================================================================
+# § [6/20] container_ocr — 컨테이너 번호 OCR  (나중 파일: port_cctv/container_ocr.py)
+# § 담은 것: ISO 6346 번호 검사, OCR 읽기(ContainerOcrReader)·투표, OCR 예약(request_container_ocr)
+# § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer, plc)만
+# ============================================================================
+# ---------- 컨테이너 표기 형식 검사 (ISO 6346) ----------
+_ISO6346_LETTER_VALUES = {}
+
+_v = 10
+for _c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+    if _v % 11 == 0:
+        _v += 1
+    _ISO6346_LETTER_VALUES[_c] = _v
+    _v += 1
+del _v, _c
+
+_ISO6346_LENGTH_CODES = set("12345ABCDEFGHKMNP") | {"L"}  # L(45ft)은 1995년판 코드지만 아직 쓰입니다
+
+_ISO6346_HEIGHT_CODES = set("02456789") | set("CDEFLMNPRSTU")
+
+_ISO6346_TYPE_BASE = (["G0", "G1", "G2", "G3", "V0", "V2", "V4", "R0", "R1", "R2", "R3",
+                       "H0", "H1", "H2", "H5", "H6", "U0", "U1", "U2", "U3", "U4", "U5",
+                       "B0", "B1", "B3", "B4", "B5", "B6", "P0", "P1", "P2", "P3", "P4", "P5",
+                       "S0", "S1", "S2"] + ["T%d" % i for i in range(10)])
+
+_ISO6346_ALT = dict(zip("0123456789", "ABDGJMVWXY"))  # 강도 낮춘 컨테이너의 4번째 글자
+
+_ISO6346_TYPE_CODES = set(_ISO6346_TYPE_BASE) | {t[0] + _ISO6346_ALT[t[1]] for t in _ISO6346_TYPE_BASE}
+
+# 확장 코드: 공개 코드표에는 없지만 탱크 컨테이너에 쓰여 인정하는 K 계열(결과에 표시)
+CONTAINER_EXTENSION_TYPE_CODES = frozenset("K%d" % i for i in range(10))
+
+
+def container_number_ok(s):
+    """컨테이너 번호 형식 검사: 영문 4자(4번째 U/J/Z) + 숫자 7자, 체크디지트 일치."""
+    if len(s) != 11 or not container_owner_ok(s[:4]) or not (s[4:].isascii() and s[4:].isdigit()):
+        return False
+    total = sum((_ISO6346_LETTER_VALUES[ch] if ch.isalpha() else int(ch)) * (2 ** i) for i, ch in enumerate(s[:10]))
+    return total % 11 % 10 == int(s[10])
+
+
+def container_owner_ok(s):
+    """두 줄 표기 윗줄(소유자 코드) 모양."""
+    return len(s) == 4 and s.isascii() and s.isalpha() and s.isupper() and s[3] in "UJZ"
+
+
+def container_serial_ok(s):
+    """두 줄 표기 아랫줄(일련번호 + 체크디지트) 모양."""
+    return len(s) == 7 and s.isascii() and s.isdigit()
+
+
+def container_size_type_ok(s):
+    """크기·형식 코드 형식 검사: ISO 6346 코드표 또는 확장 코드."""
+    return (len(s) == 4 and s[0] in _ISO6346_LENGTH_CODES and s[1] in _ISO6346_HEIGHT_CODES
+            and (s[2:] in _ISO6346_TYPE_CODES or s[2:] in CONTAINER_EXTENSION_TYPE_CODES))
+
+
+def container_size_type_is_extension(s):
+    return container_size_type_ok(s) and s[2:] in CONTAINER_EXTENSION_TYPE_CODES
+
+
+# ---------- 컨테이너 번호 OCR: 컨테이너 크롭 → 번호 상자 검출 → PP-OCR 48x320 CTC → 형식 검사 → 투표 ----------
+class ContainerOcrReader:
+    """번호·크기형식 코드 영역 검출(container_ocr_detector.dxnn 0 BIC 컨테이너 번호, 1 TYPE 크기·형식 코드)과
+    인식(PP-OCR SVTR_LCNet, CTC). 글자 인식은 CPU(ONNX)가 기본이고, ONNX 파일이 없으면 NPU(dxnn)로 읽습니다.
+
+    규칙:
+    1) 상자 크롭 = 학습 크롭과 같은 AABB 내림/올림 + 2px (여백 10%는 세로 표기를 크게 떨어뜨림)
+    2) 크롭 높이 >= 1.5 x 폭이면 세로 표기로 보고 90도 반시계 회전
+    3) 높이 48 비율 유지, 폭 <= 320, 오른쪽 128 채운 uint8 BGR 48x320. NPU는 그대로, CPU(ONNX)는 /255, (x-0.5)/0.5, CHW
+    4) CTC 빔 상위 3개 중 형식 검사를 처음 통과한 것(통과 없으면 인식 실패)"""
+    OCR_H, OCR_W = 48, 320
+    NUMBER_CLASS, SIZE_TYPE_CLASS = 0, 1  # container_ocr_detector.dxnn: 0 BIC(컨테이너 번호), 1 TYPE(크기·형식 코드)
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        # 번호 영역 모델·출력 형식·엔진 수·점수 기준은 models·model_output_formats·model_engine_pool_sizes·
+        # model_confidences의 CONTAINER_OCR_DET
+        self.det = YoLoDeepX(resolve_model_path(SYS_CFG["models"]["CONTAINER_OCR_DET"]),
+                             output_format=get_model_output_format("CONTAINER_OCR_DET"),
+                             pool_size=get_model_engine_pool_size("CONTAINER_OCR_DET"))
+        apply_class_confidences(self.det, "CONTAINER_OCR_DET")
+        count = self.det.raw_yolo_num_classes()
+        if count is not None and count != len(CONTAINER_OCR_DET_CLASS_NAMES):
+            raise RuntimeError(f"번호 영역 모델 {os.path.basename(str(self.det.engine_path))}(클래스 {count}개)이 "
+                               f"BIC·TYPE 2클래스 모델이 아닙니다. models.CONTAINER_OCR_DET을 "
+                               f"container_ocr_detector.dxnn으로 바꾸세요.")
+        with open(resolve_model_path(cfg["ocr_dict"]), encoding="utf-8") as f:
+            self.chars = ["blank"] + [line.rstrip("\n") for line in f]
+        self.ocr_npu = self.ocr_cpu = None
+        npu_path = resolve_model_path(cfg.get("ocr_npu_model"))
+        cpu_path = resolve_model_path(cfg.get("ocr_cpu_model"))
+        if cpu_path and os.path.exists(cpu_path):
+            import onnxruntime as ort
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = max(1, int(cfg.get("ocr_cpu_threads", 2)))
+            options.inter_op_num_threads = 1
+            options.add_session_config_entry("session.set_denormal_as_zero", "1")
+            self.ocr_cpu = ort.InferenceSession(cpu_path, options, providers=["CPUExecutionProvider"])
+            self._cpu_input = self.ocr_cpu.get_inputs()[0].name
+        elif npu_path and os.path.exists(npu_path):
+            self.ocr_npu = InferenceEngine(npu_path)
+        else:
+            raise RuntimeError("컨테이너 OCR 모델(cpu/npu)을 찾지 못했습니다.")
+        self.ocr_name = ("cpu " + os.path.basename(cpu_path)) if self.ocr_cpu else ("npu " + os.path.basename(npu_path))
+        logger.info(f"[CONTAINER_OCR] 모델 로드: det={os.path.basename(str(self.det.engine_path))} ocr={self.ocr_name}")
+
+    def ocr_input(self, piece):
+        if piece.shape[0] >= 1.5 * piece.shape[1]:
+            piece = cv2.rotate(piece, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        h, w = piece.shape[:2]
+        resized_w = min(self.OCR_W, int(math.ceil(self.OCR_H * w / float(h))))
+        canvas = np.full((self.OCR_H, self.OCR_W, 3), 128, np.uint8)
+        canvas[:, :resized_w] = cv2.resize(piece, (resized_w, self.OCR_H))
+        return canvas
+
+    def recognize(self, piece):
+        x = np.ascontiguousarray(self.ocr_input(piece))
+        if self.ocr_npu is not None:
+            prob = self.ocr_npu.run([x])[0]
+        else:
+            xf = ((x.astype(np.float32) / 255.0 - 0.5) / 0.5).transpose(2, 0, 1)[None]
+            prob = self.ocr_cpu.run(None, {self._cpu_input: xf})[0]
+        return self._beam_topk(np.asarray(prob, np.float64).reshape(-1, len(self.chars)))
+
+    def _beam_topk(self, prob, k=3, beam=10, topc=5, min_p=1e-4):
+        """CTC prefix beam search 상위 k개 [(문자열, 글자당 기하평균 확률)]."""
+        beams = {"": (1.0, 0.0)}  # 접두어 -> (공백으로 끝난 확률, 글자로 끝난 확률)
+        for row in prob:
+            cand = [int(c) for c in np.argsort(row)[::-1][:topc] if c != 0 and row[c] >= min_p]
+            nxt = {}
+
+            def add(key, pb, pn):
+                ob, on = nxt.get(key, (0.0, 0.0))
+                nxt[key] = (ob + pb, on + pn)
+            for prefix, (pb, pn) in beams.items():
+                add(prefix, (pb + pn) * row[0], 0.0)
+                last = prefix[-1] if prefix else None
+                for c in cand:
+                    ch, p = self.chars[c], row[c]
+                    if ch == last:
+                        add(prefix, 0.0, pn * p)
+                        add(prefix + ch, 0.0, pb * p)
+                    else:
+                        add(prefix + ch, 0.0, (pb + pn) * p)
+            beams = dict(sorted(nxt.items(), key=lambda kv: -(kv[1][0] + kv[1][1]))[:beam])
+        out = sorted(((t, v[0] + v[1]) for t, v in beams.items() if t), key=lambda kv: -kv[1])[:k]
+        return [(t, float(p ** (1.0 / max(1, len(t))))) for t, p in out]
+
+    def read_image(self, image):
+        """컨테이너 크롭 한 장 → {'numbers': [...], 'size_types': [...], 'boxes': [...]} (형식 통과한 것만)."""
+        h, w = image.shape[:2]
+        dets = self.det.infer(image)  # 점수 기준 model_confidences.CONTAINER_OCR_DET의 BIC·TYPE
+        boxes = []
+        for d in dets:
+            x1, y1, x2, y2 = (float(v) for v in d[:4])
+            cx1, cy1 = max(0, math.floor(x1) - 2), max(0, math.floor(y1) - 2)
+            cx2, cy2 = min(w, math.ceil(x2) + 2), min(h, math.ceil(y2) + 2)
+            if cx2 - cx1 < 4 or cy2 - cy1 < 4:
+                continue
+            boxes.append({"cls": int(d[5]), "box": [x1, y1, x2, y2], "conf": round(float(d[4]), 4),
+                          "cands": self.recognize(image[cy1:cy2, cx1:cx2])})
+        numbers, number_conf, used = [], {}, set()
+        bic = sorted([i for i, b in enumerate(boxes) if b["cls"] == self.NUMBER_CLASS], key=lambda i: -boxes[i]["conf"])
+        # 두 줄 표기: 소유자 코드 4자로 읽힌 상자 바로 아래의 7자 상자를 이어 붙인 뒤 체크디지트
+        for i in bic:
+            u = boxes[i]
+            if i in used or not u["cands"] or not container_owner_ok(u["cands"][0][0]):
+                continue
+            below = [j for j in bic if j != i and j not in used and self._is_below(u["box"], boxes[j]["box"])]
+            for j in sorted(below, key=lambda j: boxes[j]["box"][1] - u["box"][3]):
+                combos = sorted(((a + b, pa * pb) for a, pa in u["cands"] for b, pb in boxes[j]["cands"]
+                                 if container_owner_ok(a) and container_serial_ok(b)), key=lambda c: -c[1])[:3]
+                hit = next((c for c in combos if container_number_ok(c[0])), None)
+                if hit:
+                    numbers.append(hit[0])
+                    number_conf[hit[0]] = max(number_conf.get(hit[0], 0.0), hit[1] ** 0.5)
+                    used.update((i, j))
+                    break
+        for i in bic:
+            if i not in used:
+                hit = next(((t, p) for t, p in boxes[i]["cands"] if container_number_ok(t)), None)
+                if hit:
+                    numbers.append(hit[0])
+                    number_conf[hit[0]] = max(number_conf.get(hit[0], 0.0), hit[1])
+        size_types = [hit for hit in (next((t for t, _ in b["cands"] if container_size_type_ok(t)), None)
+                                      for b in boxes if b["cls"] == self.SIZE_TYPE_CLASS) if hit]
+        return {"numbers": numbers, "number_conf": {k: round(v, 4) for k, v in number_conf.items()},
+                "size_types": size_types,
+                "boxes": [{"cls": b["cls"], "box": [round(v, 1) for v in b["box"]], "conf": b["conf"],
+                           "cands": [[t, round(p, 4)] for t, p in b["cands"]]} for b in boxes]}
+
+    @staticmethod
+    def _is_below(u, l):
+        """l 상자가 u 상자 바로 아래(두 줄 표기 짝): 윗변이 u 높이 절반보다 아래, 간격 1.5배 높이 이내, 가로로 겹침."""
+        uh = u[3] - u[1]
+        return l[1] >= u[1] + 0.5 * uh and (l[1] - u[3]) <= 1.5 * uh and min(u[2], l[2]) - max(u[0], l[0]) > 0
+
+
+def finalize_container_number(frame_reads, min_votes=3):
+    """프레임마다 형식 통과한 번호를 모아 투표합니다.
+    1위가 min_votes표 이상이고 2위의 2배 이상이면 '확정', 표가 있으면 '불확실', 없으면 '인식 실패'.
+    표가 같으면 인식 확률(글자당 기하평균) 합이 큰 번호를 앞에 둡니다(불확실이어도 대표 번호가 그럴듯하도록)."""
+    counts, conf = Counter(), Counter()
+    for r in frame_reads:
+        for n in set(r["numbers"]):
+            counts[n] += 1
+            conf[n] += float((r.get("number_conf") or {}).get(n, 0.0))
+    votes = sorted(counts.items(), key=lambda kv: (-kv[1], -conf[kv[0]]))
+    if votes and votes[0][1] >= min_votes and (len(votes) == 1 or votes[0][1] >= 2 * votes[1][1]):
+        status = "확정"
+    elif votes:
+        status = "불확실"
+    else:
+        status = "인식 실패"
+    codes = Counter(c for r in frame_reads for c in set(r["size_types"])).most_common()
+    code = codes[0][0] if codes else ""
+    return {"number": votes[0][0] if votes else "", "status": status, "votes": votes[:5],
+            "size_type": code, "size_type_extension": bool(code) and container_size_type_is_extension(code),
+            "size_type_votes": codes[:3]}
+
+
+CONTAINER_OCR_READER = None
+
+CONTAINER_OCR_ERROR = None
+
+CONTAINER_OCR_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="container-ocr")
+
+
+def get_container_ocr_reader():
+    global CONTAINER_OCR_READER, CONTAINER_OCR_ERROR
+    if CONTAINER_OCR_READER is None and CONTAINER_OCR_ERROR is None:
+        try:
+            CONTAINER_OCR_READER = ContainerOcrReader(SYS_CFG["container_ocr"])
+        except Exception as e:
+            CONTAINER_OCR_ERROR = str(e)
+            logger.error(f"[CONTAINER_OCR] 초기화 실패 → 컨테이너 번호 인식을 끕니다: {e}")
+    return CONTAINER_OCR_READER
+
+
+def request_container_ocr(cam, event_id, event_name, frames):
+    """NG 이벤트의 컨테이너 크롭들로 번호 인식을 예약합니다(카메라 스레드를 막지 않음).
+    반환 (결과 폴더, Future). Future는 끝나면 run_container_ocr 결과(실패하면 None)이고, 관제 사진 전송이 기다립니다.
+    OCR이 꺼져 있거나 크롭이 없으면 (None, None)."""
+    if not SYS_CFG["container_ocr"]["enabled"] or not frames:
+        return None, None
+    out_dir = os.path.join(EVENT_ROOT_DIR, "events", cam.ip, "container_ocr", str(event_name), str(event_id))
+    meta = {"event_id": event_id, "event_name": event_name, "cam_id": cam.cam_id, "ip": cam.ip}
+    return out_dir, CONTAINER_OCR_POOL.submit(_run_container_ocr_safe, out_dir, meta, frames)
+
+
+def request_group_container_ocr(group_name, session, frames):
+    """착지(정차) OCR(ocr_on "LANDED"): 이벤트 없이 묶음 세션마다 한 번 읽습니다(관제로 보내지 않음).
+    결과는 events/cone_group/<그룹>/container_ocr/LANDED/<세션 id>/container_ocr.json. 반환은 request_container_ocr와 같습니다."""
+    if not SYS_CFG["container_ocr"]["enabled"] or not frames:
+        return None, None
+    sid = f"{now_kst().strftime('%Y%m%dT%H%M%S')}_{safe_id_part(group_name)}_s{session}"
+    out_dir = os.path.join(EVENT_ROOT_DIR, "events", "cone_group", safe_id_part(group_name), "container_ocr", "LANDED", sid)
+    meta = {"event_id": sid, "event_name": "LANDED", "cam_id": "-", "ip": str(group_name), "session": session}
+    return out_dir, CONTAINER_OCR_POOL.submit(_run_container_ocr_safe, out_dir, meta, frames)
+
+
+def _run_container_ocr_safe(out_dir, meta, frames):
+    try:
+        return run_container_ocr(out_dir, meta, frames)
+    except Exception as e:
+        logger.error(f"[CONTAINER_OCR] 처리 실패 event_id={meta.get('event_id')} | {e}\n{traceback.format_exc()}")
+        return None
+
+
+def container_ocr_api_fields(ocr_future, wait_sec):
+    """콘 NG 사진의 detectedObjects(JSON)에 더할 컨테이너 번호. API는 바꾸지 않고 이 JSON에만 넣습니다(관제 요청).
+    containerNo: 번호(못 읽으면 ""), containerSizeType: 크기·형식 코드(예: 45G1),
+    ocrStatus: 확정 / 불확실 / 인식 실패(finalize_container_number), 시간초과(wait_sec 안에 못 읽음), 처리 실패."""
+    try:
+        result = ocr_future.result(timeout=max(0.0, float(wait_sec)))
+    except concurrent.futures.TimeoutError:
+        return {"containerNo": "", "containerSizeType": "", "ocrStatus": "시간초과"}
+    except Exception:
+        result = None
+    final = (result or {}).get("final")
+    if not final:
+        return {"containerNo": "", "containerSizeType": "", "ocrStatus": "처리 실패"}
+    return {"containerNo": str(final.get("number") or ""), "containerSizeType": str(final.get("size_type") or ""),
+            "ocrStatus": str(final.get("status") or "")}
+
+
+def run_container_ocr(out_dir, meta, frames):
+    cfg = SYS_CFG["container_ocr"]
+    reader = get_container_ocr_reader()
+    if reader is None:
+        return None
+    started = time.monotonic()
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for i, f in enumerate(frames):
+        name = f"crop_{i:02d}_{f['cam']}.jpg".replace(":", "_")
+        cv2.imwrite(str(out_dir / name), f["crop"], [cv2.IMWRITE_JPEG_QUALITY, 95])
+        r = reader.read_image(f["crop"])
+        r.update({"file": name, "cam": f["cam"], "t": f["t"], "container_box": f["box"], "crop_offset": f["offset"]})
+        rows.append(r)
+    final = finalize_container_number(rows, int(cfg["min_votes"]))
+    # 번호를 읽은 카메라(증거): 대표 번호를 읽은 크롭이 가장 많은 카메라와 그중 확률이 가장 높은 크롭
+    hits = [r for r in rows if final["number"] and final["number"] in r["numbers"]]
+    by_cam = Counter(r["cam"] for r in hits).most_common()
+    final["ocr_cam"] = by_cam[0][0] if by_cam else ""
+    best = max((r for r in hits if r["cam"] == final["ocr_cam"]),
+               key=lambda r: float((r.get("number_conf") or {}).get(final["number"], 0.0)), default=None)
+    final["ocr_file"] = best["file"] if best else ""
+    result = dict(meta, created_at=now_kst().isoformat(), final=final, frames=rows,
+                  models={"det_model": os.path.basename(reader.det.engine_path), "ocr_model": reader.ocr_name},
+                  elapsed_sec=round(time.monotonic() - started, 3))
+    tmp = out_dir / ".container_ocr.tmp"
+    tmp.write_text(json.dumps(to_json_safe(result), ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(out_dir / "container_ocr.json")
+
+    # 이벤트 단위 누적표 (엑셀에서 바로 열도록 UTF-8 BOM)
+    csv_path = Path(LOG_DIR) / str(cfg["result_csv"])
+    new_file = not csv_path.exists()
+    with open(csv_path, "a", encoding="utf-8-sig" if new_file else "utf-8", newline="") as f:
+        writer = csv.writer(f)
+        if new_file:
+            writer.writerow(["created_at", "event_id", "event_name", "cam_id", "ip", "number", "status", "votes",
+                             "size_type", "size_type_extension", "frames", "elapsed_sec", "dir"])
+        writer.writerow([result["created_at"], meta["event_id"], meta["event_name"], meta["cam_id"], meta["ip"],
+                         final["number"], final["status"], " ".join(f"{n}:{c}" for n, c in final["votes"]),
+                         final["size_type"], final["size_type_extension"], len(rows), result["elapsed_sec"], str(out_dir)])
+    logger.info(f"[CONTAINER_OCR] event_id={meta['event_id']} 번호='{final['number']}'({final['status']}, "
+                f"표 {final['votes'][:3]}) 크기·형식='{final['size_type']}' 읽은 카메라={final['ocr_cam'] or '-'} frames={len(rows)} "
+                f"elapsed={result['elapsed_sec']}s dir={out_dir}")
+    return result
+
+
+# ============================================================================
+# § [7/20] receiver_io — 관제·현장 출력  (나중 파일: port_cctv/receiver_io.py)
+# § 담은 것: 관제 주소·전송 여부·끄는 시간, 관제 전송 대기열(SQLite), 현장 스피커(SIP), CPS 캐빈 알람, 관제 파일 전송
+# § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer, plc, container_ocr)만
+# ============================================================================
 def receiver_url(config_key):
     suffixes = {"event_api": "/img", "video_api": "/video", "roi_snapshot": "/roi/img", "health_check": "/health"}
     base = str(SYS_CFG["receiver"]["base_url"] or "").strip().rstrip("/")
@@ -1285,6 +2249,7 @@ def receiver_event_send_allowed(cctv_id, event_name):
 # 늦으면 자정을 넘깁니다(17:30~다음 날 08:00). 보내는 시각이 아니라 이벤트 시각(KST)으로 봅니다. 이 값이 없는 이벤트는
 # 항상 보냅니다. 마법사는 RECEIVER_OFF_HOURS_DEFAULT에 있는 이벤트를 고른 카메라에 그 기본값을 적습니다(지금은 없음).
 RECEIVER_OFF_HOURS_DEFAULT = {}
+
 # {str(cctv_id): {이벤트 이름: (시작 분, 끝 분)}} — Camera가 설정을 읽을 때마다 채웁니다.
 RECEIVER_OFF_HOURS_BY_CAM = {}
 
@@ -1346,42 +2311,61 @@ def receiver_event_off_hours(cctv_id, event_name, when):
 # 스피커(Inter-M IP-1015HS)에는 계정·교환기 없이 SIP 전화를 직접 걸어(sip:<주소>) 음성을 G.711(PCMU) RTP로 보냅니다.
 # 스피커 SIP 계정을 가려야 하면 ip_speaker를 "97@172.16.45.97"처럼 적습니다.
 SITE_SOUND_NONE = "none"
+
 SITE_SOUND_DIR = os.path.join(PROJECT_ROOT, "sounds")   # 경고 음성 파일 폴더(깃에 같이 올라감)
+
 SITE_SOUND_MAX_SEC = 60.0     # 방송 한 번(반복 포함)의 최대 길이(초). 더 길면 여기서 끊습니다.
+
 SITE_SOUND_REPEAT = 3         # 방송 한 번에 음성을 이만큼 이어서 틉니다(12/01 사용자: 모든 알람 3번씩). 전화는 한 통.
+
                               # 관제가 이벤트별 soundNum을 주면 그 값을 씁니다(site_sound_repeat, 12/10). 0이면 방송 안 함(12/11). 이 값은 받기 전 기본값
 SITE_SOUND_BY_CAM = {}        # {str(cctv_id): (스피커 주소, 음성 파일)} — Camera가 설정을 읽을 때마다 채웁니다(방송 안 하면 None).
+
 SITE_SOUND_BUSY = {}          # {스피커 주소: 지금 트는 음성 파일(첫 방송을 고르는 중이면 None)} — 방송 중인 스피커
+
 # 스피커 대기열(12/01 사용자: 같이 나면 콘 3번 → PPE 3번). 방송 중에 난 이벤트는 버리지 않고 여기 두었다가 앞 방송이 끝나면
 # 냅니다. {스피커 주소: [(우선순위, 들어온 시각, 음성, tag, record)]}. 우선순위 0(콘·그 밖)을 1(PPE)보다 먼저, 같으면 먼저 온 것.
 # 같은 음성이 이미 나가는 중이거나 대기 중이면 한 번만 냅니다(안전모·조끼가 같이 나도 PPE 음성 한 번).
 SITE_SOUND_PENDING = {}
+
 SITE_SOUND_LOW_PRIORITY = (NO_HELMET_EVENT, NO_VEST_EVENT)
+
 SITE_SOUND_GATHER_SEC = 0.5     # 첫 방송이 PPE뿐이면 이만큼 기다려, 같이 난 콘이 있으면 콘부터 냅니다
+
 SITE_SOUND_MAX_WAIT_SEC = 60.0  # 앞 방송을 이보다 오래 기다린 방송은 늦은 알람이라 내지 않습니다
+
 # 스피커가 다른 단말 방송 중(SIP 486 Busy, 4호기 248은 언더·탑이 같이 씀)이면 버리지 않고 대기열 맨 앞에 두었다가 이만큼 쉬고
 # 다시 겁니다(SITE_SOUND_MAX_WAIT_SEC까지, 12/09 사용자 "겹칠때면 큐에 잡아서 순차재생"). 한 방송은 약 12초입니다.
 SITE_SOUND_BUSY_RETRY_SEC = 2.0
+
 SITE_SOUND_LOCK = threading.Lock()
+
 SITE_SOUND_ACTIVE = {}          # {스피커 주소: 통화 끊기(BYE) 함수} — 지금 통화 중인 방송. 앱을 끌 때 끊습니다(graceful_shutdown)
+
 # SIP 세션 타이머(RFC 4028, 12/09): 앱이 BYE 없이 죽어도 스피커가 갱신 없는 통화를 만료 약 30초 전에 스스로 끊습니다.
 # 120초면 약 88초에 끊겨 최대 방송 길이(SITE_SOUND_MAX_SEC 60초)보다 깁니다. 12/09 현장 SPA-H200 여섯 대(218·219·238·239·
 # 248·249)가 모두 받았고, 90초로 걸면 BYE 없이 둔 통화를 60초에 끊었습니다(2호기 228·229는 단말이 안 닿아 못 봄).
 SITE_SOUND_SESSION_EXPIRES = 120
+
 SITE_SOUND_CALLS_TABLE = ("CREATE TABLE IF NOT EXISTS site_sound_calls (call_id TEXT PRIMARY KEY, speaker TEXT, pid INTEGER, "
                           "from_h TEXT, to_h TEXT, dialog_uri TEXT, started REAL)")
+
 # 판정 순간에 방송하는 이벤트. 안전모·조끼 미착용은 육측 스피커로 안내합니다(12/01).
 SITE_SOUND_DETECT_EVENTS = (CONE_NG_EVENT, SEASIDE_PERSON_EVENT, YT_HEAD_CRUSH_EVENT, YT_ZONE_PERSON_EVENT, NO_HELMET_EVENT,
                             NO_VEST_EVENT,
                             EARLY_DEPART_EVENT)
+
 # 이벤트별 음성(12/01): 한 카메라에 콘 NG와 작업중 트럭출발을 같이 켜면 음성을 나눠야 해서, 카메라 설정 sound_by_event
 # {"이벤트": "음성 파일"}에 적은 이벤트는 그 음성을 냅니다(적지 않은 이벤트는 sound). {str(cctv_id): {이벤트: 절대 경로}}
 SITE_SOUND_EVENT_BY_CAM = {}
+
 SIP_COMPACT_HEADERS = {"v": "via", "f": "from", "t": "to", "i": "call-id", "m": "contact", "l": "content-length",
                        "c": "content-type"}
+
 # GUI 표출(11/30): 스피커(육측·해측 SIP)와 캐빈실(CPS) 알람의 마지막 상태. 요청 → 성공 응답(또는 실패)까지 바뀝니다.
 # {("sip", 스피커 주소) 또는 ("cps", 이벤트 이름): (글자, "wait"·"ok"·"fail", time.monotonic())}. 글꼴이 한글을 못 그려 영어로 씁니다.
 SPEAKER_HUD = {}
+
 SPEAKER_HUD_SEC = 10.0   # 마지막 상태를 화면에 두는 시간(초)
 
 
@@ -2028,6 +3012,30 @@ def send_event_image_to_receiver(image_path, event_name, crane_id, cctv_id, bbox
         extra["imageHeight"] = int(img_height)
     return _send_receiver_file(image_path, "image", "event_api", meta, extra)
 
+def submit_event_send(fn, *args):
+    """관제 전송을 EVENT_SEND_POOL에 예약합니다. 관제가 오래 막혀 EVENT_SEND_MAX_PENDING건 넘게 밀리면 보내지 않고
+    경고만 남깁니다(사진·영상 파일은 단말에 저장되어 있음)."""
+    if EVENT_SEND_POOL._work_queue.qsize() > EVENT_SEND_MAX_PENDING:
+        logger.warning(f"[SEND] 관제 전송이 {EVENT_SEND_MAX_PENDING}건 넘게 밀려 이번 전송을 건너뜁니다: {getattr(fn, '__name__', fn)}")
+        return None
+    return EVENT_SEND_POOL.submit(fn, *args)
+
+
+# ============================================================================
+# § [8/20] media — 사진·영상 저장  (나중 파일: port_cctv/media.py)
+# § 담은 것: H.264 변환, 보정(rectify), 이벤트 사진 저장·전송 예약, 이벤트 녹화기(VideoRecorder)
+# § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer, plc, container_ocr, receiver_io)만
+# ============================================================================
+def shrink_to_receiver_width(img):
+    """관제로 보낼 사진 가로가 receiver.image_max_width(기본 640)보다 크면(YT 1280×720) 비율대로 줄인 사진과 배율을,
+    아니면 (그 사진, 1.0)을 돌려줍니다. 0이면 줄이지 않습니다."""
+    max_w = int((SYS_CFG.get("receiver") or {}).get("image_max_width") or 0)
+    h, w = img.shape[:2]
+    if not max_w or w <= max_w:
+        return img, 1.0
+    s = max_w / float(w)
+    return cv2.resize(img, (max_w, max(1, int(round(h * s)))), interpolation=cv2.INTER_AREA), s
+
 
 # 이벤트 영상 동시 변환 수(video_record.max_parallel). 카메라 여러 대가 같은 순간 이벤트를 내도
 # 변환이 한꺼번에 몰려 판정·추론과 CPU를 다투지 않게 줄을 세웁니다.
@@ -2154,14 +3162,6 @@ def _write_image_file(path, image, label="image", event_id="-"):
         logger.error(f"[EVIDENCE SAVE FAIL] event_id={event_id or '-'} label={label} path={path} | {e}")
         return False
 
-def submit_event_send(fn, *args):
-    """관제 전송을 EVENT_SEND_POOL에 예약합니다. 관제가 오래 막혀 EVENT_SEND_MAX_PENDING건 넘게 밀리면 보내지 않고
-    경고만 남깁니다(사진·영상 파일은 단말에 저장되어 있음)."""
-    if EVENT_SEND_POOL._work_queue.qsize() > EVENT_SEND_MAX_PENDING:
-        logger.warning(f"[SEND] 관제 전송이 {EVENT_SEND_MAX_PENDING}건 넘게 밀려 이번 전송을 건너뜁니다: {getattr(fn, '__name__', fn)}")
-        return None
-    return EVENT_SEND_POOL.submit(fn, *args)
-
 
 def _save_and_send_task(img, img_path, api_img, api_img_path, api_params, api_base=None):
     """사진 저장 일꾼(IMAGE_SAVER_POOL): 사진 두 장을 파일로 쓰고, 관제 전송은 파일 경로만 넘겨 EVENT_SEND_POOL에 맡깁니다
@@ -2254,16 +3254,6 @@ def _send_event_image_task(api_img_path, api_params):
         )
     except Exception as e:
         logger.error(f"[Task 내부 API 호출 에러] {e}")
-
-def _write_jsonl_records(path, records):
-    """기록을 JSONL(한 줄에 기록 하나) 파일 끝에 덧붙입니다."""
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, 'a', encoding='utf-8') as f:
-            for record in records:
-                f.write(json.dumps(to_json_safe(record), ensure_ascii=False) + "\n")
-    except Exception as e:
-        logger.error(f"[InferLog] JSONL write failed: {path} | {e}")
 
 def save_event_image_with_mark(frame, ip, event_type, bbox, tid, crane_id, cctv_id, objects_meta, event_id, event_ts,
                                api_event_type, ocr_future=None, rectify=None, api_overlay=None):
@@ -2360,358 +3350,6 @@ def save_event_image_with_mark(frame, ip, event_type, bbox, tid, crane_id, cctv_
     except Exception as e:
         logger.error(f"[EventLogic Error] 이미지 마킹 중 예외 발생: {e}")
         return None
-
-# ==========================================
-# [6] DeepX NPU 모델 추론
-# ==========================================
-class YoLoDeepX:
-    # 클래스별 점수 기준 {클래스 번호: 기준}(apply_class_confidences). 적지 않은 클래스는 버립니다.
-    # None(기준을 붙이지 않은 모델)이면 infer의 conf_override 하나를 모든 클래스에 씁니다.
-    class_conf = None
-
-    def __init__(self, engine_path, output_format="yolo", pool_size=1,
-                 use_ort=None, match_input_shape=False, max_det=None):
-        if not HAS_DX_ENGINE:
-            raise RuntimeError("dx_engine is not installed; YoLoDeepX can only run on a DeepX/NPU runtime.")
-
-        self.engine_path = engine_path
-        self.output_format = self._output_format(output_format)
-        self.pool_size = max(1, int(pool_size or 1))
-        self.engine_pool = queue.Queue(maxsize=self.pool_size)
-        self.engines_ref = []
-        self.match_input_shape = match_input_shape
-        self.max_det = max_det
-
-        try:
-            io = InferenceOption()
-            if use_ort is not None:
-                io.use_ort = bool(use_ort)
-            for _ in range(self.pool_size):
-                engine = InferenceEngine(self.engine_path, io)
-                self.engine_pool.put(engine)
-                self.engines_ref.append(engine)
-
-            self._load_input_shape(self.engines_ref[0])
-            logger.info(
-                f"[DeepX] 모델 로드 성공: {os.path.basename(self.engine_path)} "
-                f"(output={self.output_format}, pool={self.pool_size}, "
-                f"input={self.input_width}x{self.input_height})"
-            )
-        except Exception as e:
-            logger.error(f"[DeepX Load Fail] 엔진 초기화 실패 ({engine_path}): {e}")
-            raise e
-
-    def __del__(self):
-        self.release()
-
-    def release(self):
-        while hasattr(self, "engine_pool") and not self.engine_pool.empty():
-            try:
-                self.engine_pool.get_nowait()
-            except Exception:
-                break
-        for engine in getattr(self, "engines_ref", []):
-            try:
-                dispose = getattr(engine, "dispose", None)
-                if callable(dispose):
-                    dispose()
-            except Exception:
-                pass
-        self.engines_ref = []
-
-    @staticmethod
-    def _output_format(output_format):
-        """설정의 출력 형식: "ppu"(장치가 거른 상자 목록) 또는 "yolo"(raw YOLO, 앞 4칸 = 중심 x·y·폭·높이)."""
-        fmt = str(output_format or "").strip().lower()
-        if fmt not in ("ppu", "yolo"):
-            raise ValueError(f"모델 출력 형식은 ppu 또는 yolo여야 합니다: {output_format!r}")
-        return fmt
-
-    def prepare(self, img):
-        """추론 입력 준비: letter_box(비율 유지, 회색 114 여백) → BGR→RGB 텐서. (텐서, 배율, 여백, 원래 크기)를 돌려줍니다."""
-        npu_input, scale, offset = self.letter_box(img)
-        return self._prepare_input_tensor(npu_input), scale, offset, img.shape[:2]
-
-    def infer(self, img, conf_override=None, prepared=None):
-        """prepared(같은 그림을 같은 입력 모양으로 준비한 결과)를 주면 그림 준비를 건너뜁니다."""
-        if prepared is None:
-            if img is None:
-                return np.empty((0,6))
-            prepared = self.prepare(img)
-        input_tensor, scale, offset, (h_orig, w_orig) = prepared
-        engine = self.engine_pool.get()
-
-        try:
-            # 클래스별 기준(model_confidences)이 있으면 그중 가장 낮은 값까지 받은 뒤 클래스마다 거르고, 적지 않은 클래스는
-            # 버립니다. NMS는 클래스마다 따로라, 낮은 점수 상자가 늘어도 다른 클래스·더 높은 점수 상자는 그대로입니다.
-            class_conf = self.class_conf
-            if class_conf is not None and not class_conf:
-                return np.empty((0, 6))
-            run_thres = (min(class_conf.values()) if class_conf
-                         else conf_override if conf_override is not None else 0.40)
-            output_tensor = engine.run([input_tensor])
-
-            if self.output_format == "ppu":
-                raw_dets = self.postprocess_ppu(output_tensor, conf_thres=run_thres)
-            else:
-                raw_dets = self.postprocess(output_tensor, conf_thres=run_thres)
-
-            if not raw_dets:
-                return np.empty((0,6))
-
-            res = []
-            dw, dh = offset
-
-            for box, score, cls_id in raw_dets:
-                if class_conf and float(score) < class_conf.get(int(cls_id), float("inf")):
-                    continue
-                x1 = np.clip((box[0] - dw) / scale, 0, w_orig)
-                y1 = np.clip((box[1] - dh) / scale, 0, h_orig)
-                x2 = np.clip((box[2] - dw) / scale, 0, w_orig)
-                y2 = np.clip((box[3] - dh) / scale, 0, h_orig)
-                res.append([x1, y1, x2, y2, score, cls_id])
-
-            # 클래스별 기준으로 다 걸러져도 (0, 6) 모양으로 돌려줍니다.
-            return np.array(res, dtype=float).reshape(-1, 6)
-        except Exception as e:
-            logger.error(f"NPU Inference Error: {e}")
-            return np.empty((0,6))
-        finally:
-            self.engine_pool.put(engine)
-
-    def raw_yolo_num_classes(self):
-        """raw YOLO 출력([1, 4+클래스 수, 후보 수])의 클래스 수입니다. topdown·콘 모델이 맞는 모델인지 볼 때 씁니다
-        (check_topdown_class_count, ConeObserver). 회색 빈 그림 한 장을 넣어 실제 출력 모양으로 셉니다.
-        raw YOLO가 아니거나 셀 수 없으면 None."""
-        if self.output_format != "yolo" or not self.engines_ref:
-            return None
-        engine = self.engine_pool.get()
-        try:
-            blank = np.full((self.input_height, self.input_width, 3), 114, dtype=np.uint8)
-            outputs = engine.run([self._prepare_input_tensor(blank)])
-            counts = [count for count in (self._raw_yolo_class_count(np.shape(o)) for o in outputs) if count]
-        except Exception as e:
-            logger.warning(f"[DeepX] 클래스 수 확인 실패({os.path.basename(self.engine_path)}): {e}")
-            return None
-        finally:
-            self.engine_pool.put(engine)
-        return counts[0] if counts else None
-
-    @staticmethod
-    def _raw_yolo_class_count(shape):
-        dims = [int(x) for x in shape if int(x) > 1]
-        if len(dims) == 2 and max(dims) >= 1000 and min(dims) > 4:
-            return min(dims) - 4
-        return None
-
-    def _load_input_shape(self, engine):
-        """입력 크기를 읽습니다. 모델은 모두 NHWC [1, 높이, 폭, 3] 입력입니다."""
-        shape = [int(v) for v in engine.get_input_tensors_info()[0]["shape"]]
-        if len(shape) != 4 or shape[-1] != 3:
-            raise ValueError(f"NHWC [1, 높이, 폭, 3] 입력 모델이 아닙니다: {shape}")
-        self.input_height, self.input_width = shape[1], shape[2]
-        # 1280x736은 1280x720 그림을 줄이지 않고 위아래 8px만 채워 넣는 변환본입니다(9클래스 topdown).
-        if self.match_input_shape and shape not in ([1, 1280, 1280, 3], [1, 736, 1280, 3]):
-            raise ValueError(f"topdown 모델은 [1,1280,1280,3] 또는 [1,736,1280,3] NHWC 입력이 필요합니다: {shape}")
-
-    def letter_box(self, img, new_shape=None):
-        if new_shape is None:
-            new_shape = (self.input_height, self.input_width)
-        h, w = img.shape[:2]
-        scale = min(new_shape[0]/h, new_shape[1]/w)
-        if self.match_input_shape:
-            # topdown 모델의 학습/변환 입력과 같은 반올림·중앙 여백입니다.
-            nw, nh = int(round(w * scale)), int(round(h * scale))
-        else:
-            nw, nh = int(w*scale), int(h*scale)
-
-        # 크기가 이미 맞으면(1280x720 그림 → 가로 1280 모델) 크기 바꾸기를 건너뜁니다.
-        resized = img if (nw, nh) == (w, h) else cv2.resize(img, (nw, nh))
-        canvas = np.full((new_shape[0], new_shape[1], 3), 114, dtype=np.uint8)
-
-        dw, dh = (new_shape[1] - nw) // 2, (new_shape[0] - nh) // 2
-        canvas[dh:dh+nh, dw:dw+nw] = resized
-
-        return canvas, scale, (dw, dh)
-
-    def _prepare_input_tensor(self, npu_input):
-        input_tensor = cv2.cvtColor(npu_input, cv2.COLOR_BGR2RGB)
-        # PPU 모델과 topdown은 SDK가 알려 준 입력 모양 [1, 높이, 폭, 3]에 맞춰 배치 차원을 붙입니다.
-        # 그 밖의 raw YOLO 모델(번호판·side·cone)은 HWC 그대로 넣습니다.
-        if self.output_format == "ppu" or self.match_input_shape:
-            input_tensor = input_tensor[np.newaxis]
-        return np.ascontiguousarray(input_tensor, dtype=np.uint8)
-
-    def postprocess(self, output_tensor, conf_thres=0.40, iou_thres=0.45):
-        try:
-            pred = np.array(output_tensor[0])
-
-            # YOLOv8 배열 형태 보정
-            if pred.ndim == 3 and pred.shape[1] < pred.shape[2]:
-                pred = pred.transpose((0, 2, 1))
-            if pred.ndim == 3:
-                pred = pred[0]
-
-            class_scores = pred[:, 4:]
-            if class_scores.shape[1] == 1:
-                # Single-class YOLO heads expose one score column after xywh.
-                scores = class_scores[:, 0]
-                class_ids = np.zeros(scores.shape, dtype=np.int32)
-            else:
-                scores = np.max(class_scores, axis=1)
-                class_ids = np.argmax(class_scores, axis=1)
-
-            # Confidence 필터링
-            mask = scores > conf_thres
-            pred = pred[mask]
-            scores = scores[mask]
-            class_ids = class_ids[mask]
-
-            if len(pred) == 0:
-                return []
-
-            # NMSBoxes 포맷 맞춤 (x_min, y_min, width, height)
-            boxes_xywh = pred[:, :4].copy()
-            boxes_xywh[:, 0] = boxes_xywh[:, 0] - boxes_xywh[:, 2] / 2  # 중심 X -> 최소 X
-            boxes_xywh[:, 1] = boxes_xywh[:, 1] - boxes_xywh[:, 3] / 2  # 중심 Y -> 최소 Y
-
-            # Class-Aware NMS
-            max_wh = 7680
-            class_offset = class_ids * max_wh
-            boxes_shifted = boxes_xywh.copy()
-            boxes_shifted[:, 0] += class_offset
-            boxes_shifted[:, 1] += class_offset
-
-            indices = cv2.dnn.NMSBoxes(boxes_shifted.tolist(), scores.tolist(), conf_thres, iou_thres)
-
-            results = []
-            if len(indices) > 0:
-                for i in indices.flatten()[:self.max_det]:
-                    x_min, y_min, w, h = boxes_xywh[i]
-                    results.append([[x_min, y_min, x_min + w, y_min + h], scores[i], class_ids[i]])
-
-            return results
-        except Exception as e:
-            logger.error(f"NPU Postprocess Error ({os.path.basename(self.engine_path)}): {e}")
-            return []
-
-    def postprocess_ppu(self, output_tensor, conf_thres=0.40, iou_thres=0.45):
-        try:
-            raw_data = output_tensor[0]
-            if isinstance(raw_data, bytes):
-                flat = np.frombuffer(raw_data, dtype=np.uint8).copy()
-            else:
-                flat = np.ascontiguousarray(raw_data).view(np.uint8).ravel().copy()
-
-            if len(flat) == 0:
-                return []
-
-            stride = 32
-            if len(flat) % stride != 0:
-                logger.error(f"[DeepX PPU] 출력 버퍼 길이({len(flat)})가 {stride}의 배수가 아닙니다.")
-                return []
-
-            flat_stride = flat.reshape(len(flat) // stride, stride)
-            boxes_raw = np.ascontiguousarray(flat_stride[:, :16]).view(np.float32).reshape(-1, 4)
-            scores = np.ascontiguousarray(flat_stride[:, 20:24]).view(np.float32).flatten()
-            labels = np.ascontiguousarray(flat_stride[:, 24:28]).view(np.uint32).flatten()
-
-            mask = scores >= conf_thres
-            if not np.any(mask):
-                return []
-
-            boxes_raw = boxes_raw[mask]
-            scores = scores[mask]
-            labels = labels[mask]
-
-            cx = boxes_raw[:, 0]
-            cy = boxes_raw[:, 1]
-            bw = boxes_raw[:, 2]
-            bh = boxes_raw[:, 3]
-
-            x1 = cx - bw * 0.5
-            y1 = cy - bh * 0.5
-            x2 = cx + bw * 0.5
-            y2 = cy + bh * 0.5
-
-            max_wh = 7680
-            class_offset = labels.astype(np.float32) * max_wh
-            boxes_shifted = np.column_stack([x1 + class_offset, y1 + class_offset, bw, bh])
-
-            indices = cv2.dnn.NMSBoxes(boxes_shifted.tolist(), scores.tolist(), conf_thres, iou_thres)
-            if indices is None or len(indices) == 0:
-                return []
-
-            results = []
-            for i in np.array(indices).reshape(-1):
-                results.append([[x1[i], y1[i], x2[i], y2[i]], scores[i], labels[i]])
-
-            return results
-        except Exception as e:
-            logger.error(f"NPU PPU Postprocess Error ({os.path.basename(self.engine_path)}): {e}")
-            return []
-
-# ==========================================
-# [7] 객체 트래커 및 영상 녹화기
-# ==========================================
-class SimpleTracker:
-    def __init__(self, max_lost=30, history_len=60): # 15FPS 기준 약 4초 분량의 궤적 저장
-        self.next_id = 1
-        self.tracks = {}
-        self.max_lost = max_lost
-        self.history_len = history_len
-
-    def update(self, detections):
-        used_dets = set()
-
-        for tid, trk in self.tracks.items():
-            best_iou = 0
-            best_idx = -1
-
-            for i, det in enumerate(detections):
-                if i in used_dets:
-                    continue
-                if int(det[5]) != trk['cls']:
-                    continue
-
-                iou = calculate_iou(trk['bbox'], det[:4])
-                if iou > best_iou:
-                    best_iou = iou
-                    best_idx = i
-
-            if best_iou > 0.2:
-                # 중심점 좌표 계산 및 히스토리에 누적
-                cx = int((detections[best_idx][0] + detections[best_idx][2]) / 2)
-                cy = int((detections[best_idx][1] + detections[best_idx][3]) / 2)
-
-                self.tracks[tid].update({
-                    'bbox': detections[best_idx][:4],
-                    'lost': 0,
-                    'conf': detections[best_idx][4]
-                })
-                self.tracks[tid]['history'].append((cx, cy))
-                used_dets.add(best_idx)
-            else:
-                self.tracks[tid]['lost'] += 1
-
-        self.tracks = {tid: t for tid, t in self.tracks.items() if t['lost'] <= self.max_lost}
-
-        res_tracks = []
-        for i, det in enumerate(detections):
-            if i not in used_dets:
-                cx = int((det[0] + det[2]) / 2)
-                cy = int((det[1] + det[3]) / 2)
-                self.tracks[self.next_id] = {
-                    'bbox': det[:4], 'lost': 0, 'cls': int(det[5]), 'conf': det[4],
-                    'history': deque([(cx, cy)], maxlen=self.history_len) # 신규 객체 궤적 초기화
-                }
-                self.next_id += 1
-
-        for tid, trk in self.tracks.items():
-            if trk['lost'] == 0:
-                res_tracks.append([*trk['bbox'], tid, trk['conf'], trk['cls']])
-
-        return np.array(res_tracks)
 
 
 def record_frame_from_display(display_fr, size):
@@ -2982,9 +3620,736 @@ class VideoRecorder:
             item = None
 
 
-# ==========================================
-# [8] 이벤트 감지
-# ==========================================
+# ============================================================================
+# § [9/20] reader — 영상 수신  (나중 파일: port_cctv/reader.py)
+# § 담은 것: RTSP 수신기(FrameReader: GStreamer·ffmpeg VAAPI·OpenCV), 처리 속도 맞추기(FramePacer)
+# § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer, plc, container_ocr, receiver_io, media)만
+# ============================================================================
+class FrameReader:
+    """모든 카메라 공통 영상 수신기. 이벤트가 stream_reader를 바꾸지 않으면 이 수신기로 받습니다(BaseEventDetector.stream_spec).
+
+    카메라마다 같은 방식이고, 다른 것은 숫자 두 개(max_fps 초당 장수, source_max_width 그림 가로 상한)뿐입니다.
+    카메라가 자기 이벤트들이 적어 둔 값을 모아 정합니다(Camera._reader_spec).
+    - GStreamer(기본): GPU 디코딩 → GPU 메모리에 있을 때 초당 max_fps장만 남김(버리기만 하고 같은 그림을 복제하지 않음)
+      → GPU에서 크기 조절·NV12 → 남긴 장만 내려받기 → 1장짜리 대기 칸(파이썬이 늦게 읽으면 다 만든 오래된 그림을
+      통째로 버려 디코더·네트워크 수신이 멈추지 않음) → 파이프 → 파이썬(1MB 파이프, 미리 잡아 둔 버퍼에 바로 읽기)
+    - 대체 경로(GStreamer가 안 될 때): FFmpeg VAAPI 파이프 → OpenCV. 대체 경로도 초당 max_fps장만 넘깁니다.
+    - 읽는 쪽: read(include_source)는 (추론용 프레임, fid, 연결 여부[, 원본 프레임]), get_frame_meta(fid)는 받은 시각 등입니다.
+    자기 수신 방식이 있는 이벤트는 이 클래스를 물려받은 수신기를 씁니다(지금은 없음)."""
+    # OpenCV 대체 경로에서 프레임 PTS(CAP_PROP_POS_MSEC)도 기록할지. 물려받은 수신기가 켜는 자리입니다.
+    _OPENCV_PTS = False
+
+    def __init__(self, url, ip, max_fps=None, source_max_width=720, inference_size=None, start=True):
+        self.url = apply_camera_password(sanitize_camera_url(url))
+        self.ip = ip
+        # 초당 받는 장수 상한(None = 전부)과 디코더 출력(원본 프레임) 가로 상한. Camera._reader_spec이 정합니다.
+        self.max_fps = max_fps
+        self.source_max_width = source_max_width
+        # 추론용 프레임 크기 상한 (w, h). None이면 원본 프레임을 그대로 추론에 씁니다.
+        self.inference_size = inference_size
+        # 추론용 프레임 축소 보간. 콘 전용 카메라는 이 프레임을 얼굴·녹화·화면에만 써서 Camera가 INTER_LINEAR로 바꿉니다.
+        self.inference_interp = cv2.INTER_AREA
+        self.frame = None
+        self.source_frame = None
+        self.source_shape = None
+        self.fid = 0
+        # 최신 프레임 1개만 들고, 받은 시각 같은 정보는 fid별 메타로 따로 둡니다.
+        self.frame_meta = None
+        self._frame_meta_history = deque(maxlen=256)
+        self._seq = 0
+        self._last_read_seq = 0
+        self.running = True
+        self.connected = False
+        self.last_t = time.time()
+        self.lock = threading.Lock()
+        self.decode_cfg = SYS_CFG["video_decode"]
+        self._decode_mode = "init"
+        self._decode_restarts = 0
+        self._pipeline_started_mono = time.monotonic()
+        # GStreamer에서 첫 프레임을 연속으로 못 받으면 그 시각까지 GStreamer를 건너뜁니다(_run_gstreamer_pipe).
+        self._gst_skip_until = 0.0
+        self._gst_no_frame_count = 0
+        # 끄는 중(종료 신호로 ffprobe가 끝남) 표시. _stopping이 한 번 읽고 지웁니다.
+        self._probe_stopped_by_signal = False
+        self._stream_warn_startup = 0
+        self._stream_warn_runtime = 0
+        self._stats_window_start = time.monotonic()
+        self._stats_frames = 0
+        self._stats_reads = 0
+        self._stats_dropped = 0
+        self._stats_dropped_total = 0
+
+        if start:
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def _publish_frame(self, fr, source_fr, pts=None, is_key=None):
+        """디코딩된 최신 프레임으로 바꿉니다. 이전 프레임을 아무도 읽지 않았다면 드롭으로 셉니다(read).
+        공통 수신기는 PTS 대신 받은 시각(recv_monotonic)을 남깁니다(_pts_meta)."""
+        recv_mono = time.monotonic()
+        with self.lock:
+            self._seq += 1
+            pts_meta = self._pts_meta(pts, recv_mono)
+            self.fid += 1
+            meta = {
+                "fid": self.fid,
+                "seq": self._seq,
+                "pts": pts_meta["pts"],
+                "pts_smoothed": pts_meta["pts_smoothed"],
+                "frame_interval": pts_meta["frame_interval"],
+                "pts_lag": pts_meta["pts_lag"],
+                "is_key": is_key,
+                "recv_monotonic": recv_mono,
+                "recv_time": time.time(),
+                "ring_dir": pts_meta["ring_dir"],
+            }
+            self.frame = fr
+            self.source_frame = source_fr
+            self.frame_meta = meta
+            self._frame_meta_history.append(meta)
+            self.last_t = time.time()
+            self._stats_frames += 1
+        self._maybe_log_stream_stats()
+
+    def _pts_meta(self, pts, recv_mono):
+        """프레임 메타의 PTS 칸. 공통 수신기는 PTS를 남기지 않습니다."""
+        return {"pts": None, "pts_smoothed": None, "frame_interval": None, "pts_lag": None, "ring_dir": None}
+
+    def _maybe_log_stream_stats(self):
+        now = time.monotonic()
+        elapsed = now - self._stats_window_start
+        if elapsed < max(5.0, float(self.decode_cfg["stats_log_interval_sec"])):
+            return
+        with self.lock:
+            frames, reads, dropped = self._stats_frames, self._stats_reads, self._stats_dropped
+            pending = 1 if self._seq > self._last_read_seq else 0
+            meta = self.frame_meta or {}
+            self._stats_frames = self._stats_reads = self._stats_dropped = 0
+            self._stats_window_start = now
+        interval = meta.get("frame_interval")
+        lag = meta.get("pts_lag")
+        # 값이 있을 때만 붙입니다: PTS(GStreamer 경로는 없음), HEVC 경고(H.264면 늘 0).
+        # reconnects는 처음 연결을 빼고 다시 연결한 횟수입니다(_decode_restarts는 연결할 때마다 셈).
+        extra = ""
+        if interval:
+            extra += f" pts_interval_ms={interval * 1000:.2f}"
+        if lag is not None:
+            extra += f" pts_lag_ms={lag * 1000:.0f}"
+        if self._stream_warn_startup or self._stream_warn_runtime:
+            extra += f" hevc_warn_startup={self._stream_warn_startup} hevc_warn_runtime={self._stream_warn_runtime}"
+        logger.info(
+            "[STREAM STATS] CAM:%s mode=%s decode_fps=%.1f read_fps=%.1f dropped=%d dropped_total=%d "
+            "pending=%d reconnects=%d%s",
+            self.ip, self._decode_mode, frames / elapsed, reads / elapsed, dropped, self._stats_dropped_total,
+            pending, max(0, self._decode_restarts - 1), extra
+        )
+    def get_frame_meta(self, fid):
+        """fid에 해당하는 수신 PTS/드롭 정보를 돌려줍니다. 오래되어 밀려났으면 None입니다."""
+        with self.lock:
+            for meta in reversed(self._frame_meta_history):
+                if meta["fid"] == fid:
+                    return dict(meta)
+        return None
+    def _inference_frame(self, source_fr):
+        """원본 프레임을 모델 입력(inference_size) 안에 비율 유지로 줄인 추론용 프레임. 이미 작거나 크기가 없으면 원본 그대로."""
+        if not self.inference_size:
+            return source_fr
+        h, w = source_fr.shape[:2]
+        in_w, in_h = self.inference_size
+        ratio = min(in_w / float(w), in_h / float(h))
+        if ratio >= 1.0:
+            return source_fr
+        size = (max(1, int(round(w * ratio))), max(1, int(round(h * ratio))))
+        return cv2.resize(source_fr, size, interpolation=self.inference_interp)
+    def read(self, include_source=False):
+        with self.lock:
+            if self._seq > self._last_read_seq:
+                # 읽기 전에 덮어쓴 프레임은 최신 프레임 유지 정책으로 버려진 것입니다.
+                if self._last_read_seq > 0:
+                    skipped = self._seq - self._last_read_seq - 1
+                    self._stats_dropped += skipped
+                    self._stats_dropped_total += skipped
+                self._last_read_seq = self._seq
+                self._stats_reads += 1
+            if include_source:
+                return self.frame, self.fid, self.connected, self.source_frame
+            return self.frame, self.fid, self.connected
+
+    def _mask_pipeline_text(self, text):
+        return re.sub(r"(?i)(rtsp://)([^/@\s]+)@", r"\1***@", str(text))
+
+    def _short_external_output(self, text, limit=800):
+        if isinstance(text, bytes):
+            text = text.decode("utf-8", "replace")
+        text = self._mask_pipeline_text(str(text or "").strip())
+        text = re.sub(r"\s+", " ", text)
+        if len(text) > limit:
+            return text[:limit] + "..."
+        return text
+
+    def _ensure_clean_url(self, context):
+        clean_url = sanitize_camera_url(self.url)
+        if clean_url != self.url:
+            logger.warning(
+                f"[CAM:{self.ip}] {context} sanitized runtime stream URL: "
+                f"{self._mask_pipeline_text(repr(self.url))} -> "
+                f"{self._mask_pipeline_text(repr(clean_url))}"
+            )
+            self.url = clean_url
+        return self.url
+
+    def _drain_binary_log_pipe(self, pipe, line_buffer):
+        try:
+            for raw_line in iter(pipe.readline, b""):
+                line = self._short_external_output(raw_line)
+                if line:
+                    line_buffer.append(line)
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    def _set_decode_pipeline(self, mode):
+        """수신 경로가 (다시) 시작될 때: 경로 이름(통계 로그), 연결 횟수, 시작 시각."""
+        self._decode_mode = mode
+        self._decode_restarts += 1
+        self._pipeline_started_mono = time.monotonic()
+
+    def _open_capture(self):
+        cap = cv2.VideoCapture()
+        cap.open(self.url, cv2.CAP_FFMPEG, [
+            cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_NONE,
+            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
+            cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000,
+        ])
+        if cap.isOpened():
+            self._set_decode_pipeline("opencv_ffmpeg_cpu")
+        return cap
+
+    def _should_use_ffmpeg_vaapi_pipe(self):
+        backend = str(self.decode_cfg["backend"]).strip().lower()
+        if backend in ("opencv", "cv2", "ffmpeg_opencv", "gstreamer", "gst", "gst_vaapi"):
+            return False
+
+        mode = str(self.decode_cfg["hw_acceleration"]).strip().lower()
+        if mode in ("", "none", "off", "cpu", "false", "0"):
+            return False
+
+        if not sys.platform.startswith("linux"):
+            return False
+
+        hw_device = str(self.decode_cfg["hw_device"]).strip()
+        if mode not in ("auto", "vaapi") or not hw_device or not os.path.exists(hw_device):
+            return False
+
+        return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+    def _should_use_gstreamer_pipe(self):
+        backend = str(self.decode_cfg["backend"]).strip().lower()
+        if backend in ("opencv", "cv2", "ffmpeg_opencv", "ffmpeg", "ffmpeg_vaapi", "vaapi"):
+            return False
+
+        # 첫 프레임이 연속으로 안 나오면 5분 동안 GStreamer를 건너뜁니다.
+        if time.time() < self._gst_skip_until:
+            return False
+
+        if backend not in ("auto", "gstreamer", "gst", "gst_vaapi"):
+            return False
+
+        if not sys.platform.startswith("linux"):
+            return False
+
+        gst_launch = shutil.which("gst-launch-1.0")
+        gst_inspect = shutil.which("gst-inspect-1.0")
+        if not gst_launch or not gst_inspect:
+            return False
+
+        return bool(shutil.which("ffprobe"))
+
+    def _probe_stream_info(self):
+        probe_url = self._ensure_clean_url("ffprobe")
+        cmd = ["ffprobe", "-v", "error"]
+        if probe_url.lower().startswith("rtsp://"):
+            cmd.extend(["-rtsp_transport", "tcp", "-allowed_media_types", "video", "-stimeout", "5000000"])
+        cmd.extend([
+            "-select_streams", "v:0",
+            "-show_entries", "stream=width,height,codec_name",
+            "-of", "json",
+            probe_url,
+        ])
+
+        try:
+            result = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=8,
+                text=True
+            )
+            out = (result.stdout or "").strip()
+            err = (result.stderr or "").strip()
+        except Exception as e:
+            if not self.running:
+                return None
+            logger.warning(f"[CAM:{self.ip}] ffprobe stream info failed: {e}")
+            return None
+
+        if result.returncode != 0:
+            if result.returncode in (-signal.SIGINT, -signal.SIGTERM) or not self.running:
+                # 프로그램을 끌 때(Ctrl+C 신호로 ffprobe가 같이 끝남, rc=-2)는 실패가 아니므로 경고하지 않고,
+                # 다른 수신 방법으로 넘어가지 않게 표시합니다(_stopping).
+                self._probe_stopped_by_signal = True
+                logger.debug(f"[CAM:{self.ip}] ffprobe stopped rc={result.returncode}")
+                return None
+            logger.warning(
+                f"[CAM:{self.ip}] ffprobe stream info failed: rc={result.returncode} "
+                f"stderr={self._short_external_output(err)} stdout={self._short_external_output(out)}"
+            )
+            return None
+
+        try:
+            data = json.loads(out)
+            streams = data.get("streams", [])
+            if not streams:
+                raise ValueError("no video stream")
+            stream = streams[0]
+            width, height = int(stream.get("width") or 0), int(stream.get("height") or 0)
+            codec = str(stream.get("codec_name") or "").strip().lower()
+            if width > 0 and height > 0:
+                return width, height, codec
+        except Exception as e:
+            logger.warning(
+                f"[CAM:{self.ip}] ffprobe stream info parse failed: {e} "
+                f"stdout={self._short_external_output(out)} stderr={self._short_external_output(err)}"
+            )
+
+        logger.warning(
+            f"[CAM:{self.ip}] ffprobe returned no usable video info: "
+            f"stdout={self._short_external_output(out)} stderr={self._short_external_output(err)}"
+        )
+        return None
+
+    def _probe_stream_shape(self):
+        info = self._probe_stream_info()
+        if info is None:
+            return None
+        width, height, _ = info
+        return width, height
+
+    def _scaled_output_shape(self, width, height):
+        """디코더 출력(원본 프레임) 크기. 가로 source_max_width(기본 720) 이하로 비율 유지 축소하고 확대는 하지 않습니다.
+        1280x720 출력은 30fps 카메라에서 VAAPI 다운로드가 실시간을 못 따라가 지연이 누적됩니다.
+        콘은 720폭에서 너무 작아 잡히지 않아(최고 0.02, 1920폭 0.77) 콘 카메라만 원본 폭을 씁니다."""
+        max_w = int(self.source_max_width)
+        if width <= max_w:
+            return width, height
+        ratio = max_w / float(width)
+        out_height = max(2, int(round((height * ratio) / 2.0) * 2))
+        return max_w, out_height
+
+    def _ffmpeg_keep_filter(self):
+        """FFmpeg에서 초당 max_fps장만 남기는 select 필터(제한이 없으면 ""). 1/max_fps초 칸마다 첫 프레임 하나만 남겨
+        버리기만 하고 원래 PTS는 그대로 둡니다. 15fps → 10장처럼 나눠떨어지지 않아도 초당 max_fps장이 남습니다."""
+        if not self.max_fps:
+            return ""
+        rate = f"{float(self.max_fps):g}"
+        return f"select=isnan(prev_selected_t)+gt(floor(t*{rate})\\,floor(prev_selected_t*{rate}))"
+
+    def _gst_element_exists(self, element_name):
+        try:
+            subprocess.run(
+                ["gst-inspect-1.0", element_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=True
+            )
+            return True
+        except Exception:
+            return False
+
+    def _first_gst_element(self, candidates):
+        for element_name in candidates:
+            if self._gst_element_exists(element_name):
+                return element_name
+        return None
+
+    def _select_gstreamer_decoder(self, codec):
+        codec = str(codec or "").strip().lower()
+        mode = str(self.decode_cfg["hw_acceleration"]).strip().lower()
+        allow_hw = mode not in ("", "none", "off", "cpu", "false", "0")
+
+        if codec in ("h264", "avc1"):
+            depay, parser = "rtph264depay", "h264parse"
+            # VA 플러그인(vah*)을 먼저 씁니다. 단말기(GStreamer 1.20)에서 vaapih*dec는 첫 프레임을 받지 못해 CPU로 넘어갔습니다.
+            hw_candidates = ["vah264dec", "vaapih264dec"]
+            cpu_candidates = ["avdec_h264", "openh264dec"]
+        elif codec in ("hevc", "h265"):
+            depay, parser = "rtph265depay", "h265parse"
+            hw_candidates = ["vah265dec", "vaapih265dec"]
+            cpu_candidates = ["avdec_h265"]
+        else:
+            return None
+
+        decoder = None
+        decoder_kind = "cpu"
+        if allow_hw:
+            decoder = self._first_gst_element(hw_candidates)
+            decoder_kind = "vaapi" if decoder else "cpu"
+        if decoder is None:
+            decoder = self._first_gst_element(cpu_candidates)
+        if decoder is None:
+            return None
+
+        return depay, parser, decoder, decoder_kind
+
+    def _gstreamer_cmd(self, codec, out_w, out_h):
+        """공통 GStreamer 수신 명령(모든 카메라 같은 순서). 이 코덱을 풀 디코더가 없으면 (None, None)."""
+        decoder_info = self._select_gstreamer_decoder(codec)
+        if decoder_info is None:
+            return None, None
+        depay, parser, decoder, decoder_kind = decoder_info
+        latency_ms = int(self.decode_cfg["gstreamer_latency_ms"] or 50)
+        protocols = str(self.decode_cfg["gstreamer_protocols"] or "tcp").strip().lower()
+
+        cmd = [
+            "gst-launch-1.0", "-q",
+            "rtspsrc", f"location={self.url}", f"protocols={protocols}",
+            f"latency={latency_ms}", "drop-on-latency=true", "tcp-timeout=3000000",
+            "!", depay,
+            "!", parser,
+            "!", decoder
+        ]
+        # 1) 디코딩 직후 초당 max_fps장만 남깁니다. 버린 장은 크기 조절·변환을 하지 않습니다.
+        #    drop-only·max-rate는 GStreamer 1.20에서 프레임 속도 정보가 없는 카메라(Hanwha, framerate 0/1)면
+        #    assertion으로 죽어(4호기 11/27) 고정 속도로 맞춥니다. 카메라가 이보다 느리면 같은 그림을 복제합니다.
+        if self.max_fps:
+            cmd.extend(["!", "videorate", "!", f"video/x-raw,framerate={max(1, int(round(float(self.max_fps))))}/1"])
+        # 2) 크기 조절·NV12(CPU). vah264dec 출력을 vaapipostproc로 줄이면 1.20에서 0장이라(4호기 11/27) 쓰지 않습니다.
+        #    videoconvert는 디코더 출력을 파이썬이 읽기 좋은 촘촘한(Dense) NV12로 폅니다(스트라이드 찌그러짐 방지).
+        cmd.extend([
+            "!", "videoconvert",
+            "!", "videoscale",
+            "!", f"video/x-raw,format=NV12,width={out_w},height={out_h}"
+        ])
+        # 3) 1장짜리 대기 칸: 파이썬이 늦게 읽으면 다 만든 오래된 그림 한 장을 통째로 버립니다. 대기 칸이 없으면
+        #    파이프에 막힌 동안 디코더·네트워크 수신까지 멈추고, 그 사이 패킷이 버려져 그림이 깨집니다.
+        cmd.extend([
+            "!", "queue", "max-size-buffers=1", "max-size-bytes=0", "max-size-time=0", "leaky=downstream",
+            "!", "fdsink", "fd=1", "sync=false"
+        ])
+        return cmd, decoder_kind
+
+    def _grow_pipe(self, pipe):
+        """리눅스 파이프(기본 64KB)를 1MB로 키웁니다. 1920 프레임(약 3MB)을 약 48번이 아니라 3~4번에 읽어,
+        읽을 때마다 파이썬 잠금(GIL)을 놓았다 다시 잡는 횟수를 줄입니다. 키우지 못하면(커널 상한 등) 그대로 둡니다."""
+        if fcntl is None:
+            return
+        try:
+            fcntl.fcntl(pipe.fileno(), getattr(fcntl, "F_SETPIPE_SZ", 1031), 1 << 20)
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+
+    @staticmethod
+    def _read_frame_into(pipe, view):
+        """프레임 한 장(view 크기)을 파이프에서 미리 잡아 둔 버퍼에 바로 채웁니다. 다 채우기 전에 끝나면(EOF) False."""
+        size, got = len(view), 0
+        while got < size:
+            n = pipe.readinto(view[got:])
+            if not n:
+                return False
+            got += n
+        return True
+
+    def _run_gstreamer_pipe(self):
+        info = self._probe_stream_info()
+        if info is None:
+            return False
+
+        in_w, in_h, codec = info
+        out_w, out_h = self._scaled_output_shape(in_w, in_h)
+        self.source_shape = (in_w, in_h)
+
+        # 파이프 전송량 50% 감축 (BGR: 3 bytes -> NV12: 1.5 bytes)
+        frame_size = out_w * out_h * 3 // 2
+        cmd, _ = self._gstreamer_cmd(codec, out_w, out_h)
+        if cmd is None:
+            return False
+
+        proc = None
+        # GStreamer 오류 출력은 파이프가 차서 멈추지 않게 따로 계속 읽어 둡니다(최근 30줄).
+        gst_stderr_lines = deque(maxlen=30)
+        gst_stderr_thread = None
+        first_frame_timer = None
+
+        try:
+            # bufsize=0: 파이썬 버퍼를 거치지 않고 아래에서 미리 잡아 둔 버퍼에 바로 읽습니다(_read_frame_into).
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    bufsize=0)
+            if proc.stderr is not None:
+                gst_stderr_thread = threading.Thread(target=self._drain_binary_log_pipe, args=(proc.stderr, gst_stderr_lines), daemon=True)
+                gst_stderr_thread.start()
+            if proc.stdout is None:
+                return False
+            self._grow_pipe(proc.stdout)
+
+            self.connected = True
+            self._set_decode_pipeline("gstreamer_pipe_nv12")
+            self.last_t = time.time()
+            first_frame_logged = False
+            # 파이프는 떴는데 첫 프레임이 안 나오면 읽기가 계속 멈춰 있으므로,
+            # 10초 안에 첫 프레임이 없으면 프로세스를 끝내고 실패로 돌려줍니다(→ VAAPI/OpenCV 대체).
+            first_frame_seen, no_first_frame = threading.Event(), threading.Event()
+
+            def _no_first_frame(p=proc):
+                if not first_frame_seen.is_set():
+                    no_first_frame.set()
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+            first_frame_timer = threading.Timer(10.0, _no_first_frame)
+            first_frame_timer.daemon = True
+            first_frame_timer.start()
+
+            # 프레임 한 장 크기의 버퍼를 한 번만 잡고 매 프레임 다시 씁니다(BGR 변환 결과는 새 배열이라 덮어써도 됨).
+            buf = bytearray(frame_size)
+            view = memoryview(buf)
+            yuv_img = np.frombuffer(buf, dtype=np.uint8).reshape((out_h * 3 // 2, out_w))
+            while self.running:
+                if time.time() - self.last_t > WATCHDOG_TIMEOUT:
+                    break
+
+                if not self._read_frame_into(proc.stdout, view):
+                    break
+
+                # NV12 → BGR 변환
+                source_fr = cv2.cvtColor(yuv_img, cv2.COLOR_YUV2BGR_NV12)
+                self._publish_frame(self._inference_frame(source_fr), source_fr)
+                if not first_frame_logged:
+                    first_frame_logged = True
+                    first_frame_seen.set()
+                    self._gst_no_frame_count = 0
+
+            if not first_frame_logged:
+                # 프레임을 하나도 못 받았으면 성공이 아니라 실패: 다음 방식(VAAPI/OpenCV)으로 넘어가게 함
+                # 연속 2번이면 5분 동안 GStreamer를 건너뜁니다(_should_use_gstreamer_pipe).
+                count = self._gst_no_frame_count + 1
+                self._gst_no_frame_count = count
+                if count >= 2:
+                    self._gst_skip_until = time.time() + 300.0
+                reason = "first_frame_timeout" if no_first_frame.is_set() else "no_frame_before_exit"
+                if gst_stderr_thread is not None:
+                    gst_stderr_thread.join(timeout=0.5)
+                logger.warning(f"[CAM:{self.ip}] GStreamer에서 영상 프레임을 받지 못했습니다({reason}, 연속 {count}회). "
+                               f"다른 수신 방식으로 넘어갑니다. GStreamer 출력: {' | '.join(list(gst_stderr_lines)[-2:]) or '-'}")
+                return False
+            return True
+        except Exception as e:
+            logger.warning(f"[CAM:{self.ip}] GStreamer pipe failed: {e}")
+            return False
+        finally:
+            if first_frame_timer is not None:
+                first_frame_timer.cancel()
+            self.connected = False
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+            if gst_stderr_thread is not None:
+                try:
+                    gst_stderr_thread.join(timeout=0.2)
+                except Exception:
+                    pass
+
+    def _run_ffmpeg_vaapi_pipe(self):
+        """대체 경로 1: FFmpeg VAAPI 디코딩. 초당 max_fps장만 먼저 남기고(버리기만, 복제 없음) 남은 장만 크기를 줄입니다."""
+        shape = self._probe_stream_shape()
+        if shape is None:
+            return False
+
+        in_w, in_h = shape
+        out_w, out_h = self._scaled_output_shape(in_w, in_h)
+        self.source_shape = (in_w, in_h)
+        frame_size = out_w * out_h * 3
+        hw_device = str(self.decode_cfg["hw_device"]).strip()
+
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+        if self.url.lower().startswith("rtsp://"):
+            cmd.extend(["-rtsp_transport", "tcp", "-stimeout", "3000000", "-fflags", "nobuffer", "-flags", "low_delay"])
+        cmd.extend(["-hwaccel", "vaapi", "-hwaccel_device", hw_device, "-i", self.url, "-an"])
+
+        vf_chain = []
+        keep = self._ffmpeg_keep_filter()
+        if keep:
+            vf_chain.append(keep)
+        if (out_w, out_h) != (in_w, in_h):
+            vf_chain.append(f"scale={out_w}:{out_h}")
+        if vf_chain:
+            cmd.extend(["-vf", ",".join(vf_chain)])
+
+        # passthrough: 고른 프레임만 내보냅니다(빈 시간을 같은 프레임 복제로 채우지 않음).
+        cmd.extend(["-vsync", "passthrough", "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"])
+
+        proc = None
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    bufsize=0)
+            if proc.stdout is None:
+                return False
+            self._grow_pipe(proc.stdout)
+
+            self.connected = True
+            self._set_decode_pipeline("ffmpeg_vaapi_pipe")
+            self.last_t = time.time()
+
+            buf = bytearray(frame_size)
+            view = memoryview(buf)
+            while self.running:
+                if time.time() - self.last_t > WATCHDOG_TIMEOUT:
+                    break
+
+                if not self._read_frame_into(proc.stdout, view):
+                    break
+
+                # 버퍼는 다음 프레임에 다시 쓰므로 프레임은 복사해 넘깁니다.
+                fr = np.frombuffer(buf, dtype=np.uint8).reshape((out_h, out_w, 3)).copy()
+                self._publish_frame(self._inference_frame(fr), fr)
+
+            return True
+        except Exception as e:
+            logger.warning(f"[CAM:{self.ip}] FFmpeg VAAPI pipe failed: {e}")
+            return False
+        finally:
+            self.connected = False
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+    def _stopping(self):
+        """프로그램을 끄는 중인지(running False, 또는 종료 신호로 ffprobe가 끝남). 끄는 중에는 수신 경로가 끝나도
+        경고하지 않고 다른 수신 방법(FFmpeg·OpenCV)으로 넘어가지 않습니다."""
+        stopped = self._probe_stopped_by_signal
+        self._probe_stopped_by_signal = False
+        return stopped or not self.running
+
+    def _run(self):
+        while self.running:
+            if self._should_use_gstreamer_pipe():
+                used_gstreamer_pipe = self._run_gstreamer_pipe()
+                if used_gstreamer_pipe:
+                    continue
+                if self._stopping():
+                    time.sleep(0.2)
+                    continue
+                if not self.decode_cfg["fallback_to_cpu"]:
+                    time.sleep(5)
+                    continue
+                logger.warning(f"[CAM:{self.ip}] GStreamer pipe unavailable; trying FFmpeg/OpenCV fallback")
+
+            if self._should_use_ffmpeg_vaapi_pipe():
+                used_vaapi_pipe = self._run_ffmpeg_vaapi_pipe()
+                if used_vaapi_pipe:
+                    continue
+                if self._stopping():
+                    time.sleep(0.2)
+                    continue
+                if not self.decode_cfg["fallback_to_cpu"]:
+                    time.sleep(5)
+                    continue
+                logger.warning(f"[CAM:{self.ip}] VAAPI pipe unavailable; trying OpenCV FFmpeg reader")
+
+            if self._stopping():
+                continue
+            self._run_opencv()
+
+    def _run_opencv(self):
+        """마지막 대체 경로: OpenCV(FFmpeg, CPU 디코딩). 프레임은 모두 디코딩(grab)하지만, 초당 max_fps장만
+        BGR로 꺼내(retrieve) 줄인 뒤 넘깁니다(나머지는 BGR 변환·축소 없이 버림)."""
+        cap = self._open_capture()
+        if not cap.isOpened():
+            logger.error(f" [CAM:{self.ip}] RTSP 연결 실패. 5초 후 재시도합니다.")
+            time.sleep(5)
+            return
+
+        self.connected = True
+        logger.info(f"[CAM:{self.ip}] 카메라 스트림 연결 성공.")
+        self.last_t = time.time()
+        last_slot = None
+
+        try:
+            while self.running and cap.isOpened():
+                if time.time() - self.last_t > WATCHDOG_TIMEOUT:
+                    logger.error(f" [CAM:{self.ip}] 카메라 수신 타임아웃({WATCHDOG_TIMEOUT}s). 재연결을 시도합니다.")
+                    break
+
+                if not cap.grab():
+                    break
+                if self.max_fps:
+                    # 1/max_fps초 칸마다 첫 프레임 하나만 꺼냅니다.
+                    slot = int(time.monotonic() * float(self.max_fps))
+                    if slot == last_slot:
+                        continue
+                    last_slot = slot
+                ret, fr = cap.retrieve()
+                if not ret or fr is None:
+                    continue
+
+                disp_w, disp_h = self._scaled_output_shape(fr.shape[1], fr.shape[0])
+                if (disp_w, disp_h) != (fr.shape[1], fr.shape[0]):
+                    fr = cv2.resize(fr, (disp_w, disp_h), interpolation=cv2.INTER_AREA)
+                pts = None
+                if self._OPENCV_PTS:
+                    pos_msec = cap.get(cv2.CAP_PROP_POS_MSEC)
+                    pts = pos_msec / 1000.0 if pos_msec and pos_msec > 0 else None
+                self._publish_frame(self._inference_frame(fr), fr, pts=pts)
+        finally:
+            self.connected = False
+            try: cap.release()
+            except Exception as e: logger.error(f"카메라 리소스 해제 중 예외: {e}")
+
+
+class FramePacer:
+    """AI 처리 간격 맞추기(초당 target_fps번 이하, CameraWorker).
+
+    직전 처리 뒤 1/target_fps초가 안 돼 도착한 프레임을 버리면, 도착 간격이 조금만 흔들려도 10장 중 3~4장이
+    버려집니다. 그래서 버리지 않고 처리할 시각까지 기다렸다가 그때의 최신 프레임을 처리합니다.
+    늦게 온 만큼은 다음 한 번에서만 당겨 써서 평균은 target_fps를 넘지 않습니다."""
+
+    def __init__(self):
+        self.next_due = None
+
+    def delay(self, now):
+        """지금 처리하려면 기다려야 할 초(0이면 바로 처리)."""
+        return 0.0 if self.next_due is None else max(0.0, self.next_due - now)
+
+    def processed(self, now, interval):
+        """처리를 시작했다고 기록합니다. 다음 처리 시각 = max(예정 시각, 지금 - 간격) + 간격."""
+        start = now if self.next_due is None else max(self.next_due, now - interval)
+        self.next_due = start + interval
+
+
+# ============================================================================
+# § [10/20] events_base — 판정기 공통  (나중 파일: port_cctv/events/base.py)
+# § 담은 것: 판정기 기반 클래스(BaseEventDetector), ROI 안 판정, topdown 트랙 가리기 번호 바꾸기
+# § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer, plc, container_ocr, receiver_io, media, reader)만
+# § 나눌 때: 판정기는 이 섹션과 그 위만 씀(Camera·관제 전송을 직접 부르지 않음)
+# ============================================================================
 def fps_cap(value, default):
     """설정의 초당 장수 상한. 0 이하면 제한 없음(None), 읽을 수 없으면 default."""
     try:
@@ -3030,9 +4395,22 @@ def point_in_polygon(poly, x, y):
     return inside
 
 
-# ==========================================
+def topdown_privacy_tracks(t_topdown):
+    """YT topdown 트랙을 개인정보 블러용 메인 모델 번호(사람·차량)로 바꿉니다(트랙이 없으면 None)."""
+    rows = []
+    for t in (t_topdown if t_topdown is not None else []):
+        class_id = TOPDOWN_PRIVACY_CLASS.get(int(t[6]))
+        if class_id is not None:
+            rows.append([float(t[0]), float(t[1]), float(t[2]), float(t[3]), int(t[4]), float(t[5]), class_id])
+    return np.asarray(rows, dtype=float).reshape(-1, 7)
+
+
+# ============================================================================
+# § [11/20] cone_ng — 콘 미제거 출차(cone_ng)  (나중 파일: port_cctv/events/cone_ng.py)
+# § 담은 것: 카메라별 착지 상태, 묶음 판정(ConeNgFusion·ConeNgGroup), 콘 관측기, 4분할 영상, ConeNgDetector
+# § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer, plc, container_ocr, receiver_io, media, reader, events_base)만
+# ============================================================================
 # 콘 미제거 출차(cone_ng) 판정 + NG 때 컨테이너 번호 OCR
-# ==========================================
 # 크레인 한 차선을 보는 카메라들(event_config.cone_ng.groups)이 판정기(ConeNgFusion) 하나를 함께 씁니다.
 # 카메라마다: 원본 프레임 → 컨테이너 검출(side.dxnn) → 컨테이너 아래 두 모서리 크롭 → 콘 검출(cone.dxnn) → ConeCameraObs.
 # NG가 나면 착지해 있는 동안 모아 둔 원본 컨테이너 크롭으로 번호를 읽습니다(별도 스레드, 이벤트 폴더 container_ocr.json).
@@ -3443,55 +4821,6 @@ class ConeNgFusion:
         return 'CONTAINER'
 
 
-# ---------- 컨테이너 표기 형식 검사 (ISO 6346) ----------
-_ISO6346_LETTER_VALUES = {}
-_v = 10
-for _c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
-    if _v % 11 == 0:
-        _v += 1
-    _ISO6346_LETTER_VALUES[_c] = _v
-    _v += 1
-del _v, _c
-_ISO6346_LENGTH_CODES = set("12345ABCDEFGHKMNP") | {"L"}  # L(45ft)은 1995년판 코드지만 아직 쓰입니다
-_ISO6346_HEIGHT_CODES = set("02456789") | set("CDEFLMNPRSTU")
-_ISO6346_TYPE_BASE = (["G0", "G1", "G2", "G3", "V0", "V2", "V4", "R0", "R1", "R2", "R3",
-                       "H0", "H1", "H2", "H5", "H6", "U0", "U1", "U2", "U3", "U4", "U5",
-                       "B0", "B1", "B3", "B4", "B5", "B6", "P0", "P1", "P2", "P3", "P4", "P5",
-                       "S0", "S1", "S2"] + ["T%d" % i for i in range(10)])
-_ISO6346_ALT = dict(zip("0123456789", "ABDGJMVWXY"))  # 강도 낮춘 컨테이너의 4번째 글자
-_ISO6346_TYPE_CODES = set(_ISO6346_TYPE_BASE) | {t[0] + _ISO6346_ALT[t[1]] for t in _ISO6346_TYPE_BASE}
-# 확장 코드: 공개 코드표에는 없지만 탱크 컨테이너에 쓰여 인정하는 K 계열(결과에 표시)
-CONTAINER_EXTENSION_TYPE_CODES = frozenset("K%d" % i for i in range(10))
-
-
-def container_number_ok(s):
-    """컨테이너 번호 형식 검사: 영문 4자(4번째 U/J/Z) + 숫자 7자, 체크디지트 일치."""
-    if len(s) != 11 or not container_owner_ok(s[:4]) or not (s[4:].isascii() and s[4:].isdigit()):
-        return False
-    total = sum((_ISO6346_LETTER_VALUES[ch] if ch.isalpha() else int(ch)) * (2 ** i) for i, ch in enumerate(s[:10]))
-    return total % 11 % 10 == int(s[10])
-
-
-def container_owner_ok(s):
-    """두 줄 표기 윗줄(소유자 코드) 모양."""
-    return len(s) == 4 and s.isascii() and s.isalpha() and s.isupper() and s[3] in "UJZ"
-
-
-def container_serial_ok(s):
-    """두 줄 표기 아랫줄(일련번호 + 체크디지트) 모양."""
-    return len(s) == 7 and s.isascii() and s.isdigit()
-
-
-def container_size_type_ok(s):
-    """크기·형식 코드 형식 검사: ISO 6346 코드표 또는 확장 코드."""
-    return (len(s) == 4 and s[0] in _ISO6346_LENGTH_CODES and s[1] in _ISO6346_HEIGHT_CODES
-            and (s[2:] in _ISO6346_TYPE_CODES or s[2:] in CONTAINER_EXTENSION_TYPE_CODES))
-
-
-def container_size_type_is_extension(s):
-    return container_size_type_ok(s) and s[2:] in CONTAINER_EXTENSION_TYPE_CODES
-
-
 # ---------- 콘 검출: 원본 프레임 → 컨테이너 → 아래 모서리 크롭 → 콘 ----------
 def _cone_corner_roi(box, side, frame_w, frame_h):
     """컨테이너 아래 모서리 중심의 16:9 크롭 창(1080p에서 640x360 ~ 1280x720)."""
@@ -3619,7 +4948,9 @@ class ConeObserver:
 
 
 CONE_OBSERVER = None
+
 CONE_OBSERVER_ERROR = None
+
 _CONE_OBSERVER_LOCK = threading.Lock()
 
 
@@ -3639,6 +4970,7 @@ def get_cone_observer():
 SIDE_OTHER_DRAW = {2: ("SPREADER", (255, 128, 0)), 3: ("PERSON", (203, 102, 255)), 4: ("YT_HEADER", (255, 255, 0))}
 
 CONE_GROUP_RECORDERS = {}   # 콘 카메라 키 -> (VideoRecorder, cam_id): 묶음 4분할 영상이 카메라별 녹화를 씁니다
+
 CONE_GROUP_VIDEO_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="cone-group-video")
 
 
@@ -4116,6 +5448,7 @@ class ConeNgDetector(BaseEventDetector):
 # 그 카메라의 다음 판정 프레임에서 실제 콘 NG와 같은 길(사진·묶음 저장, 녹화, 캐빈·육측 스피커 알람, 관제 15 전송,
 # [EVENT RESULT] 로그)로 나갑니다. 단말 기록에는 reason flat_cone_reported, source operator로 남습니다(관제로는 안 감).
 FLAT_CONE_REPORT_FILE = os.path.join(PROJECT_ROOT, "flatcone")
+
 _FLAT_CONE_COUNT = [0]
 
 
@@ -4149,6 +5482,10 @@ def report_flat_cone(cams):
 
 
 # ============================================================================
+# § [12/20] early_depart — 작업중 트럭출발(early_depart)  (나중 파일: port_cctv/events/early_depart.py)
+# § 담은 것: 감시 구간(EarlyDepartGate), 카메라별 출발 판정, 묶음, EarlyDepartDetector
+# § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer, plc, container_ocr, receiver_io, media, reader, events_base, cone_ng)만
+# ============================================================================
 # [작업중 트럭출발 감지 모듈 시작] early_depart (관제 17 EARLY_DEPART, 12/01)
 # 스프레더가 컨테이너를 잡은 채(트위스트락 잠김) 샤시 높이 근처에 있는 동안 YT가 출발하면 이벤트입니다.
 # 양하(샤시에 내려놓았지만 아직 안 풀었음, 또는 샤시 바로 위에 떠 있음)와 적하(샤시 위 컨테이너를 잡았지만 아직 안 들어 올림)
@@ -4172,7 +5509,6 @@ def report_flat_cone(cams):
 #  - 2호기 PLC 로그(11/25~12/01, 샤시 차선 위 잠김 1,614번): 잠김·풀림 때 hoist 2,780~2,870(중앙 약 2,820),
 #    트롤리 3,000~4,000(배 쪽은 5,500 이상). 그래서 hoist 2,650 이상·트롤리 2,800~4,300을 처음 값으로 둡니다.
 # shortcut: 실제 "잠긴 채 출발" 영상이 없어, 출발 감지는 정상 출발(잠금 해제 뒤) 영상으로만 확인한 처음 값입니다.
-# ============================================================================
 EARLY_DEPART_DEFAULTS = dict(
     hoist_min_pos=2650,          # 이 값 이상(샤시 높이 근처까지 내려옴)일 때만 감시. 샤시 위 잠김 높이 약 2,820
     lift_off_hoist=60,           # 이번 잠금에서 차선 위 가장 낮았던 hoist_pos보다 이만큼 넘게 올라오면 뜬 것으로 보고 감시를 끝냄
@@ -4212,7 +5548,9 @@ EARLY_DEPART_DEFAULTS = dict(
     max_gap_sec=1.0,             # 유효 관측(헤더·샤시 띠)이 이보다 오래 끊기면 '움직이는 중'을 처음부터 다시 셈(10fps 약 10장)
     stats_sec=10.0,              # 감시 중 카메라마다 이 간격으로 [EARLY_DEPART] stats 한 줄
 )
+
 EARLY_DEPART_RECORDERS = {}      # 카메라 키 -> (VideoRecorder, cam_id): 묶음 사진(save_group_companions)이 씁니다
+
 SIDE_YT_HEADER_CLASS = 4         # side.dxnn YT_HEADER
 
 
@@ -4702,430 +6040,12 @@ def early_depart_draw(fr, overlay, w_frame, h_frame, px, th, fs, hud_text, for_r
     if overlay["state"] == "OFF" and not for_record:
         text += f" ({overlay['why']})"
     hud_text(text, (px(10), h_frame - px(36)), color, 0.55)
+
+
 # ============================================================================
-# [작업중 트럭출발 감지 모듈 끝]
-# ============================================================================
-
-
-# ---------- 컨테이너 번호 OCR: 컨테이너 크롭 → 번호 상자 검출 → PP-OCR 48x320 CTC → 형식 검사 → 투표 ----------
-class ContainerOcrReader:
-    """번호·크기형식 코드 영역 검출(container_ocr_detector.dxnn 0 BIC 컨테이너 번호, 1 TYPE 크기·형식 코드)과
-    인식(PP-OCR SVTR_LCNet, CTC). 글자 인식은 CPU(ONNX)가 기본이고, ONNX 파일이 없으면 NPU(dxnn)로 읽습니다.
-
-    규칙:
-    1) 상자 크롭 = 학습 크롭과 같은 AABB 내림/올림 + 2px (여백 10%는 세로 표기를 크게 떨어뜨림)
-    2) 크롭 높이 >= 1.5 x 폭이면 세로 표기로 보고 90도 반시계 회전
-    3) 높이 48 비율 유지, 폭 <= 320, 오른쪽 128 채운 uint8 BGR 48x320. NPU는 그대로, CPU(ONNX)는 /255, (x-0.5)/0.5, CHW
-    4) CTC 빔 상위 3개 중 형식 검사를 처음 통과한 것(통과 없으면 인식 실패)"""
-    OCR_H, OCR_W = 48, 320
-    NUMBER_CLASS, SIZE_TYPE_CLASS = 0, 1  # container_ocr_detector.dxnn: 0 BIC(컨테이너 번호), 1 TYPE(크기·형식 코드)
-
-    def __init__(self, cfg):
-        self.cfg = cfg
-        # 번호 영역 모델·출력 형식·엔진 수·점수 기준은 models·model_output_formats·model_engine_pool_sizes·
-        # model_confidences의 CONTAINER_OCR_DET
-        self.det = YoLoDeepX(resolve_model_path(SYS_CFG["models"]["CONTAINER_OCR_DET"]),
-                             output_format=get_model_output_format("CONTAINER_OCR_DET"),
-                             pool_size=get_model_engine_pool_size("CONTAINER_OCR_DET"))
-        apply_class_confidences(self.det, "CONTAINER_OCR_DET")
-        count = self.det.raw_yolo_num_classes()
-        if count is not None and count != len(CONTAINER_OCR_DET_CLASS_NAMES):
-            raise RuntimeError(f"번호 영역 모델 {os.path.basename(str(self.det.engine_path))}(클래스 {count}개)이 "
-                               f"BIC·TYPE 2클래스 모델이 아닙니다. models.CONTAINER_OCR_DET을 "
-                               f"container_ocr_detector.dxnn으로 바꾸세요.")
-        with open(resolve_model_path(cfg["ocr_dict"]), encoding="utf-8") as f:
-            self.chars = ["blank"] + [line.rstrip("\n") for line in f]
-        self.ocr_npu = self.ocr_cpu = None
-        npu_path = resolve_model_path(cfg.get("ocr_npu_model"))
-        cpu_path = resolve_model_path(cfg.get("ocr_cpu_model"))
-        if cpu_path and os.path.exists(cpu_path):
-            import onnxruntime as ort
-            options = ort.SessionOptions()
-            options.intra_op_num_threads = max(1, int(cfg.get("ocr_cpu_threads", 2)))
-            options.inter_op_num_threads = 1
-            options.add_session_config_entry("session.set_denormal_as_zero", "1")
-            self.ocr_cpu = ort.InferenceSession(cpu_path, options, providers=["CPUExecutionProvider"])
-            self._cpu_input = self.ocr_cpu.get_inputs()[0].name
-        elif npu_path and os.path.exists(npu_path):
-            self.ocr_npu = InferenceEngine(npu_path)
-        else:
-            raise RuntimeError("컨테이너 OCR 모델(cpu/npu)을 찾지 못했습니다.")
-        self.ocr_name = ("cpu " + os.path.basename(cpu_path)) if self.ocr_cpu else ("npu " + os.path.basename(npu_path))
-        logger.info(f"[CONTAINER_OCR] 모델 로드: det={os.path.basename(str(self.det.engine_path))} ocr={self.ocr_name}")
-
-    def ocr_input(self, piece):
-        if piece.shape[0] >= 1.5 * piece.shape[1]:
-            piece = cv2.rotate(piece, cv2.ROTATE_90_COUNTERCLOCKWISE)
-        h, w = piece.shape[:2]
-        resized_w = min(self.OCR_W, int(math.ceil(self.OCR_H * w / float(h))))
-        canvas = np.full((self.OCR_H, self.OCR_W, 3), 128, np.uint8)
-        canvas[:, :resized_w] = cv2.resize(piece, (resized_w, self.OCR_H))
-        return canvas
-
-    def recognize(self, piece):
-        x = np.ascontiguousarray(self.ocr_input(piece))
-        if self.ocr_npu is not None:
-            prob = self.ocr_npu.run([x])[0]
-        else:
-            xf = ((x.astype(np.float32) / 255.0 - 0.5) / 0.5).transpose(2, 0, 1)[None]
-            prob = self.ocr_cpu.run(None, {self._cpu_input: xf})[0]
-        return self._beam_topk(np.asarray(prob, np.float64).reshape(-1, len(self.chars)))
-
-    def _beam_topk(self, prob, k=3, beam=10, topc=5, min_p=1e-4):
-        """CTC prefix beam search 상위 k개 [(문자열, 글자당 기하평균 확률)]."""
-        beams = {"": (1.0, 0.0)}  # 접두어 -> (공백으로 끝난 확률, 글자로 끝난 확률)
-        for row in prob:
-            cand = [int(c) for c in np.argsort(row)[::-1][:topc] if c != 0 and row[c] >= min_p]
-            nxt = {}
-
-            def add(key, pb, pn):
-                ob, on = nxt.get(key, (0.0, 0.0))
-                nxt[key] = (ob + pb, on + pn)
-            for prefix, (pb, pn) in beams.items():
-                add(prefix, (pb + pn) * row[0], 0.0)
-                last = prefix[-1] if prefix else None
-                for c in cand:
-                    ch, p = self.chars[c], row[c]
-                    if ch == last:
-                        add(prefix, 0.0, pn * p)
-                        add(prefix + ch, 0.0, pb * p)
-                    else:
-                        add(prefix + ch, 0.0, (pb + pn) * p)
-            beams = dict(sorted(nxt.items(), key=lambda kv: -(kv[1][0] + kv[1][1]))[:beam])
-        out = sorted(((t, v[0] + v[1]) for t, v in beams.items() if t), key=lambda kv: -kv[1])[:k]
-        return [(t, float(p ** (1.0 / max(1, len(t))))) for t, p in out]
-
-    def read_image(self, image):
-        """컨테이너 크롭 한 장 → {'numbers': [...], 'size_types': [...], 'boxes': [...]} (형식 통과한 것만)."""
-        h, w = image.shape[:2]
-        dets = self.det.infer(image)  # 점수 기준 model_confidences.CONTAINER_OCR_DET의 BIC·TYPE
-        boxes = []
-        for d in dets:
-            x1, y1, x2, y2 = (float(v) for v in d[:4])
-            cx1, cy1 = max(0, math.floor(x1) - 2), max(0, math.floor(y1) - 2)
-            cx2, cy2 = min(w, math.ceil(x2) + 2), min(h, math.ceil(y2) + 2)
-            if cx2 - cx1 < 4 or cy2 - cy1 < 4:
-                continue
-            boxes.append({"cls": int(d[5]), "box": [x1, y1, x2, y2], "conf": round(float(d[4]), 4),
-                          "cands": self.recognize(image[cy1:cy2, cx1:cx2])})
-        numbers, number_conf, used = [], {}, set()
-        bic = sorted([i for i, b in enumerate(boxes) if b["cls"] == self.NUMBER_CLASS], key=lambda i: -boxes[i]["conf"])
-        # 두 줄 표기: 소유자 코드 4자로 읽힌 상자 바로 아래의 7자 상자를 이어 붙인 뒤 체크디지트
-        for i in bic:
-            u = boxes[i]
-            if i in used or not u["cands"] or not container_owner_ok(u["cands"][0][0]):
-                continue
-            below = [j for j in bic if j != i and j not in used and self._is_below(u["box"], boxes[j]["box"])]
-            for j in sorted(below, key=lambda j: boxes[j]["box"][1] - u["box"][3]):
-                combos = sorted(((a + b, pa * pb) for a, pa in u["cands"] for b, pb in boxes[j]["cands"]
-                                 if container_owner_ok(a) and container_serial_ok(b)), key=lambda c: -c[1])[:3]
-                hit = next((c for c in combos if container_number_ok(c[0])), None)
-                if hit:
-                    numbers.append(hit[0])
-                    number_conf[hit[0]] = max(number_conf.get(hit[0], 0.0), hit[1] ** 0.5)
-                    used.update((i, j))
-                    break
-        for i in bic:
-            if i not in used:
-                hit = next(((t, p) for t, p in boxes[i]["cands"] if container_number_ok(t)), None)
-                if hit:
-                    numbers.append(hit[0])
-                    number_conf[hit[0]] = max(number_conf.get(hit[0], 0.0), hit[1])
-        size_types = [hit for hit in (next((t for t, _ in b["cands"] if container_size_type_ok(t)), None)
-                                      for b in boxes if b["cls"] == self.SIZE_TYPE_CLASS) if hit]
-        return {"numbers": numbers, "number_conf": {k: round(v, 4) for k, v in number_conf.items()},
-                "size_types": size_types,
-                "boxes": [{"cls": b["cls"], "box": [round(v, 1) for v in b["box"]], "conf": b["conf"],
-                           "cands": [[t, round(p, 4)] for t, p in b["cands"]]} for b in boxes]}
-
-    @staticmethod
-    def _is_below(u, l):
-        """l 상자가 u 상자 바로 아래(두 줄 표기 짝): 윗변이 u 높이 절반보다 아래, 간격 1.5배 높이 이내, 가로로 겹침."""
-        uh = u[3] - u[1]
-        return l[1] >= u[1] + 0.5 * uh and (l[1] - u[3]) <= 1.5 * uh and min(u[2], l[2]) - max(u[0], l[0]) > 0
-
-
-def finalize_container_number(frame_reads, min_votes=3):
-    """프레임마다 형식 통과한 번호를 모아 투표합니다.
-    1위가 min_votes표 이상이고 2위의 2배 이상이면 '확정', 표가 있으면 '불확실', 없으면 '인식 실패'.
-    표가 같으면 인식 확률(글자당 기하평균) 합이 큰 번호를 앞에 둡니다(불확실이어도 대표 번호가 그럴듯하도록)."""
-    counts, conf = Counter(), Counter()
-    for r in frame_reads:
-        for n in set(r["numbers"]):
-            counts[n] += 1
-            conf[n] += float((r.get("number_conf") or {}).get(n, 0.0))
-    votes = sorted(counts.items(), key=lambda kv: (-kv[1], -conf[kv[0]]))
-    if votes and votes[0][1] >= min_votes and (len(votes) == 1 or votes[0][1] >= 2 * votes[1][1]):
-        status = "확정"
-    elif votes:
-        status = "불확실"
-    else:
-        status = "인식 실패"
-    codes = Counter(c for r in frame_reads for c in set(r["size_types"])).most_common()
-    code = codes[0][0] if codes else ""
-    return {"number": votes[0][0] if votes else "", "status": status, "votes": votes[:5],
-            "size_type": code, "size_type_extension": bool(code) and container_size_type_is_extension(code),
-            "size_type_votes": codes[:3]}
-
-
-CONTAINER_OCR_READER = None
-CONTAINER_OCR_ERROR = None
-CONTAINER_OCR_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="container-ocr")
-
-
-def get_container_ocr_reader():
-    global CONTAINER_OCR_READER, CONTAINER_OCR_ERROR
-    if CONTAINER_OCR_READER is None and CONTAINER_OCR_ERROR is None:
-        try:
-            CONTAINER_OCR_READER = ContainerOcrReader(SYS_CFG["container_ocr"])
-        except Exception as e:
-            CONTAINER_OCR_ERROR = str(e)
-            logger.error(f"[CONTAINER_OCR] 초기화 실패 → 컨테이너 번호 인식을 끕니다: {e}")
-    return CONTAINER_OCR_READER
-
-
-def request_container_ocr(cam, event_id, event_name, frames):
-    """NG 이벤트의 컨테이너 크롭들로 번호 인식을 예약합니다(카메라 스레드를 막지 않음).
-    반환 (결과 폴더, Future). Future는 끝나면 run_container_ocr 결과(실패하면 None)이고, 관제 사진 전송이 기다립니다.
-    OCR이 꺼져 있거나 크롭이 없으면 (None, None)."""
-    if not SYS_CFG["container_ocr"]["enabled"] or not frames:
-        return None, None
-    out_dir = os.path.join(EVENT_ROOT_DIR, "events", cam.ip, "container_ocr", str(event_name), str(event_id))
-    meta = {"event_id": event_id, "event_name": event_name, "cam_id": cam.cam_id, "ip": cam.ip}
-    return out_dir, CONTAINER_OCR_POOL.submit(_run_container_ocr_safe, out_dir, meta, frames)
-
-
-def request_group_container_ocr(group_name, session, frames):
-    """착지(정차) OCR(ocr_on "LANDED"): 이벤트 없이 묶음 세션마다 한 번 읽습니다(관제로 보내지 않음).
-    결과는 events/cone_group/<그룹>/container_ocr/LANDED/<세션 id>/container_ocr.json. 반환은 request_container_ocr와 같습니다."""
-    if not SYS_CFG["container_ocr"]["enabled"] or not frames:
-        return None, None
-    sid = f"{now_kst().strftime('%Y%m%dT%H%M%S')}_{safe_id_part(group_name)}_s{session}"
-    out_dir = os.path.join(EVENT_ROOT_DIR, "events", "cone_group", safe_id_part(group_name), "container_ocr", "LANDED", sid)
-    meta = {"event_id": sid, "event_name": "LANDED", "cam_id": "-", "ip": str(group_name), "session": session}
-    return out_dir, CONTAINER_OCR_POOL.submit(_run_container_ocr_safe, out_dir, meta, frames)
-
-
-def _run_container_ocr_safe(out_dir, meta, frames):
-    try:
-        return run_container_ocr(out_dir, meta, frames)
-    except Exception as e:
-        logger.error(f"[CONTAINER_OCR] 처리 실패 event_id={meta.get('event_id')} | {e}\n{traceback.format_exc()}")
-        return None
-
-
-def container_ocr_api_fields(ocr_future, wait_sec):
-    """콘 NG 사진의 detectedObjects(JSON)에 더할 컨테이너 번호. API는 바꾸지 않고 이 JSON에만 넣습니다(관제 요청).
-    containerNo: 번호(못 읽으면 ""), containerSizeType: 크기·형식 코드(예: 45G1),
-    ocrStatus: 확정 / 불확실 / 인식 실패(finalize_container_number), 시간초과(wait_sec 안에 못 읽음), 처리 실패."""
-    try:
-        result = ocr_future.result(timeout=max(0.0, float(wait_sec)))
-    except concurrent.futures.TimeoutError:
-        return {"containerNo": "", "containerSizeType": "", "ocrStatus": "시간초과"}
-    except Exception:
-        result = None
-    final = (result or {}).get("final")
-    if not final:
-        return {"containerNo": "", "containerSizeType": "", "ocrStatus": "처리 실패"}
-    return {"containerNo": str(final.get("number") or ""), "containerSizeType": str(final.get("size_type") or ""),
-            "ocrStatus": str(final.get("status") or "")}
-
-
-def run_container_ocr(out_dir, meta, frames):
-    cfg = SYS_CFG["container_ocr"]
-    reader = get_container_ocr_reader()
-    if reader is None:
-        return None
-    started = time.monotonic()
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    rows = []
-    for i, f in enumerate(frames):
-        name = f"crop_{i:02d}_{f['cam']}.jpg".replace(":", "_")
-        cv2.imwrite(str(out_dir / name), f["crop"], [cv2.IMWRITE_JPEG_QUALITY, 95])
-        r = reader.read_image(f["crop"])
-        r.update({"file": name, "cam": f["cam"], "t": f["t"], "container_box": f["box"], "crop_offset": f["offset"]})
-        rows.append(r)
-    final = finalize_container_number(rows, int(cfg["min_votes"]))
-    # 번호를 읽은 카메라(증거): 대표 번호를 읽은 크롭이 가장 많은 카메라와 그중 확률이 가장 높은 크롭
-    hits = [r for r in rows if final["number"] and final["number"] in r["numbers"]]
-    by_cam = Counter(r["cam"] for r in hits).most_common()
-    final["ocr_cam"] = by_cam[0][0] if by_cam else ""
-    best = max((r for r in hits if r["cam"] == final["ocr_cam"]),
-               key=lambda r: float((r.get("number_conf") or {}).get(final["number"], 0.0)), default=None)
-    final["ocr_file"] = best["file"] if best else ""
-    result = dict(meta, created_at=now_kst().isoformat(), final=final, frames=rows,
-                  models={"det_model": os.path.basename(reader.det.engine_path), "ocr_model": reader.ocr_name},
-                  elapsed_sec=round(time.monotonic() - started, 3))
-    tmp = out_dir / ".container_ocr.tmp"
-    tmp.write_text(json.dumps(to_json_safe(result), ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(out_dir / "container_ocr.json")
-
-    # 이벤트 단위 누적표 (엑셀에서 바로 열도록 UTF-8 BOM)
-    csv_path = Path(LOG_DIR) / str(cfg["result_csv"])
-    new_file = not csv_path.exists()
-    with open(csv_path, "a", encoding="utf-8-sig" if new_file else "utf-8", newline="") as f:
-        writer = csv.writer(f)
-        if new_file:
-            writer.writerow(["created_at", "event_id", "event_name", "cam_id", "ip", "number", "status", "votes",
-                             "size_type", "size_type_extension", "frames", "elapsed_sec", "dir"])
-        writer.writerow([result["created_at"], meta["event_id"], meta["event_name"], meta["cam_id"], meta["ip"],
-                         final["number"], final["status"], " ".join(f"{n}:{c}" for n, c in final["votes"]),
-                         final["size_type"], final["size_type_extension"], len(rows), result["elapsed_sec"], str(out_dir)])
-    logger.info(f"[CONTAINER_OCR] event_id={meta['event_id']} 번호='{final['number']}'({final['status']}, "
-                f"표 {final['votes'][:3]}) 크기·형식='{final['size_type']}' 읽은 카메라={final['ocr_cam'] or '-'} frames={len(rows)} "
-                f"elapsed={result['elapsed_sec']}s dir={out_dir}")
-    return result
-
-
-def ppe_vehicle_boxes(hanjin_vehicles, cone_obs, fid, frame_shape, max_age_frames=10):
-    """안전모·조끼 운전석 빼기용 차량 상자(추론 화면 [x1, y1, x2, y2, 점수]): 한진 모델 차량 + 같은 카메라 콘 NG의 side
-    YT_HEADER(트럭 머리, 12/08). 트럭이 화면을 크게 가리면 한진 모델이 차량을 못 잡는데, 4호기 22·23시 녹화 판독에서
-    운전석 13장 중 한진 차량 0.3은 5장, YT_HEADER(콘 NG 기준 0.25)를 더하면 8장을 뺐고 판정이 필요한 사람 169명은 0명이 빠졌다.
-    shortcut: 콘 NG가 쉬는 동안 초당 3번만 보므로 max_age_frames(10장, 약 1초) 안 검출을 씀, 프레임 수가 아닌 시각으로 바꿀 일이 생기면 고침"""
-    rows = [[float(v) for v in b[:5]] for b in (hanjin_vehicles if hanjin_vehicles is not None else [])]
-    if cone_obs and frame_shape is not None and 0 <= fid - cone_obs.get("fid", -10 ** 9) <= max_age_frames:
-        iw, ih = cone_obs["wh"]
-        sx, sy = frame_shape[1] / float(iw), frame_shape[0] / float(ih)
-        rows += [[float(o["xyxy"][0]) * sx, float(o["xyxy"][1]) * sy, float(o["xyxy"][2]) * sx, float(o["xyxy"][3]) * sy,
-                  float(o["conf"])] for o in (cone_obs.get("others") or []) if int(o["cls"]) == SIDE_YT_HEADER_CLASS]
-    return rows
-
-
-def topdown_privacy_tracks(t_topdown):
-    """YT topdown 트랙을 개인정보 블러용 메인 모델 번호(사람·차량)로 바꿉니다(트랙이 없으면 None)."""
-    rows = []
-    for t in (t_topdown if t_topdown is not None else []):
-        class_id = TOPDOWN_PRIVACY_CLASS.get(int(t[6]))
-        if class_id is not None:
-            rows.append([float(t[0]), float(t[1]), float(t[2]), float(t[3]), int(t[4]), float(t[5]), class_id])
-    return np.asarray(rows, dtype=float).reshape(-1, 7)
-
-
-def event_model_keys(events):
-    """설정된 이벤트가 쓰는 메인·topdown 모델 키입니다(NPU에 올릴 모델).
-    YT: topdown(같은 엔진을 같이 씀).
-    콘 NG의 side·cone 모델은 ConeObserver가 올립니다(NG 사진 블러용 사람도 side). 매 프레임 돌리는 것은
-    main의 run_camera_inference입니다."""
-    keys = []
-    if any(name in events for name in PERSON_TOPDOWN_EVENTS if name not in HANJIN_PERSON_EVENTS):
-        keys.append(TOPDOWN_MODEL)
-    if SEASIDE_PERSON_EVENT in events and seaside_person_model() not in keys:
-        keys.append(seaside_person_model())
-    if (NO_HELMET_EVENT in events or NO_VEST_EVENT in events) and SYS_CFG["models"].get(PPE_CROP_MODEL):
-        # 사람 크롭 PPE 모델 하나가 안전모·조끼를 같이 봅니다(ppe_crop_detections).
-        keys += [key for key in (HANJIN_MODEL, PPE_CROP_MODEL) if key not in keys]
-        return keys
-    if NO_HELMET_EVENT in events:
-        # 시작할 때 모든 카메라 이벤트를 합쳐 부르므로(load_event_models), 다른 카메라에 YT가 있어도 한진 모델을 올립니다.
-        keys += [key for key in (HANJIN_MODEL, HELMET_MODEL) if key not in keys]
-    if NO_VEST_EVENT in events:
-        keys += [key for key in (HANJIN_MODEL, VEST_MODEL) if key not in keys]
-    return keys
-
-
-def seaside_person_model():
-    """해측 사람 검출 모델 키(event_config.seaside_person.person_model): HANJIN_V2(기본) 또는 TOPDOWN."""
-    key = str(SYS_CFG["event_config"].get(SEASIDE_PERSON_EVENT, {}).get("person_model") or HANJIN_MODEL).upper()
-    return TOPDOWN_MODEL if key == TOPDOWN_MODEL else HANJIN_MODEL
-
-
-def person_pass_model(events):
-    """카메라의 topdown 자리(검출·추적기 trk_topdown)에서 돌릴 모델 키. YT가 있으면 topdown,
-    안전모가 있으면 한진 모델, 해측만 있으면 seaside_person_model(), 모두 없으면 None."""
-    if any(name in events for name in PERSON_TOPDOWN_EVENTS if name not in HANJIN_PERSON_EVENTS):
-        return TOPDOWN_MODEL   # shortcut: 해측·안전모를 YT와 한 카메라에 켜면 topdown PERSON을 씀. 그런 카메라가 생기면 모델을 따로 돌림
-    if NO_HELMET_EVENT in events or NO_VEST_EVENT in events:
-        return HANJIN_MODEL
-    return seaside_person_model() if SEASIDE_PERSON_EVENT in events else None
-
-
-def hanjin_persons_as_topdown(rows):
-    """hanjin_cctv_v2 검출 중 사람 2종(person·signalman)만 topdown PERSON 번호로 바꿉니다(lowerbody는 11/26 결정으로 뺌).
-    단말 system_config.json에 lowerbody 점수 기준이 남아 있어도 여기서 걸러집니다. topdown 추적기·해측 판정·화면 표시를 그대로 씁니다."""
-    det = detection_array(rows)
-    det = det[np.isin(det[:, 5].astype(int), HANJIN_PERSON_IDS)].copy()
-    det[:, 5] = TOPDOWN_CLASS_NAMES.index("PERSON")
-    return det
-
-
-def helmet_on_person_crops(model, fr, src, persons, side=640, max_crops=3, center_frac=0.15, windows=None):
-    """안전모 모델을 사람 머리 둘레의 원본 해상도 side×side 크롭에서 돌리고 fr 좌표 검출 [x1, y1, x2, y2, 점수, 클래스]로 돌려줍니다(11/28).
-    전체 프레임(640)에서는 측면 카메라 머리가 약 9px라 못 찾고, 원본 1:1 크롭이면 약 26px로 찾습니다(PL64 시험: 46 사람-프레임 중
-    전체 0, 크롭 25). persons: fr 좌표 사람 검출. 사람이 없으면 돌리지 않고, 앞 크롭 가운데 가까이 있는 사람은 그 크롭으로 봅니다.
-    src(원본)가 없으면 fr에서 자릅니다."""
-    if persons is None or len(persons) == 0:
-        return np.empty((0, 6))
-    src = fr if src is None else src
-    k = src.shape[1] / fr.shape[1]
-    out, done = [], []
-    for p in sorted(persons, key=lambda p: -p[4])[:max_crops]:
-        cx, cy = (p[0] + p[2]) / 2 * k, (p[1] + center_frac * (p[3] - p[1])) * k   # 머리 쪽(사람 위 15%), 조끼는 몸(40%)
-        if any(abs(cx - x) < side * 0.35 and abs(cy - y) < side * 0.35 for x, y in done):
-            continue
-        x0 = int(np.clip(cx - side / 2, 0, max(0, src.shape[1] - side)))
-        y0 = int(np.clip(cy - side / 2, 0, max(0, src.shape[0] - side)))
-        d = detection_array(model.infer(src[y0:y0 + side, x0:x0 + side]))
-        if windows is not None:   # 이 크롭이 덮은 자리(fr 좌표): 크롭 안 사람만 "못 찾음"으로 판정하려고(조끼)
-            windows.append([x0 / k, y0 / k, (x0 + side) / k, (y0 + side) / k])
-        if len(d):
-            d = d.copy()
-            d[:, [0, 2]] = (d[:, [0, 2]] + x0) / k
-            d[:, [1, 3]] = (d[:, [1, 3]] + y0) / k
-            out.append(d)
-        done.append((cx, cy))
-    return np.vstack(out) if out else np.empty((0, 6))
-
-
-def ppe_crop_detections(model, fr, src, persons, max_persons=4):
-    """사람 크롭 PPE 모델(PPE_CROP, 0 안전모·1 맨머리·2 조끼)을 사람마다 원본 크롭(좌우 15%·위 10%·아래 5% 여유)에서 돌려
-    옛 두 모델과 같은 꼴로 돌려줍니다: (안전모 검출 [x1, y1, x2, y2, 점수, HELMET 클래스(0 helmet·1 no_helmet)],
-    조끼 검출 [..., VEST 클래스(vest)], 크롭 자리 목록). 모두 fr 좌표. 한 사람 크롭에서 안전모와 맨머리가 겹쳐 같이 나오면
-    점수가 높은 쪽만 남깁니다(후드 위 안전모처럼 둘 다 잡히는 머리). persons: fr 좌표 사람(topdown 꼴), 점수 높은 max_persons명만."""
-    if persons is None or len(persons) == 0:
-        return np.empty((0, 6)), np.empty((0, 6)), []
-    src = fr if src is None else src
-    k = src.shape[1] / fr.shape[1]
-    helm, vest, wins = [], [], []
-    vest_id = VEST_CLASS_NAMES.index("vest")
-    for p in sorted(persons, key=lambda p: -p[5] if len(p) > 6 else -p[4])[:max_persons]:
-        x1, y1, x2, y2 = (float(v) * k for v in p[:4])
-        pw, ph = x2 - x1, y2 - y1
-        X1, Y1 = int(max(0, x1 - 0.15 * pw)), int(max(0, y1 - 0.10 * ph))
-        X2, Y2 = int(min(src.shape[1], x2 + 0.15 * pw)), int(min(src.shape[0], y1 + 1.05 * ph))
-        if X2 - X1 < 4 or Y2 - Y1 < 4:
-            continue
-        d = detection_array(model.infer(src[Y1:Y2, X1:X2]))
-        wins.append([X1 / k, Y1 / k, X2 / k, Y2 / k])
-        if not len(d):
-            continue
-        d = d.copy()
-        d[:, [0, 2]] = (d[:, [0, 2]] + X1) / k
-        d[:, [1, 3]] = (d[:, [1, 3]] + Y1) / k
-        heads = [r for r in d if int(r[5]) in (0, 1)]
-        for r in heads:
-            if any(o is not r and o[4] > r[4] and calculate_iou(r[:4], o[:4]) > 0.3 for o in heads):
-                continue   # 같은 머리에 점수 높은 다른 쪽(안전모↔맨머리)이 있음
-            helm.append([*r[:5], 0 if int(r[5]) == 0 else 1])
-        vest += [[*r[:5], vest_id] for r in d if int(r[5]) == 2]
-    as_arr = lambda rows: np.array(rows, dtype=float).reshape(-1, 6)
-    return as_arr(helm), as_arr(vest), wins
-
-
-def format_ai_fps_log(cam):
-    """카메라 AI FPS 로그 한 줄. 메인 루프가 CURRENT_FPS_LOG_INTERVAL_SEC(기본 60초)마다 카메라별로 남깁니다.
-    ai_fps는 초당 추론·이벤트 판정 횟수(Camera.current_fps, 화면의 AI FPS와 같음)입니다."""
-    receive_max = cam.reader.max_fps
-    target = SYS_CFG["system_performance"]["target_fps"]
-    line = (f"[AI FPS] CAM:{cam.cam_id}({cam.ip}) events={','.join(cam.events) or '-'} "
-            f"ai_fps={cam.current_fps:.1f} target={target:g}"
-            + (f" receive_max={receive_max:g}" if receive_max else ""))
-    if any(name in cam.events for name in PERSON_TOPDOWN_EVENTS):
-        # topdown 실제 추론 횟수입니다. 감시 대기 중(YT는 양하 감시 전)에는 덜 돌리므로 따로 적습니다.
-        line += f" infer_fps={cam.backreach_infer_fps():.1f}(topdown)"
-    return line
-
-
+# § [13/20] yt — YT 헤드압착·사람 진입(yt_head_crush, yt_zone_person)  (나중 파일: port_cctv/events/yt.py)
+# § 담은 것: 양하 감시(YTDischargeMonitor), 영상 크레인 상태·격자 구역, YTHeadCrushDetector, YTZonePersonDetector, 화면 그리기
+# § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer, plc, container_ocr, receiver_io, media, reader, events_base, cone_ng, early_depart)만
 # ============================================================================
 # [YT 헤드압착 모듈 시작] 항만 AI 이벤트 02 - YT 헤드압착 위험 감지
 # ----------------------------------------------------------------------------
@@ -5145,7 +6065,6 @@ def format_ai_fps_log(cam):
 #   - 감시 시작(정차)은 영상으로만 합니다. PLC 값을 쓸 수 있으면(plc_cps.use_for_events) 컨테이너가
 #     매달린 YT를 트롤리 위치로 골라(plc_lanes) 그 YT만 이탈 시간·위험구역 사람을 셉니다. CPS가 안내한 차선과 달라도
 #     셉니다(다른 차선에 내리는 것은 괜찮고, 그 자리 YT와 겹치는 것이 위험).
-# ============================================================================
 # 클래스 이름은 topdown 표(TOPDOWN_CLASS_NAMES)입니다.
 YT_DEFAULT_CONFIG = {
     # 양하 감시 시작: YT 헤드나 빈·반 샤시가 이 시간 동안 서 있으면 감시합니다(빈 샤시가 없어도 됨, 11/28).
@@ -5549,8 +6468,11 @@ def _yt_event_object(label, box, score, raw_tid, class_id):
 # 이벤트 카메라 첫 대) 메인 루프가 약 1초 안에 파일을 지우고, 그 카메라의 다음 판정 프레임에서 실제 이벤트와 같은 길(사진·녹화,
 # 캐빈·스피커 알람, 관제 전송)로 한 건을 냅니다. 상자는 화면 전체, 단말 기록에는 reason operator_reported·source operator.
 YT_REPORT_FILES = {"ythead": (YT_HEAD_CRUSH_EVENT, 0), "ythds": (YT_ZONE_PERSON_EVENT, 7)}   # 파일 이름: (이벤트, topdown 클래스)
+
 YT_REPORT_BOX_ORDER = {2: 1}   # 신고 상자: 20ft 컨테이너(2)는 40ft(1)와 같은 칸에 기억(헤드 0 → 스프레더 6 → 컨테이너 1)
+
 YT_REPORT_BOX_SEC = 10.0        # 이 시간 안에 본 상자만 씁니다(오래된 자리는 안 씀)
+
 _YT_REPORT_COUNT = [0]
 
 
@@ -6357,7 +7279,6 @@ class VisionCraneState:
                 "vision": {"state": self.state, "s": None if self.s is None else round(self.s, 3), "lane": self.lane,
                            "size": self.size, "since": self.since, "grab": self.grab_state(t), "desc": desc},
                 "vision_hit": hit, "driver_heads": driver}
-
 
 
 class YTGridZones:
@@ -8306,12 +9227,19 @@ def yt_draw_overlay(image, snapshot, scale=(1.0, 1.0), ui=1.0):
         cv2.putText(image, f"CRANE {vision['state']} lane {vision['lane']} s {s}", (th(10), th(24)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6 * ui, (255, 0, 255), th(2))
     return image
-# ============================================================================
-# [YT 헤드압착 모듈 끝]
-# ============================================================================
 
 
 # ============================================================================
+# § [14/20] seaside — 해측 추락(seaside_person)  (나중 파일: port_cctv/events/seaside.py)
+# § 담은 것: 해측 묶음(SeaSideGroup)·4분할 영상, SeaSidePersonDetector
+# § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer, plc, container_ocr, receiver_io, media, reader, events_base, cone_ng, early_depart, yt)만
+# ============================================================================
+def seaside_person_model():
+    """해측 사람 검출 모델 키(event_config.seaside_person.person_model): HANJIN_V2(기본) 또는 TOPDOWN."""
+    key = str(SYS_CFG["event_config"].get(SEASIDE_PERSON_EVENT, {}).get("person_model") or HANJIN_MODEL).upper()
+    return TOPDOWN_MODEL if key == TOPDOWN_MODEL else HANJIN_MODEL
+
+
 # [해측 추락 방지 모듈 시작] seaside_person (관제 14 SEASIDE_DETECT)
 # ----------------------------------------------------------------------------
 # 크레인에 단 카메라 묶음(PCTC 2호기: 224·225 빔 위에서 안벽을 따라, 227 돔으로 바로 위에서)으로 안벽 끝 위험 구역에
@@ -8328,7 +9256,6 @@ def yt_draw_overlay(image, snapshot, scale=(1.0, 1.0), ui=1.0):
 # TODO(현장): 머무름·쿨다운 기준값은 실제 이벤트로 다시 정합니다.
 # shortcut: 카메라가 틀어져도(누가 돌림·진동) 구역은 그대로라 알아채지 못합니다. 설치 사진과 크레인 구조물을 영상끼리
 #   맞춰 보는 틀어짐 점검을 넣을 때까지는 사람이 화면을 보고 확인합니다.
-# ============================================================================
 SEASIDE_DEFAULT_CONFIG = {
     "person_classes": ["PERSON"],     # topdown PERSON(person_model HANJIN_V2면 한진 사람 3종을 이 번호로 바꿔 넣음)
     "person_hold_sec": 1.0,           # 위험 구역 안에 이만큼 머물면 알람 TODO(현장)
@@ -8349,6 +9276,7 @@ SEASIDE_DEFAULT_CONFIG = {
     "exclude_polys_norm": [],
     "group_video": True               # 묶음 4분할 영상(단말 저장)
 }
+
 # 가변 ROI 때 마법사가 적던 값. 지금은 읽지 않고, 마법사가 기존 설정을 그대로 쓸 때 지웁니다.
 SEASIDE_OLD_KEYS = ("edge", "edge_norm", "sea_norm", "land_ref", "water_ref")
 
@@ -8412,75 +9340,6 @@ class SeaSideGroup:
             self.video = SeaSideGroupVideo(self.name, self.seq, self.members, [camera_key], None)
             self.video.start()
         return save_group_companions(self, camera_key, event_id)
-
-
-PPE_GROUP_RECORDERS = {}   # 안전모·조끼 카메라 키 -> (VideoRecorder, cam_id): 묶음 함께 저장 사진
-
-
-_PPE_SHARED = {"last": None}
-_PPE_SHARED_LOCK = threading.Lock()
-
-
-def ppe_shared_claim(now, cooldown_sec):
-    """안전모·조끼 공용 쿨다운(12/03 사용자 결정): 두 이벤트가 쿨다운 하나를 같이 쓰고 이 앱의 모든 카메라가 함께 셉니다.
-    한 카메라가 안전모(또는 조끼) 이벤트를 내면 cooldown_sec 동안 어떤 카메라도 안전모·조끼 이벤트를 내지 않습니다."""
-    with _PPE_SHARED_LOCK:
-        last = _PPE_SHARED["last"]
-        if last is not None and now - last < cooldown_sec:
-            return False
-        _PPE_SHARED["last"] = now
-        return True
-
-
-# 카메라끼리 조끼 입음 나누기(12/08): 카메라 키 -> 최근 [(시각, 발 x, 발 y)](추론 화면 640x360). 조끼 모델이 사람 몸에서 조끼를
-# 점수 cross_cam_min_vest_conf 이상으로 찾은 순간만 남깁니다. 몸통 색으로 본 입음은 남기지 않습니다(들고 있는 주황 물건·옆 사람
-# 조끼로 틀리는 일이 있어 4호기 22·23시 녹화 시험에서 진짜 비옷 미착용 39장 중 15장을 덮었음, 모델 0.5 이상만이면 1장).
-_PPE_VEST_SEEN = {}
-_PPE_VEST_SEEN_LOCK = threading.Lock()
-
-
-def ppe_vest_seen_add(camera_key, now, foot, keep_sec=3.0):
-    with _PPE_VEST_SEEN_LOCK:
-        rows = [r for r in _PPE_VEST_SEEN.get(camera_key, []) if now - r[0] <= keep_sec]
-        rows.append((now, float(foot[0]), float(foot[1])))
-        _PPE_VEST_SEEN[camera_key] = rows[-50:]
-
-
-def ppe_vest_seen_near(maps, now, foot, radius_px, max_age_sec):
-    """maps {이웃 카메라 키: 3x3 변환(이웃 발 -> 이 화면)}: 이웃이 max_age_sec 안에 조끼를 본 발을 이 화면으로 옮겨
-    foot와 radius_px 안에 있으면 True(같은 사람을 마주 보는 카메라가 조끼 입은 것으로 봄)."""
-    with _PPE_VEST_SEEN_LOCK:
-        recent = {k: [r for r in _PPE_VEST_SEEN.get(k, []) if 0 <= now - r[0] <= max_age_sec] for k in maps}
-    for k, rows in recent.items():
-        for _, x, y in rows:
-            q = maps[k] @ np.array([x, y, 1.0])
-            if abs(q[2]) > 1e-9 and math.hypot(q[0] / q[2] - foot[0], q[1] / q[2] - foot[1]) <= radius_px:
-                return True
-    return False
-
-
-class PpeGroup(SeaSideGroup):
-    """안전모·조끼 묶음(12/02 사용자: 콘 이벤트는 콘 묶음, PPE 이벤트는 콘 + PPE 카메라 묶음). 해측 묶음처럼 묶음 쿨다운
-    (group_cooldown_sec)과 나머지 카메라 그 순간 사진만 남기고, 4분할 영상은 만들지 않습니다(NPU·CPU 부하).
-    안전모와 조끼가 서로 막지 않도록 이벤트마다 묶음을 따로 둡니다. 같은 사람인지는 따지지 않습니다."""
-    KIND = "ppe_group"
-    RECORDERS = PPE_GROUP_RECORDERS
-    _groups = {}
-    _registry_lock = threading.Lock()
-
-    @classmethod
-    def for_event(cls, event_name, camera_key, cfg):
-        name = next((g for g, members in (cfg.get("groups") or {}).items() if camera_key in members), camera_key)
-        with cls._registry_lock:
-            if (event_name, name) not in cls._groups:
-                cls._groups[(event_name, name)] = cls(name, cfg)
-                logger.info(f"[PPE] {event_name} 묶음 '{name}' 시작 (카메라 {(cfg.get('groups') or {}).get(name, [camera_key])}, "
-                            f"묶음 쿨다운 {float(cfg.get('group_cooldown_sec', 30.0)):g}초)")
-            return cls._groups[(event_name, name)]
-
-    def on_event(self, camera_key, event_id):
-        """이벤트를 낸 뒤: 묶인 카메라가 2대 이상이면 나머지 카메라 그 순간 사진을 남깁니다(4분할 영상은 안 만듦)."""
-        return save_group_companions(self, camera_key, event_id) if len(self.members) >= 2 else {}
 
 
 class SeaSidePersonDetector(BaseEventDetector):
@@ -8595,9 +9454,177 @@ class SeaSidePersonDetector(BaseEventDetector):
         self.inside = {tid: s for tid, s in self.inside.items() if t - s["last"] <= gap}
         return triggered
 
+
 # ============================================================================
-# [해측 추락 방지 모듈 끝]
+# § [15/20] ppe — 안전모·조끼 미착용(no_helmet, no_vest)  (나중 파일: port_cctv/events/ppe.py)
+# § 담은 것: PPE 공용 쿨다운·묶음(PpeGroup), 조끼 이웃 카메라 나누기, PPE 크롭 도우미, NoHelmetDetector, NoVestDetector
+# § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer, plc, container_ocr, receiver_io, media, reader, events_base, cone_ng, early_depart, yt, seaside)만
 # ============================================================================
+def ppe_vehicle_boxes(hanjin_vehicles, cone_obs, fid, frame_shape, max_age_frames=10):
+    """안전모·조끼 운전석 빼기용 차량 상자(추론 화면 [x1, y1, x2, y2, 점수]): 한진 모델 차량 + 같은 카메라 콘 NG의 side
+    YT_HEADER(트럭 머리, 12/08). 트럭이 화면을 크게 가리면 한진 모델이 차량을 못 잡는데, 4호기 22·23시 녹화 판독에서
+    운전석 13장 중 한진 차량 0.3은 5장, YT_HEADER(콘 NG 기준 0.25)를 더하면 8장을 뺐고 판정이 필요한 사람 169명은 0명이 빠졌다.
+    shortcut: 콘 NG가 쉬는 동안 초당 3번만 보므로 max_age_frames(10장, 약 1초) 안 검출을 씀, 프레임 수가 아닌 시각으로 바꿀 일이 생기면 고침"""
+    rows = [[float(v) for v in b[:5]] for b in (hanjin_vehicles if hanjin_vehicles is not None else [])]
+    if cone_obs and frame_shape is not None and 0 <= fid - cone_obs.get("fid", -10 ** 9) <= max_age_frames:
+        iw, ih = cone_obs["wh"]
+        sx, sy = frame_shape[1] / float(iw), frame_shape[0] / float(ih)
+        rows += [[float(o["xyxy"][0]) * sx, float(o["xyxy"][1]) * sy, float(o["xyxy"][2]) * sx, float(o["xyxy"][3]) * sy,
+                  float(o["conf"])] for o in (cone_obs.get("others") or []) if int(o["cls"]) == SIDE_YT_HEADER_CLASS]
+    return rows
+
+
+def person_pass_model(events):
+    """카메라의 topdown 자리(검출·추적기 trk_topdown)에서 돌릴 모델 키. YT가 있으면 topdown,
+    안전모가 있으면 한진 모델, 해측만 있으면 seaside_person_model(), 모두 없으면 None."""
+    if any(name in events for name in PERSON_TOPDOWN_EVENTS if name not in HANJIN_PERSON_EVENTS):
+        return TOPDOWN_MODEL   # shortcut: 해측·안전모를 YT와 한 카메라에 켜면 topdown PERSON을 씀. 그런 카메라가 생기면 모델을 따로 돌림
+    if NO_HELMET_EVENT in events or NO_VEST_EVENT in events:
+        return HANJIN_MODEL
+    return seaside_person_model() if SEASIDE_PERSON_EVENT in events else None
+
+
+def hanjin_persons_as_topdown(rows):
+    """hanjin_cctv_v2 검출 중 사람 2종(person·signalman)만 topdown PERSON 번호로 바꿉니다(lowerbody는 11/26 결정으로 뺌).
+    단말 system_config.json에 lowerbody 점수 기준이 남아 있어도 여기서 걸러집니다. topdown 추적기·해측 판정·화면 표시를 그대로 씁니다."""
+    det = detection_array(rows)
+    det = det[np.isin(det[:, 5].astype(int), HANJIN_PERSON_IDS)].copy()
+    det[:, 5] = TOPDOWN_CLASS_NAMES.index("PERSON")
+    return det
+
+
+def helmet_on_person_crops(model, fr, src, persons, side=640, max_crops=3, center_frac=0.15, windows=None):
+    """안전모 모델을 사람 머리 둘레의 원본 해상도 side×side 크롭에서 돌리고 fr 좌표 검출 [x1, y1, x2, y2, 점수, 클래스]로 돌려줍니다(11/28).
+    전체 프레임(640)에서는 측면 카메라 머리가 약 9px라 못 찾고, 원본 1:1 크롭이면 약 26px로 찾습니다(PL64 시험: 46 사람-프레임 중
+    전체 0, 크롭 25). persons: fr 좌표 사람 검출. 사람이 없으면 돌리지 않고, 앞 크롭 가운데 가까이 있는 사람은 그 크롭으로 봅니다.
+    src(원본)가 없으면 fr에서 자릅니다."""
+    if persons is None or len(persons) == 0:
+        return np.empty((0, 6))
+    src = fr if src is None else src
+    k = src.shape[1] / fr.shape[1]
+    out, done = [], []
+    for p in sorted(persons, key=lambda p: -p[4])[:max_crops]:
+        cx, cy = (p[0] + p[2]) / 2 * k, (p[1] + center_frac * (p[3] - p[1])) * k   # 머리 쪽(사람 위 15%), 조끼는 몸(40%)
+        if any(abs(cx - x) < side * 0.35 and abs(cy - y) < side * 0.35 for x, y in done):
+            continue
+        x0 = int(np.clip(cx - side / 2, 0, max(0, src.shape[1] - side)))
+        y0 = int(np.clip(cy - side / 2, 0, max(0, src.shape[0] - side)))
+        d = detection_array(model.infer(src[y0:y0 + side, x0:x0 + side]))
+        if windows is not None:   # 이 크롭이 덮은 자리(fr 좌표): 크롭 안 사람만 "못 찾음"으로 판정하려고(조끼)
+            windows.append([x0 / k, y0 / k, (x0 + side) / k, (y0 + side) / k])
+        if len(d):
+            d = d.copy()
+            d[:, [0, 2]] = (d[:, [0, 2]] + x0) / k
+            d[:, [1, 3]] = (d[:, [1, 3]] + y0) / k
+            out.append(d)
+        done.append((cx, cy))
+    return np.vstack(out) if out else np.empty((0, 6))
+
+
+def ppe_crop_detections(model, fr, src, persons, max_persons=4):
+    """사람 크롭 PPE 모델(PPE_CROP, 0 안전모·1 맨머리·2 조끼)을 사람마다 원본 크롭(좌우 15%·위 10%·아래 5% 여유)에서 돌려
+    옛 두 모델과 같은 꼴로 돌려줍니다: (안전모 검출 [x1, y1, x2, y2, 점수, HELMET 클래스(0 helmet·1 no_helmet)],
+    조끼 검출 [..., VEST 클래스(vest)], 크롭 자리 목록). 모두 fr 좌표. 한 사람 크롭에서 안전모와 맨머리가 겹쳐 같이 나오면
+    점수가 높은 쪽만 남깁니다(후드 위 안전모처럼 둘 다 잡히는 머리). persons: fr 좌표 사람(topdown 꼴), 점수 높은 max_persons명만."""
+    if persons is None or len(persons) == 0:
+        return np.empty((0, 6)), np.empty((0, 6)), []
+    src = fr if src is None else src
+    k = src.shape[1] / fr.shape[1]
+    helm, vest, wins = [], [], []
+    vest_id = VEST_CLASS_NAMES.index("vest")
+    for p in sorted(persons, key=lambda p: -p[5] if len(p) > 6 else -p[4])[:max_persons]:
+        x1, y1, x2, y2 = (float(v) * k for v in p[:4])
+        pw, ph = x2 - x1, y2 - y1
+        X1, Y1 = int(max(0, x1 - 0.15 * pw)), int(max(0, y1 - 0.10 * ph))
+        X2, Y2 = int(min(src.shape[1], x2 + 0.15 * pw)), int(min(src.shape[0], y1 + 1.05 * ph))
+        if X2 - X1 < 4 or Y2 - Y1 < 4:
+            continue
+        d = detection_array(model.infer(src[Y1:Y2, X1:X2]))
+        wins.append([X1 / k, Y1 / k, X2 / k, Y2 / k])
+        if not len(d):
+            continue
+        d = d.copy()
+        d[:, [0, 2]] = (d[:, [0, 2]] + X1) / k
+        d[:, [1, 3]] = (d[:, [1, 3]] + Y1) / k
+        heads = [r for r in d if int(r[5]) in (0, 1)]
+        for r in heads:
+            if any(o is not r and o[4] > r[4] and calculate_iou(r[:4], o[:4]) > 0.3 for o in heads):
+                continue   # 같은 머리에 점수 높은 다른 쪽(안전모↔맨머리)이 있음
+            helm.append([*r[:5], 0 if int(r[5]) == 0 else 1])
+        vest += [[*r[:5], vest_id] for r in d if int(r[5]) == 2]
+    as_arr = lambda rows: np.array(rows, dtype=float).reshape(-1, 6)
+    return as_arr(helm), as_arr(vest), wins
+
+
+PPE_GROUP_RECORDERS = {}   # 안전모·조끼 카메라 키 -> (VideoRecorder, cam_id): 묶음 함께 저장 사진
+
+
+_PPE_SHARED = {"last": None}
+
+_PPE_SHARED_LOCK = threading.Lock()
+
+
+def ppe_shared_claim(now, cooldown_sec):
+    """안전모·조끼 공용 쿨다운(12/03 사용자 결정): 두 이벤트가 쿨다운 하나를 같이 쓰고 이 앱의 모든 카메라가 함께 셉니다.
+    한 카메라가 안전모(또는 조끼) 이벤트를 내면 cooldown_sec 동안 어떤 카메라도 안전모·조끼 이벤트를 내지 않습니다."""
+    with _PPE_SHARED_LOCK:
+        last = _PPE_SHARED["last"]
+        if last is not None and now - last < cooldown_sec:
+            return False
+        _PPE_SHARED["last"] = now
+        return True
+
+
+# 카메라끼리 조끼 입음 나누기(12/08): 카메라 키 -> 최근 [(시각, 발 x, 발 y)](추론 화면 640x360). 조끼 모델이 사람 몸에서 조끼를
+# 점수 cross_cam_min_vest_conf 이상으로 찾은 순간만 남깁니다. 몸통 색으로 본 입음은 남기지 않습니다(들고 있는 주황 물건·옆 사람
+# 조끼로 틀리는 일이 있어 4호기 22·23시 녹화 시험에서 진짜 비옷 미착용 39장 중 15장을 덮었음, 모델 0.5 이상만이면 1장).
+_PPE_VEST_SEEN = {}
+
+_PPE_VEST_SEEN_LOCK = threading.Lock()
+
+
+def ppe_vest_seen_add(camera_key, now, foot, keep_sec=3.0):
+    with _PPE_VEST_SEEN_LOCK:
+        rows = [r for r in _PPE_VEST_SEEN.get(camera_key, []) if now - r[0] <= keep_sec]
+        rows.append((now, float(foot[0]), float(foot[1])))
+        _PPE_VEST_SEEN[camera_key] = rows[-50:]
+
+
+def ppe_vest_seen_near(maps, now, foot, radius_px, max_age_sec):
+    """maps {이웃 카메라 키: 3x3 변환(이웃 발 -> 이 화면)}: 이웃이 max_age_sec 안에 조끼를 본 발을 이 화면으로 옮겨
+    foot와 radius_px 안에 있으면 True(같은 사람을 마주 보는 카메라가 조끼 입은 것으로 봄)."""
+    with _PPE_VEST_SEEN_LOCK:
+        recent = {k: [r for r in _PPE_VEST_SEEN.get(k, []) if 0 <= now - r[0] <= max_age_sec] for k in maps}
+    for k, rows in recent.items():
+        for _, x, y in rows:
+            q = maps[k] @ np.array([x, y, 1.0])
+            if abs(q[2]) > 1e-9 and math.hypot(q[0] / q[2] - foot[0], q[1] / q[2] - foot[1]) <= radius_px:
+                return True
+    return False
+
+
+class PpeGroup(SeaSideGroup):
+    """안전모·조끼 묶음(12/02 사용자: 콘 이벤트는 콘 묶음, PPE 이벤트는 콘 + PPE 카메라 묶음). 해측 묶음처럼 묶음 쿨다운
+    (group_cooldown_sec)과 나머지 카메라 그 순간 사진만 남기고, 4분할 영상은 만들지 않습니다(NPU·CPU 부하).
+    안전모와 조끼가 서로 막지 않도록 이벤트마다 묶음을 따로 둡니다. 같은 사람인지는 따지지 않습니다."""
+    KIND = "ppe_group"
+    RECORDERS = PPE_GROUP_RECORDERS
+    _groups = {}
+    _registry_lock = threading.Lock()
+
+    @classmethod
+    def for_event(cls, event_name, camera_key, cfg):
+        name = next((g for g, members in (cfg.get("groups") or {}).items() if camera_key in members), camera_key)
+        with cls._registry_lock:
+            if (event_name, name) not in cls._groups:
+                cls._groups[(event_name, name)] = cls(name, cfg)
+                logger.info(f"[PPE] {event_name} 묶음 '{name}' 시작 (카메라 {(cfg.get('groups') or {}).get(name, [camera_key])}, "
+                            f"묶음 쿨다운 {float(cfg.get('group_cooldown_sec', 30.0)):g}초)")
+            return cls._groups[(event_name, name)]
+
+    def on_event(self, camera_key, event_id):
+        """이벤트를 낸 뒤: 묶인 카메라가 2대 이상이면 나머지 카메라 그 순간 사진을 남깁니다(4분할 영상은 안 만듦)."""
+        return save_group_companions(self, camera_key, event_id) if len(self.members) >= 2 else {}
 
 
 EDGE_PX = 3   # 사람 상자가 화면 좌우 끝에서 이 픽셀 안이면 잘린 사람으로 봄(안전모·조끼 색 판정 안 함, 12/01)
@@ -9045,6 +10072,34 @@ class NoVestDetector(NoHelmetDetector):
         return False
 
 
+# ============================================================================
+# § [16/20] registry — 이벤트 목록  (나중 파일: port_cctv/events/registry.py)
+# § 담은 것: EVENT_REGISTRY(이벤트 이름 → 판정기 클래스), 이벤트별 모델 고르기, 옛 이벤트 빼기
+# § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer, plc, container_ocr, receiver_io, media, reader, events_base, cone_ng, early_depart, yt, seaside, ppe)만
+# § 나눌 때: 새 이벤트는 판정기 클래스를 만들고 여기 한 줄 더함
+# ============================================================================
+def event_model_keys(events):
+    """설정된 이벤트가 쓰는 메인·topdown 모델 키입니다(NPU에 올릴 모델).
+    YT: topdown(같은 엔진을 같이 씀).
+    콘 NG의 side·cone 모델은 ConeObserver가 올립니다(NG 사진 블러용 사람도 side). 매 프레임 돌리는 것은
+    main의 run_camera_inference입니다."""
+    keys = []
+    if any(name in events for name in PERSON_TOPDOWN_EVENTS if name not in HANJIN_PERSON_EVENTS):
+        keys.append(TOPDOWN_MODEL)
+    if SEASIDE_PERSON_EVENT in events and seaside_person_model() not in keys:
+        keys.append(seaside_person_model())
+    if (NO_HELMET_EVENT in events or NO_VEST_EVENT in events) and SYS_CFG["models"].get(PPE_CROP_MODEL):
+        # 사람 크롭 PPE 모델 하나가 안전모·조끼를 같이 봅니다(ppe_crop_detections).
+        keys += [key for key in (HANJIN_MODEL, PPE_CROP_MODEL) if key not in keys]
+        return keys
+    if NO_HELMET_EVENT in events:
+        # 시작할 때 모든 카메라 이벤트를 합쳐 부르므로(load_event_models), 다른 카메라에 YT가 있어도 한진 모델을 올립니다.
+        keys += [key for key in (HANJIN_MODEL, HELMET_MODEL) if key not in keys]
+    if NO_VEST_EVENT in events:
+        keys += [key for key in (HANJIN_MODEL, VEST_MODEL) if key not in keys]
+    return keys
+
+
 EVENT_REGISTRY = {
     CONE_NG_EVENT: ConeNgDetector,
     YT_HEAD_CRUSH_EVENT: YTHeadCrushDetector,
@@ -9079,1114 +10134,24 @@ def receiver_url_warning(url):
     return (f"[RECEIVER] 관제 주소가 PCTC 주소 형태(/pctc/)가 아닙니다: {url or '(비어 있음)'}. 예전 HJIT 설정이 남았으면 "
             f"마법사나 system_config.json receiver.base_url을 고치세요(기본값 {RECEIVER_DEFAULT_URL}).")
 
-# ==========================================
-# [9] 터미널 마법사 및 설정 UI
-# ==========================================
-def _flush_terminal_input():
-    """원격 터미널에서 다음 질문으로 넘어온 잔여 키 입력을 비웁니다."""
-    try:
-        if not sys.stdin or not sys.stdin.isatty():
-            return
-        import termios
-        termios.tcflush(sys.stdin, termios.TCIFLUSH)
-    except Exception as e:
-        logger.debug(f"터미널 입력 버퍼 정리 실패: {e}")
 
-def _flush_cv2_key_buffer(duration_sec=0.10):
-    """OpenCV 창에 남은 Enter/ESC 키 이벤트가 다음 단계로 넘어가지 않게 비웁니다."""
-    end_time = time.time() + max(0.0, float(duration_sec))
-    while time.time() < end_time:
-        try:
-            cv2.waitKey(1)
-        except Exception:
-            break
-        time.sleep(0.01)
-
-def guard_interactive_input():
-    # RDP/VNC/SSH 환경에서는 키 입력이 늦게 도착해 다음 input/ROI 창에 들어가는 경우가 있습니다.
-    # 짧게 기다린 뒤 OpenCV 키 큐와 터미널 입력 큐를 비워 연속 Enter 오입력을 줄입니다.
-    guard_sec = max(0.0, float(SYS_CFG["INTERACTIVE_INPUT_GUARD_SEC"]))
-    if guard_sec > 0:
-        time.sleep(guard_sec)
-    _flush_cv2_key_buffer(min(0.15, guard_sec if guard_sec > 0 else 0.10))
-    _flush_terminal_input()
-
-def guarded_input(prompt):
-    guard_interactive_input()
-    return input(prompt)
-
-def capture_snapshot(url):
-    """설정 마법사용 스냅샷 캡처"""
-    try:
-        cap = cv2.VideoCapture(sanitize_camera_url(url), cv2.CAP_FFMPEG)
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        if not cap.isOpened():
-            return None
-        ret, frame = cap.read()
-        cap.release()
-        return frame if ret else None
-    except Exception as e:
-        logger.error(f"스냅샷 캡처 실패: {e}")
-        return None
-
-def get_roi_points_scaled(frame, title, required=False):
-    """마우스 클릭으로 다각형 ROI(관심 영역)를 받습니다."""
-    pts = []
-    orig_h, orig_w = frame.shape[:2]
-    scale = 960 / orig_w
-    disp_h = int(orig_h * scale)
-    disp_frame = cv2.resize(frame, (960, disp_h))
-
-    guard_interactive_input()
-
-    cv2.namedWindow(title)
-    def mouse_cb(e, x, y, f, p):
-        if e == cv2.EVENT_LBUTTONDOWN:
-            pts.append([int(x / scale), int(y / scale)])
-
-    cv2.setMouseCallback(title, mouse_cb)
-
-    if required:
-        logger.info(f"'{title}' 설정 - 경계를 따라 3개 이상의 점을 클릭하십시오. (Enter: 완료, ESC: 이 카메라 설정 취소)")
-    else:
-        logger.info(f"'{title}' 설정 - 화면을 클릭하여 점을 찍으십시오. (전체 화면 적용 시 그냥 Enter 또는 ESC)")
-
-    while True:
-        temp = disp_frame.copy()
-        dp = [[int(p[0] * scale), int(p[1] * scale)] for p in pts]
-
-        if len(dp) > 0:
-            cv2.polylines(temp, [np.array(dp, np.int32)], True, (0, 255, 0), 2)
-
-        cv2.imshow(title, temp)
-        k = cv2.waitKey(1)
-        if k == 13: # Enter
-            if required and polygon_contour(pts) is None:
-                logger.warning("면적이 있는 다각형이 필요합니다. 점을 추가하거나 ESC로 취소하십시오.")
-                continue
-            break
-        if k == 27: # ESC
-            pts = []
-            break
-
-    cv2.destroyWindow(title)
-    guard_interactive_input()
-    return normalize_roi_points(pts, orig_w, orig_h)
-
-def get_numbered_points(frame, title, count):
-    """번호를 붙여 보여 주며 점 count개를 클릭받습니다(Backspace 마지막 점 지우기, Enter 완료, ESC 취소).
-    반환 정규화 점 목록(취소하면 None)."""
-    pts = []
-    orig_h, orig_w = frame.shape[:2]
-    scale = 960 / orig_w
-    disp_frame = cv2.resize(frame, (960, int(orig_h * scale)))
-    guard_interactive_input()
-    cv2.namedWindow(title)
-
-    def mouse_cb(e, x, y, f, p):
-        if e == cv2.EVENT_LBUTTONDOWN and len(pts) < count:
-            pts.append([int(x / scale), int(y / scale)])
-
-    cv2.setMouseCallback(title, mouse_cb)
-    while True:
-        temp = disp_frame.copy()
-        for i, (x, y) in enumerate(pts):
-            pt = (int(x * scale), int(y * scale))
-            cv2.circle(temp, pt, 5, (0, 0, 255), -1)
-            cv2.putText(temp, str(i + 1), (pt[0] + 7, pt[1] - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 3)
-            cv2.putText(temp, str(i + 1), (pt[0] + 7, pt[1] - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 1)
-        if len(pts) >= 2:
-            cv2.line(temp, (int(pts[0][0] * scale), int(pts[0][1] * scale)),
-                     (int(pts[1][0] * scale), int(pts[1][1] * scale)), (255, 0, 0), 2)
-        cv2.imshow(title, temp)
-        k = cv2.waitKey(1)
-        if k == 13:
-            if len(pts) < count:
-                logger.warning(f"점 {count}개가 필요합니다(지금 {len(pts)}개).")
-                continue
-            break
-        if k == 8 and pts:
-            pts.pop()
-        if k == 27:
-            pts = None
-            break
-    cv2.destroyWindow(title)
-    guard_interactive_input()
-    return None if pts is None else normalize_roi_points(pts, orig_w, orig_h)
-
-
-def run_wizard_seaside_setup(frame, ip, old_cfg=None):
-    """해측 추락 방지 카메라 설정(거리 측정 없음): 사람 위치 기준을 고르고 위험 구역과 크레인 구조물 제외 구역을 그립니다.
-    반환 cameras.json event_config.seaside_person 값(취소하면 None). 사람 위치는 비스듬히 보면 박스 아래(b),
-    바로 위에서 내려다보면 박스 가운데(c)로 잽니다."""
-    old_cfg = {k: v for k, v in (old_cfg or {}).items() if k not in SEASIDE_OLD_KEYS}
-    if old_cfg.get("zone_norm") and guarded_input(
-            f"[{ip}] 기존 해측 설정(위험 구역)을 그대로 쓸까요? [Y/n]: ").strip().lower() != 'n':
-        return old_cfg
-    foot = "center" if guarded_input(f"[{ip}] 사람 위치: 박스 아래 b(비스듬히 볼 때, 기본) / 박스 가운데 c(바로 위에서 볼 때): "
-                                     ).strip().lower() == 'c' else "bottom"
-    zone = get_roi_points_scaled(frame, f"Seaside danger zone - CAM: {ip}", required=True)
-    if polygon_contour(zone) is None:
-        return None
-    excludes = [p for p in (old_cfg.get("exclude_polys_norm") or []) if len(p) >= 3]
-    ans = guarded_input(f"[{ip}] 크레인 구조물 제외 구역 (기존 {len(excludes)}개) 그대로 엔터 / 새로 그리기 y / 모두 지우기 0: ").strip().lower()
-    if ans == '0':
-        excludes = []
-    elif ans == 'y':
-        excludes = []
-        while True:
-            poly = get_roi_points_scaled(frame, f"Seaside exclude {len(excludes) + 1} - CAM: {ip}")
-            if polygon_contour(poly) is not None:
-                excludes.append(poly)
-            if guarded_input("   제외 구역을 더 그릴까요? [y/N]: ").strip().lower() != 'y':
-                break
-    return {"foot": foot, "zone_norm": zone, "exclude_polys_norm": excludes}
-
-
-def run_wizard_batch_mode(rtsp_list, existing_configs=None):
-    logger.info("=== 설정 마법사 시작 ===")
-    # 기존 설정을 복사해 둡니다. 마법사에서 고르지 않은 카메라는 그대로 두고, 다시 정한 카메라만 새로 씁니다.
-    configs = existing_configs.copy() if existing_configs else {}
-
-    for i in range(0, len(rtsp_list), BATCH_SIZE):
-        batch = rtsp_list[i : i + BATCH_SIZE]
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-            frames = list(executor.map(capture_snapshot, batch))
-
-        display = []
-        for frm in frames:
-            if frm is None:
-                blk = np.zeros((360, 640, 3), dtype=np.uint8)
-                cv2.putText(blk, "Conn Fail", (50, 180), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 1)
-                display.append(blk)
-            else:
-                display.append(frm)
-
-        mosaic = create_mosaic_image(display)
-        cols = max(1, math.ceil(math.sqrt(len(display))))
-        rows = max(1, math.ceil(len(display) / cols))
-        cw = SCREEN_WIDTH // cols
-        ch = SCREEN_HEIGHT // rows
-
-        for idx in range(len(display)):
-            r, c = divmod(idx, cols)
-            cx, cy = c * cw, r * ch
-            cv2.rectangle(mosaic, (cx, cy), (cx + 50, cy + 50), (255, 255, 255), -1)
-
-            # 배치 안 번호가 아니라 CSV 전체 기준 번호
-            abs_cam_id = i + idx + 1
-            cv2.putText(mosaic, str(abs_cam_id), (cx + 10, cy + 40), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 0), 1)
-
-        cv2.imshow("Select Cameras", mosaic)
-        cv2.waitKey(1)
-
-        # 입력 안내도 CSV 전체 기준 번호
-        example_ids = f"{i+1},{i+2}" if len(batch) > 1 else f"{i+1}"
-        sel = guarded_input(f">> [Batch {i//BATCH_SIZE + 1}] 설정할 카메라 번호 (예: {example_ids} / 건너뛰기: 엔터): ").strip()
-        if not sel:
-            continue
-
-        try:
-            nums = [int(s.strip()) for s in sel.split(',')]
-            for n in nums:
-                # 입력한 CSV 기준 번호를 이 배치 안 위치로 바꿉니다.
-                local_idx = n - i - 1
-                if 0 <= local_idx < len(batch) and frames[local_idx] is not None:
-                    url = batch[local_idx]
-                    ip = extract_ip(url)
-
-                    menu = list(WIZARD_EVENT_MENU.items())
-                    print(f"[{ip}] " + " ".join(f"{n}.{label}" for n, (_, label) in enumerate(menu, 1)))
-                    evts = guarded_input(f"[{ip}] 이벤트 선택 (예: 1,2): ")
-                    selected_events = {s.strip() for s in evts.split(',') if s.strip()}
-                    events = [name for n, (name, _) in enumerate(menu, 1) if str(n) in selected_events]
-
-                    roi_p = []
-
-                    if YT_HEAD_CRUSH_EVENT in events:
-                        # YT 작업 차선 ROI(초록, 선택): 있으면 그 안의 YT만 감시하고, 없으면 화면 전체를 감시합니다.
-                        if guarded_input("YT 작업 차선 ROI(초록)를 설정하시겠습니까? (없으면 화면 전체 감시) [y/N]: ").strip().lower() == 'y':
-                            roi_p = get_roi_points_scaled(frames[local_idx], f"YT Work Lane (green) - CAM: {ip}")
-                    elif not events or NO_HELMET_EVENT in events or NO_VEST_EVENT in events:
-                        # 안전모·조끼: ROI가 있으면 발과 머리가 그 안인 사람만 봄(없으면 화면 전체). 이벤트 없는 카메라(언더 실빔 등)는
-                        # 화면(노랑)·관제 ROI 사진에만 씀(12/12 사용자)
-                        what = "안전모·조끼는 이 안의 사람만 판정, 없으면 화면 전체" if events else "화면 표시용, 판정 없음"
-                        if guarded_input(f"ROI(노랑)를 설정하시겠습니까? ({what}) [y/N]: ").strip().lower() == 'y':
-                            roi_p = get_roi_points_scaled(frames[local_idx], f"ROI (yellow) - CAM: {ip}")
-                    # 콘 미제거 출차는 ROI 없이 화면 전체에서 컨테이너·콘을 찾습니다.
-                    # YT 위험구역(5번, 노랑)은 그리지 않습니다. 감시가 시작되면 빈 샤시로 자동으로 만듭니다.
-                    old_conf = configs.get(ip) or {}
-                    seaside_cfg = None
-                    if SEASIDE_PERSON_EVENT in events:
-                        # 해측: 안벽 끝선·바다 쪽 점·위험 구역을 그립니다(거리 측정 없음). 취소하면 기존 설정 유지.
-                        old_seaside = ((configs.get(ip) or {}).get("event_config") or {}).get(SEASIDE_PERSON_EVENT)
-                        seaside_cfg = run_wizard_seaside_setup(frames[local_idx], ip, old_seaside)
-                        if seaside_cfg is None:
-                            logger.info(f"[CAM:{ip}] 해측 설정을 취소했습니다. 기존 설정을 유지합니다.")
-                            continue
-
-                    # 다시 정한 카메라는 예전 설정 위에 덧쓰지 않고 새로 씁니다.
-                    # 관제 전송 켜짐·꺼짐(receiver_event_status, 사람이 적는 값)은 새로 고른 이벤트 것만 남깁니다.
-                    old_status = (configs.get(ip) or {}).get("receiver_event_status")
-                    configs[ip] = {
-                        "url": url,
-                        "events": events,
-                        "roi_poly_norm": roi_p,
-                        "roi_lines_norm": []
-                    }
-                    event_cfg = {}
-                    if seaside_cfg is not None:
-                        event_cfg[SEASIDE_PERSON_EVENT] = seaside_cfg
-                    old_early = (old_conf.get("event_config") or {}).get(EARLY_DEPART_EVENT)
-                    if EARLY_DEPART_EVENT in events and old_early:
-                        # 작업중 트럭출발 카메라별 설정(사람이 적은 값)은 다시 정해도 그대로 둡니다.
-                        event_cfg[EARLY_DEPART_EVENT] = old_early
-                    for name in (NO_HELMET_EVENT, NO_VEST_EVENT):
-                        # 안전모·조끼 카메라별 설정(조끼 cross_cam_maps·vest_infer_interval_sec 등 사람이 적은 값)도 그대로 둡니다.
-                        old_ppe = (old_conf.get("event_config") or {}).get(name)
-                        if name in events and old_ppe:
-                            event_cfg[name] = old_ppe
-                    if event_cfg:
-                        configs[ip]["event_config"] = event_cfg
-                    if isinstance(old_status, dict):
-                        kept_status = {name: on for name, on in old_status.items() if name in events}
-                        if kept_status:
-                            configs[ip]["receiver_event_status"] = kept_status
-                    # 관제 전송 꺼짐 시간대(receiver_event_off_hours): 기본값이 있는 이벤트를 고르면 그 값을 적고, 전에 적어 둔
-                    # 값은 그대로 둡니다.
-                    off_hours = wizard_receiver_off_hours(events, old_conf.get("receiver_event_off_hours"))
-                    # 현장 스피커 방송(speaker_enable·ip_speaker·sound): 방송하는 이벤트 카메라에 묻지 않고
-                    # false·"none"·"none"으로 적어 둡니다(사람이 나중에 채움).
-                    configs[ip].update(wizard_site_sound(events, old_conf))
-                    if off_hours:
-                        configs[ip]["receiver_event_off_hours"] = off_hours
-                        print(f"[{ip}] 관제 전송 꺼짐 시간대: "
-                              + ", ".join(f"{name} {'~'.join(map(str, hours))}" for name, hours in off_hours.items())
-                              + " (이 시간대에는 판정만 하고 관제로 보내지 않습니다. cameras.json receiver_event_off_hours에서 고칩니다)")
-        except Exception as e:
-            logger.error(f"마법사 설정 중 오류 발생: {e}")
-
-    cv2.destroyWindow("Select Cameras")
-    return configs
-
-
-# 마법사 이벤트 메뉴(번호 = 순서): {이벤트: 표시 이름}. 안전모·조끼 카메라 묶음은 system_config.json
-# event_config.no_helmet.groups와 no_vest.groups(PpeGroup, 이벤트마다 따로 읽음)에 같은 묶음을 손으로 적습니다.
-WIZARD_EVENT_MENU = {CONE_NG_EVENT: "콘 미제거 출차", YT_HEAD_CRUSH_EVENT: "YT 헤드압착", YT_ZONE_PERSON_EVENT: "YT 위험구역 사람 진입",
-                     SEASIDE_PERSON_EVENT: "해측 추락 방지", EARLY_DEPART_EVENT: "작업중 트럭출발 감지",
-                     NO_HELMET_EVENT: "안전모 미착용", NO_VEST_EVENT: "안전조끼 미착용"}
-# 카메라 여러 대를 한 묶음(크레인 하나)으로 판정하는 이벤트: {이벤트: (마법사 표시 이름, 묶음 영상 칸 수)}.
-# 묶음은 event_config.<이벤트>.groups {"묶음 이름": [카메라 키(IP), ...]}에 저장합니다. 다른 이벤트는 카메라마다 판정합니다.
-GROUP_EVENTS = {CONE_NG_EVENT: ("콘 미제거 출차", 4), SEASIDE_PERSON_EVENT: ("해측 추락 방지", 4),
-                EARLY_DEPART_EVENT: ("작업중 트럭출발 감지", 4)}
-
-
-def save_event_groups(event_name, groups):
-    """event_config.<이벤트>.groups를 실행 중 설정(SYS_CFG)과 system_config.json에 함께 씁니다."""
-    SYS_CFG["event_config"][event_name]["groups"] = groups
-    try:
-        with open(CONFIG_COMMON_FILE, 'r', encoding='utf-8') as f:
-            cfg = json.load(f)
-        cfg.setdefault("event_config", {}).setdefault(event_name, {})["groups"] = groups
-        with open(CONFIG_COMMON_FILE, 'w', encoding='utf-8') as f:
-            json.dump(cfg, f, indent=4, ensure_ascii=False)
-    except Exception as e:
-        logger.error(f"system_config.json에 묶음 저장 실패({event_name}): {e}")
-
-
-
-
-def wizard_receiver_url():
-    """마법사 첫 단계: PCTC 관제 receiver 주소를 정해 실행 중 설정(SYS_CFG)과 system_config.json에 씁니다.
-    기본값은 지금 주소(현장에서 바꾼 주소를 지키려고)이고, 예전 설정에 남은 현장 고르기 값(receiver.site)은 지웁니다."""
-    default_url = str(SYS_CFG["receiver"]["base_url"] or "").strip() or RECEIVER_DEFAULT_URL
-    while True:
-        url = guarded_input(f">> PCTC 관제 주소 [엔터={default_url}]: ").strip() or default_url
-        if url.startswith(("http://", "https://")):
-            break
-        print("   http:// 또는 https://로 시작하는 주소를 넣으세요.")
-    SYS_CFG["receiver"]["base_url"] = url
-    SYS_CFG["receiver"].pop("site", None)
-    try:
-        with open(CONFIG_COMMON_FILE, 'r', encoding='utf-8') as f:
-            cfg = json.load(f)
-        receiver = cfg.setdefault("receiver", {})
-        receiver["base_url"] = url
-        receiver.pop("site", None)
-        with open(CONFIG_COMMON_FILE, 'w', encoding='utf-8') as f:
-            json.dump(cfg, f, indent=4, ensure_ascii=False)
-    except Exception as e:
-        logger.error(f"system_config.json에 관제 주소 저장 실패: {e}")
-    logger.info(f"[RECEIVER] base_url={url}")
-
-
-def run_wizard_groups(rtsp_list, configs):
-    """마법사 마지막 단계: 묶음 이벤트(GROUP_EVENTS)를 고른 카메라가 2대 이상이면 묶음을 정합니다.
-    번호는 마법사·관제(cctvId)와 같은 cameras.csv 순서 번호입니다. 기본값은 지금 묶음, 없으면 전부를 크레인 하나로."""
-    crane = str(SYS_CFG.get("crane_id") or "").strip() or "crane1"
-    for event_name, (label, tiles) in GROUP_EVENTS.items():
-        cams = {i + 1: extract_ip(url) for i, url in enumerate(rtsp_list)
-                if event_name in ((configs.get(extract_ip(url)) or {}).get("events") or [])}
-        if len(cams) < 2:
-            continue
-        num_of = {ip: n for n, ip in cams.items()}
-        current = [[num_of[k] for k in members if k in num_of]
-                   for members in (SYS_CFG["event_config"][event_name].get("groups") or {}).values()]
-        current = [g for g in current if len(g) >= 2] or [sorted(cams)]
-        show = lambda gs: "; ".join(",".join(map(str, g)) for g in gs)
-        print(f"\n[{label}] 카메라 " + ", ".join(f"{n}({ip})" for n, ip in sorted(cams.items())))
-        print(f"   한 묶음 = 크레인 하나(같은 작업을 함께 판정). 묶음 영상은 앞 {tiles}대를 적은 순서대로 칸에 넣습니다.")
-        while True:
-            ans = guarded_input(f">> 묶음 [{show(current)}] 그대로면 엔터 / 다시 정하려면 번호 "
-                                f"(예: 1,2,3,4  여러 묶음 1,2;3,4  묶지 않음 0): ").strip()
-            if not ans:
-                chosen = current
-            elif ans == "0":
-                chosen = []
-            else:
-                try:
-                    chosen = [[int(s) for s in part.split(',') if s.strip()] for part in ans.split(';') if part.strip()]
-                except ValueError:
-                    print("   숫자와 , ; 만 적어 주세요.")
-                    continue
-                flat = [n for g in chosen for n in g]
-                if any(n not in cams for n in flat) or len(flat) != len(set(flat)) or any(len(g) < 2 for g in chosen):
-                    print(f"   {sorted(cams)} 중에서, 한 번씩만, 묶음마다 2대 이상 적어 주세요.")
-                    continue
-            break
-        names = [crane] if len(chosen) == 1 else [f"{crane}_{k + 1}" for k in range(len(chosen))]
-        groups = {name: [cams[n] for n in g] for name, g in zip(names, chosen)}
-        save_event_groups(event_name, groups)
-        logger.info(f"[WIZARD] {label} 묶음: " + (", ".join(f"{name}={g}" for name, g in zip(names, chosen)) or "없음"))
-        for g in chosen:
-            if len(g) > tiles:
-                logger.warning(f"[WIZARD] {label} 묶음 {g}: 판정은 모두 함께 하지만 묶음 영상에는 앞 {tiles}대만 들어갑니다.")
-
-# ==========================================
-# [10] 카메라 제어 (FrameReader / Camera)
-# ==========================================
-
-
-
-
-class FrameReader:
-    """모든 카메라 공통 영상 수신기. 이벤트가 stream_reader를 바꾸지 않으면 이 수신기로 받습니다(BaseEventDetector.stream_spec).
-
-    카메라마다 같은 방식이고, 다른 것은 숫자 두 개(max_fps 초당 장수, source_max_width 그림 가로 상한)뿐입니다.
-    카메라가 자기 이벤트들이 적어 둔 값을 모아 정합니다(Camera._reader_spec).
-    - GStreamer(기본): GPU 디코딩 → GPU 메모리에 있을 때 초당 max_fps장만 남김(버리기만 하고 같은 그림을 복제하지 않음)
-      → GPU에서 크기 조절·NV12 → 남긴 장만 내려받기 → 1장짜리 대기 칸(파이썬이 늦게 읽으면 다 만든 오래된 그림을
-      통째로 버려 디코더·네트워크 수신이 멈추지 않음) → 파이프 → 파이썬(1MB 파이프, 미리 잡아 둔 버퍼에 바로 읽기)
-    - 대체 경로(GStreamer가 안 될 때): FFmpeg VAAPI 파이프 → OpenCV. 대체 경로도 초당 max_fps장만 넘깁니다.
-    - 읽는 쪽: read(include_source)는 (추론용 프레임, fid, 연결 여부[, 원본 프레임]), get_frame_meta(fid)는 받은 시각 등입니다.
-    자기 수신 방식이 있는 이벤트는 이 클래스를 물려받은 수신기를 씁니다(지금은 없음)."""
-    # OpenCV 대체 경로에서 프레임 PTS(CAP_PROP_POS_MSEC)도 기록할지. 물려받은 수신기가 켜는 자리입니다.
-    _OPENCV_PTS = False
-
-    def __init__(self, url, ip, max_fps=None, source_max_width=720, inference_size=None, start=True):
-        self.url = apply_camera_password(sanitize_camera_url(url))
-        self.ip = ip
-        # 초당 받는 장수 상한(None = 전부)과 디코더 출력(원본 프레임) 가로 상한. Camera._reader_spec이 정합니다.
-        self.max_fps = max_fps
-        self.source_max_width = source_max_width
-        # 추론용 프레임 크기 상한 (w, h). None이면 원본 프레임을 그대로 추론에 씁니다.
-        self.inference_size = inference_size
-        # 추론용 프레임 축소 보간. 콘 전용 카메라는 이 프레임을 얼굴·녹화·화면에만 써서 Camera가 INTER_LINEAR로 바꿉니다.
-        self.inference_interp = cv2.INTER_AREA
-        self.frame = None
-        self.source_frame = None
-        self.source_shape = None
-        self.fid = 0
-        # 최신 프레임 1개만 들고, 받은 시각 같은 정보는 fid별 메타로 따로 둡니다.
-        self.frame_meta = None
-        self._frame_meta_history = deque(maxlen=256)
-        self._seq = 0
-        self._last_read_seq = 0
-        self.running = True
-        self.connected = False
-        self.last_t = time.time()
-        self.lock = threading.Lock()
-        self.decode_cfg = SYS_CFG["video_decode"]
-        self._decode_mode = "init"
-        self._decode_restarts = 0
-        self._pipeline_started_mono = time.monotonic()
-        # GStreamer에서 첫 프레임을 연속으로 못 받으면 그 시각까지 GStreamer를 건너뜁니다(_run_gstreamer_pipe).
-        self._gst_skip_until = 0.0
-        self._gst_no_frame_count = 0
-        # 끄는 중(종료 신호로 ffprobe가 끝남) 표시. _stopping이 한 번 읽고 지웁니다.
-        self._probe_stopped_by_signal = False
-        self._stream_warn_startup = 0
-        self._stream_warn_runtime = 0
-        self._stats_window_start = time.monotonic()
-        self._stats_frames = 0
-        self._stats_reads = 0
-        self._stats_dropped = 0
-        self._stats_dropped_total = 0
-
-        if start:
-            threading.Thread(target=self._run, daemon=True).start()
-
-    def _publish_frame(self, fr, source_fr, pts=None, is_key=None):
-        """디코딩된 최신 프레임으로 바꿉니다. 이전 프레임을 아무도 읽지 않았다면 드롭으로 셉니다(read).
-        공통 수신기는 PTS 대신 받은 시각(recv_monotonic)을 남깁니다(_pts_meta)."""
-        recv_mono = time.monotonic()
-        with self.lock:
-            self._seq += 1
-            pts_meta = self._pts_meta(pts, recv_mono)
-            self.fid += 1
-            meta = {
-                "fid": self.fid,
-                "seq": self._seq,
-                "pts": pts_meta["pts"],
-                "pts_smoothed": pts_meta["pts_smoothed"],
-                "frame_interval": pts_meta["frame_interval"],
-                "pts_lag": pts_meta["pts_lag"],
-                "is_key": is_key,
-                "recv_monotonic": recv_mono,
-                "recv_time": time.time(),
-                "ring_dir": pts_meta["ring_dir"],
-            }
-            self.frame = fr
-            self.source_frame = source_fr
-            self.frame_meta = meta
-            self._frame_meta_history.append(meta)
-            self.last_t = time.time()
-            self._stats_frames += 1
-        self._maybe_log_stream_stats()
-
-    def _pts_meta(self, pts, recv_mono):
-        """프레임 메타의 PTS 칸. 공통 수신기는 PTS를 남기지 않습니다."""
-        return {"pts": None, "pts_smoothed": None, "frame_interval": None, "pts_lag": None, "ring_dir": None}
-
-    def _maybe_log_stream_stats(self):
-        now = time.monotonic()
-        elapsed = now - self._stats_window_start
-        if elapsed < max(5.0, float(self.decode_cfg["stats_log_interval_sec"])):
-            return
-        with self.lock:
-            frames, reads, dropped = self._stats_frames, self._stats_reads, self._stats_dropped
-            pending = 1 if self._seq > self._last_read_seq else 0
-            meta = self.frame_meta or {}
-            self._stats_frames = self._stats_reads = self._stats_dropped = 0
-            self._stats_window_start = now
-        interval = meta.get("frame_interval")
-        lag = meta.get("pts_lag")
-        # 값이 있을 때만 붙입니다: PTS(GStreamer 경로는 없음), HEVC 경고(H.264면 늘 0).
-        # reconnects는 처음 연결을 빼고 다시 연결한 횟수입니다(_decode_restarts는 연결할 때마다 셈).
-        extra = ""
-        if interval:
-            extra += f" pts_interval_ms={interval * 1000:.2f}"
-        if lag is not None:
-            extra += f" pts_lag_ms={lag * 1000:.0f}"
-        if self._stream_warn_startup or self._stream_warn_runtime:
-            extra += f" hevc_warn_startup={self._stream_warn_startup} hevc_warn_runtime={self._stream_warn_runtime}"
-        logger.info(
-            "[STREAM STATS] CAM:%s mode=%s decode_fps=%.1f read_fps=%.1f dropped=%d dropped_total=%d "
-            "pending=%d reconnects=%d%s",
-            self.ip, self._decode_mode, frames / elapsed, reads / elapsed, dropped, self._stats_dropped_total,
-            pending, max(0, self._decode_restarts - 1), extra
-        )
-    def get_frame_meta(self, fid):
-        """fid에 해당하는 수신 PTS/드롭 정보를 돌려줍니다. 오래되어 밀려났으면 None입니다."""
-        with self.lock:
-            for meta in reversed(self._frame_meta_history):
-                if meta["fid"] == fid:
-                    return dict(meta)
-        return None
-    def _inference_frame(self, source_fr):
-        """원본 프레임을 모델 입력(inference_size) 안에 비율 유지로 줄인 추론용 프레임. 이미 작거나 크기가 없으면 원본 그대로."""
-        if not self.inference_size:
-            return source_fr
-        h, w = source_fr.shape[:2]
-        in_w, in_h = self.inference_size
-        ratio = min(in_w / float(w), in_h / float(h))
-        if ratio >= 1.0:
-            return source_fr
-        size = (max(1, int(round(w * ratio))), max(1, int(round(h * ratio))))
-        return cv2.resize(source_fr, size, interpolation=self.inference_interp)
-    def read(self, include_source=False):
-        with self.lock:
-            if self._seq > self._last_read_seq:
-                # 읽기 전에 덮어쓴 프레임은 최신 프레임 유지 정책으로 버려진 것입니다.
-                if self._last_read_seq > 0:
-                    skipped = self._seq - self._last_read_seq - 1
-                    self._stats_dropped += skipped
-                    self._stats_dropped_total += skipped
-                self._last_read_seq = self._seq
-                self._stats_reads += 1
-            if include_source:
-                return self.frame, self.fid, self.connected, self.source_frame
-            return self.frame, self.fid, self.connected
-
-    def _mask_pipeline_text(self, text):
-        return re.sub(r"(?i)(rtsp://)([^/@\s]+)@", r"\1***@", str(text))
-
-    def _short_external_output(self, text, limit=800):
-        if isinstance(text, bytes):
-            text = text.decode("utf-8", "replace")
-        text = self._mask_pipeline_text(str(text or "").strip())
-        text = re.sub(r"\s+", " ", text)
-        if len(text) > limit:
-            return text[:limit] + "..."
-        return text
-
-    def _ensure_clean_url(self, context):
-        clean_url = sanitize_camera_url(self.url)
-        if clean_url != self.url:
-            logger.warning(
-                f"[CAM:{self.ip}] {context} sanitized runtime stream URL: "
-                f"{self._mask_pipeline_text(repr(self.url))} -> "
-                f"{self._mask_pipeline_text(repr(clean_url))}"
-            )
-            self.url = clean_url
-        return self.url
-
-    def _drain_binary_log_pipe(self, pipe, line_buffer):
-        try:
-            for raw_line in iter(pipe.readline, b""):
-                line = self._short_external_output(raw_line)
-                if line:
-                    line_buffer.append(line)
-        except Exception:
-            pass
-        finally:
-            try:
-                pipe.close()
-            except Exception:
-                pass
-
-    def _set_decode_pipeline(self, mode):
-        """수신 경로가 (다시) 시작될 때: 경로 이름(통계 로그), 연결 횟수, 시작 시각."""
-        self._decode_mode = mode
-        self._decode_restarts += 1
-        self._pipeline_started_mono = time.monotonic()
-
-    def _open_capture(self):
-        cap = cv2.VideoCapture()
-        cap.open(self.url, cv2.CAP_FFMPEG, [
-            cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_NONE,
-            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
-            cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000,
-        ])
-        if cap.isOpened():
-            self._set_decode_pipeline("opencv_ffmpeg_cpu")
-        return cap
-
-    def _should_use_ffmpeg_vaapi_pipe(self):
-        backend = str(self.decode_cfg["backend"]).strip().lower()
-        if backend in ("opencv", "cv2", "ffmpeg_opencv", "gstreamer", "gst", "gst_vaapi"):
-            return False
-
-        mode = str(self.decode_cfg["hw_acceleration"]).strip().lower()
-        if mode in ("", "none", "off", "cpu", "false", "0"):
-            return False
-
-        if not sys.platform.startswith("linux"):
-            return False
-
-        hw_device = str(self.decode_cfg["hw_device"]).strip()
-        if mode not in ("auto", "vaapi") or not hw_device or not os.path.exists(hw_device):
-            return False
-
-        return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
-
-    def _should_use_gstreamer_pipe(self):
-        backend = str(self.decode_cfg["backend"]).strip().lower()
-        if backend in ("opencv", "cv2", "ffmpeg_opencv", "ffmpeg", "ffmpeg_vaapi", "vaapi"):
-            return False
-
-        # 첫 프레임이 연속으로 안 나오면 5분 동안 GStreamer를 건너뜁니다.
-        if time.time() < self._gst_skip_until:
-            return False
-
-        if backend not in ("auto", "gstreamer", "gst", "gst_vaapi"):
-            return False
-
-        if not sys.platform.startswith("linux"):
-            return False
-
-        gst_launch = shutil.which("gst-launch-1.0")
-        gst_inspect = shutil.which("gst-inspect-1.0")
-        if not gst_launch or not gst_inspect:
-            return False
-
-        return bool(shutil.which("ffprobe"))
-
-    def _probe_stream_info(self):
-        probe_url = self._ensure_clean_url("ffprobe")
-        cmd = ["ffprobe", "-v", "error"]
-        if probe_url.lower().startswith("rtsp://"):
-            cmd.extend(["-rtsp_transport", "tcp", "-allowed_media_types", "video", "-stimeout", "5000000"])
-        cmd.extend([
-            "-select_streams", "v:0",
-            "-show_entries", "stream=width,height,codec_name",
-            "-of", "json",
-            probe_url,
-        ])
-
-        try:
-            result = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=8,
-                text=True
-            )
-            out = (result.stdout or "").strip()
-            err = (result.stderr or "").strip()
-        except Exception as e:
-            if not self.running:
-                return None
-            logger.warning(f"[CAM:{self.ip}] ffprobe stream info failed: {e}")
-            return None
-
-        if result.returncode != 0:
-            if result.returncode in (-signal.SIGINT, -signal.SIGTERM) or not self.running:
-                # 프로그램을 끌 때(Ctrl+C 신호로 ffprobe가 같이 끝남, rc=-2)는 실패가 아니므로 경고하지 않고,
-                # 다른 수신 방법으로 넘어가지 않게 표시합니다(_stopping).
-                self._probe_stopped_by_signal = True
-                logger.debug(f"[CAM:{self.ip}] ffprobe stopped rc={result.returncode}")
-                return None
-            logger.warning(
-                f"[CAM:{self.ip}] ffprobe stream info failed: rc={result.returncode} "
-                f"stderr={self._short_external_output(err)} stdout={self._short_external_output(out)}"
-            )
-            return None
-
-        try:
-            data = json.loads(out)
-            streams = data.get("streams", [])
-            if not streams:
-                raise ValueError("no video stream")
-            stream = streams[0]
-            width, height = int(stream.get("width") or 0), int(stream.get("height") or 0)
-            codec = str(stream.get("codec_name") or "").strip().lower()
-            if width > 0 and height > 0:
-                return width, height, codec
-        except Exception as e:
-            logger.warning(
-                f"[CAM:{self.ip}] ffprobe stream info parse failed: {e} "
-                f"stdout={self._short_external_output(out)} stderr={self._short_external_output(err)}"
-            )
-
-        logger.warning(
-            f"[CAM:{self.ip}] ffprobe returned no usable video info: "
-            f"stdout={self._short_external_output(out)} stderr={self._short_external_output(err)}"
-        )
-        return None
-
-    def _probe_stream_shape(self):
-        info = self._probe_stream_info()
-        if info is None:
-            return None
-        width, height, _ = info
-        return width, height
-
-    def _scaled_output_shape(self, width, height):
-        """디코더 출력(원본 프레임) 크기. 가로 source_max_width(기본 720) 이하로 비율 유지 축소하고 확대는 하지 않습니다.
-        1280x720 출력은 30fps 카메라에서 VAAPI 다운로드가 실시간을 못 따라가 지연이 누적됩니다.
-        콘은 720폭에서 너무 작아 잡히지 않아(최고 0.02, 1920폭 0.77) 콘 카메라만 원본 폭을 씁니다."""
-        max_w = int(self.source_max_width)
-        if width <= max_w:
-            return width, height
-        ratio = max_w / float(width)
-        out_height = max(2, int(round((height * ratio) / 2.0) * 2))
-        return max_w, out_height
-
-    def _ffmpeg_keep_filter(self):
-        """FFmpeg에서 초당 max_fps장만 남기는 select 필터(제한이 없으면 ""). 1/max_fps초 칸마다 첫 프레임 하나만 남겨
-        버리기만 하고 원래 PTS는 그대로 둡니다. 15fps → 10장처럼 나눠떨어지지 않아도 초당 max_fps장이 남습니다."""
-        if not self.max_fps:
-            return ""
-        rate = f"{float(self.max_fps):g}"
-        return f"select=isnan(prev_selected_t)+gt(floor(t*{rate})\\,floor(prev_selected_t*{rate}))"
-
-    def _gst_element_exists(self, element_name):
-        try:
-            subprocess.run(
-                ["gst-inspect-1.0", element_name],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=3,
-                check=True
-            )
-            return True
-        except Exception:
-            return False
-
-    def _first_gst_element(self, candidates):
-        for element_name in candidates:
-            if self._gst_element_exists(element_name):
-                return element_name
-        return None
-
-    def _select_gstreamer_decoder(self, codec):
-        codec = str(codec or "").strip().lower()
-        mode = str(self.decode_cfg["hw_acceleration"]).strip().lower()
-        allow_hw = mode not in ("", "none", "off", "cpu", "false", "0")
-
-        if codec in ("h264", "avc1"):
-            depay, parser = "rtph264depay", "h264parse"
-            # VA 플러그인(vah*)을 먼저 씁니다. 단말기(GStreamer 1.20)에서 vaapih*dec는 첫 프레임을 받지 못해 CPU로 넘어갔습니다.
-            hw_candidates = ["vah264dec", "vaapih264dec"]
-            cpu_candidates = ["avdec_h264", "openh264dec"]
-        elif codec in ("hevc", "h265"):
-            depay, parser = "rtph265depay", "h265parse"
-            hw_candidates = ["vah265dec", "vaapih265dec"]
-            cpu_candidates = ["avdec_h265"]
-        else:
-            return None
-
-        decoder = None
-        decoder_kind = "cpu"
-        if allow_hw:
-            decoder = self._first_gst_element(hw_candidates)
-            decoder_kind = "vaapi" if decoder else "cpu"
-        if decoder is None:
-            decoder = self._first_gst_element(cpu_candidates)
-        if decoder is None:
-            return None
-
-        return depay, parser, decoder, decoder_kind
-
-    def _gstreamer_cmd(self, codec, out_w, out_h):
-        """공통 GStreamer 수신 명령(모든 카메라 같은 순서). 이 코덱을 풀 디코더가 없으면 (None, None)."""
-        decoder_info = self._select_gstreamer_decoder(codec)
-        if decoder_info is None:
-            return None, None
-        depay, parser, decoder, decoder_kind = decoder_info
-        latency_ms = int(self.decode_cfg["gstreamer_latency_ms"] or 50)
-        protocols = str(self.decode_cfg["gstreamer_protocols"] or "tcp").strip().lower()
-
-        cmd = [
-            "gst-launch-1.0", "-q",
-            "rtspsrc", f"location={self.url}", f"protocols={protocols}",
-            f"latency={latency_ms}", "drop-on-latency=true", "tcp-timeout=3000000",
-            "!", depay,
-            "!", parser,
-            "!", decoder
-        ]
-        # 1) 디코딩 직후 초당 max_fps장만 남깁니다. 버린 장은 크기 조절·변환을 하지 않습니다.
-        #    drop-only·max-rate는 GStreamer 1.20에서 프레임 속도 정보가 없는 카메라(Hanwha, framerate 0/1)면
-        #    assertion으로 죽어(4호기 11/27) 고정 속도로 맞춥니다. 카메라가 이보다 느리면 같은 그림을 복제합니다.
-        if self.max_fps:
-            cmd.extend(["!", "videorate", "!", f"video/x-raw,framerate={max(1, int(round(float(self.max_fps))))}/1"])
-        # 2) 크기 조절·NV12(CPU). vah264dec 출력을 vaapipostproc로 줄이면 1.20에서 0장이라(4호기 11/27) 쓰지 않습니다.
-        #    videoconvert는 디코더 출력을 파이썬이 읽기 좋은 촘촘한(Dense) NV12로 폅니다(스트라이드 찌그러짐 방지).
-        cmd.extend([
-            "!", "videoconvert",
-            "!", "videoscale",
-            "!", f"video/x-raw,format=NV12,width={out_w},height={out_h}"
-        ])
-        # 3) 1장짜리 대기 칸: 파이썬이 늦게 읽으면 다 만든 오래된 그림 한 장을 통째로 버립니다. 대기 칸이 없으면
-        #    파이프에 막힌 동안 디코더·네트워크 수신까지 멈추고, 그 사이 패킷이 버려져 그림이 깨집니다.
-        cmd.extend([
-            "!", "queue", "max-size-buffers=1", "max-size-bytes=0", "max-size-time=0", "leaky=downstream",
-            "!", "fdsink", "fd=1", "sync=false"
-        ])
-        return cmd, decoder_kind
-
-    def _grow_pipe(self, pipe):
-        """리눅스 파이프(기본 64KB)를 1MB로 키웁니다. 1920 프레임(약 3MB)을 약 48번이 아니라 3~4번에 읽어,
-        읽을 때마다 파이썬 잠금(GIL)을 놓았다 다시 잡는 횟수를 줄입니다. 키우지 못하면(커널 상한 등) 그대로 둡니다."""
-        if fcntl is None:
-            return
-        try:
-            fcntl.fcntl(pipe.fileno(), getattr(fcntl, "F_SETPIPE_SZ", 1031), 1 << 20)
-        except (OSError, ValueError, TypeError, AttributeError):
-            pass
-
-    @staticmethod
-    def _read_frame_into(pipe, view):
-        """프레임 한 장(view 크기)을 파이프에서 미리 잡아 둔 버퍼에 바로 채웁니다. 다 채우기 전에 끝나면(EOF) False."""
-        size, got = len(view), 0
-        while got < size:
-            n = pipe.readinto(view[got:])
-            if not n:
-                return False
-            got += n
-        return True
-
-    def _run_gstreamer_pipe(self):
-        info = self._probe_stream_info()
-        if info is None:
-            return False
-
-        in_w, in_h, codec = info
-        out_w, out_h = self._scaled_output_shape(in_w, in_h)
-        self.source_shape = (in_w, in_h)
-
-        # 파이프 전송량 50% 감축 (BGR: 3 bytes -> NV12: 1.5 bytes)
-        frame_size = out_w * out_h * 3 // 2
-        cmd, _ = self._gstreamer_cmd(codec, out_w, out_h)
-        if cmd is None:
-            return False
-
-        proc = None
-        # GStreamer 오류 출력은 파이프가 차서 멈추지 않게 따로 계속 읽어 둡니다(최근 30줄).
-        gst_stderr_lines = deque(maxlen=30)
-        gst_stderr_thread = None
-        first_frame_timer = None
-
-        try:
-            # bufsize=0: 파이썬 버퍼를 거치지 않고 아래에서 미리 잡아 둔 버퍼에 바로 읽습니다(_read_frame_into).
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    bufsize=0)
-            if proc.stderr is not None:
-                gst_stderr_thread = threading.Thread(target=self._drain_binary_log_pipe, args=(proc.stderr, gst_stderr_lines), daemon=True)
-                gst_stderr_thread.start()
-            if proc.stdout is None:
-                return False
-            self._grow_pipe(proc.stdout)
-
-            self.connected = True
-            self._set_decode_pipeline("gstreamer_pipe_nv12")
-            self.last_t = time.time()
-            first_frame_logged = False
-            # 파이프는 떴는데 첫 프레임이 안 나오면 읽기가 계속 멈춰 있으므로,
-            # 10초 안에 첫 프레임이 없으면 프로세스를 끝내고 실패로 돌려줍니다(→ VAAPI/OpenCV 대체).
-            first_frame_seen, no_first_frame = threading.Event(), threading.Event()
-
-            def _no_first_frame(p=proc):
-                if not first_frame_seen.is_set():
-                    no_first_frame.set()
-                    try:
-                        p.kill()
-                    except Exception:
-                        pass
-            first_frame_timer = threading.Timer(10.0, _no_first_frame)
-            first_frame_timer.daemon = True
-            first_frame_timer.start()
-
-            # 프레임 한 장 크기의 버퍼를 한 번만 잡고 매 프레임 다시 씁니다(BGR 변환 결과는 새 배열이라 덮어써도 됨).
-            buf = bytearray(frame_size)
-            view = memoryview(buf)
-            yuv_img = np.frombuffer(buf, dtype=np.uint8).reshape((out_h * 3 // 2, out_w))
-            while self.running:
-                if time.time() - self.last_t > WATCHDOG_TIMEOUT:
-                    break
-
-                if not self._read_frame_into(proc.stdout, view):
-                    break
-
-                # NV12 → BGR 변환
-                source_fr = cv2.cvtColor(yuv_img, cv2.COLOR_YUV2BGR_NV12)
-                self._publish_frame(self._inference_frame(source_fr), source_fr)
-                if not first_frame_logged:
-                    first_frame_logged = True
-                    first_frame_seen.set()
-                    self._gst_no_frame_count = 0
-
-            if not first_frame_logged:
-                # 프레임을 하나도 못 받았으면 성공이 아니라 실패: 다음 방식(VAAPI/OpenCV)으로 넘어가게 함
-                # 연속 2번이면 5분 동안 GStreamer를 건너뜁니다(_should_use_gstreamer_pipe).
-                count = self._gst_no_frame_count + 1
-                self._gst_no_frame_count = count
-                if count >= 2:
-                    self._gst_skip_until = time.time() + 300.0
-                reason = "first_frame_timeout" if no_first_frame.is_set() else "no_frame_before_exit"
-                if gst_stderr_thread is not None:
-                    gst_stderr_thread.join(timeout=0.5)
-                logger.warning(f"[CAM:{self.ip}] GStreamer에서 영상 프레임을 받지 못했습니다({reason}, 연속 {count}회). "
-                               f"다른 수신 방식으로 넘어갑니다. GStreamer 출력: {' | '.join(list(gst_stderr_lines)[-2:]) or '-'}")
-                return False
-            return True
-        except Exception as e:
-            logger.warning(f"[CAM:{self.ip}] GStreamer pipe failed: {e}")
-            return False
-        finally:
-            if first_frame_timer is not None:
-                first_frame_timer.cancel()
-            self.connected = False
-            if proc is not None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=2)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-
-            if gst_stderr_thread is not None:
-                try:
-                    gst_stderr_thread.join(timeout=0.2)
-                except Exception:
-                    pass
-
-    def _run_ffmpeg_vaapi_pipe(self):
-        """대체 경로 1: FFmpeg VAAPI 디코딩. 초당 max_fps장만 먼저 남기고(버리기만, 복제 없음) 남은 장만 크기를 줄입니다."""
-        shape = self._probe_stream_shape()
-        if shape is None:
-            return False
-
-        in_w, in_h = shape
-        out_w, out_h = self._scaled_output_shape(in_w, in_h)
-        self.source_shape = (in_w, in_h)
-        frame_size = out_w * out_h * 3
-        hw_device = str(self.decode_cfg["hw_device"]).strip()
-
-        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
-        if self.url.lower().startswith("rtsp://"):
-            cmd.extend(["-rtsp_transport", "tcp", "-stimeout", "3000000", "-fflags", "nobuffer", "-flags", "low_delay"])
-        cmd.extend(["-hwaccel", "vaapi", "-hwaccel_device", hw_device, "-i", self.url, "-an"])
-
-        vf_chain = []
-        keep = self._ffmpeg_keep_filter()
-        if keep:
-            vf_chain.append(keep)
-        if (out_w, out_h) != (in_w, in_h):
-            vf_chain.append(f"scale={out_w}:{out_h}")
-        if vf_chain:
-            cmd.extend(["-vf", ",".join(vf_chain)])
-
-        # passthrough: 고른 프레임만 내보냅니다(빈 시간을 같은 프레임 복제로 채우지 않음).
-        cmd.extend(["-vsync", "passthrough", "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"])
-
-        proc = None
-        try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    bufsize=0)
-            if proc.stdout is None:
-                return False
-            self._grow_pipe(proc.stdout)
-
-            self.connected = True
-            self._set_decode_pipeline("ffmpeg_vaapi_pipe")
-            self.last_t = time.time()
-
-            buf = bytearray(frame_size)
-            view = memoryview(buf)
-            while self.running:
-                if time.time() - self.last_t > WATCHDOG_TIMEOUT:
-                    break
-
-                if not self._read_frame_into(proc.stdout, view):
-                    break
-
-                # 버퍼는 다음 프레임에 다시 쓰므로 프레임은 복사해 넘깁니다.
-                fr = np.frombuffer(buf, dtype=np.uint8).reshape((out_h, out_w, 3)).copy()
-                self._publish_frame(self._inference_frame(fr), fr)
-
-            return True
-        except Exception as e:
-            logger.warning(f"[CAM:{self.ip}] FFmpeg VAAPI pipe failed: {e}")
-            return False
-        finally:
-            self.connected = False
-            if proc is not None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=2)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-
-    def _stopping(self):
-        """프로그램을 끄는 중인지(running False, 또는 종료 신호로 ffprobe가 끝남). 끄는 중에는 수신 경로가 끝나도
-        경고하지 않고 다른 수신 방법(FFmpeg·OpenCV)으로 넘어가지 않습니다."""
-        stopped = self._probe_stopped_by_signal
-        self._probe_stopped_by_signal = False
-        return stopped or not self.running
-
-    def _run(self):
-        while self.running:
-            if self._should_use_gstreamer_pipe():
-                used_gstreamer_pipe = self._run_gstreamer_pipe()
-                if used_gstreamer_pipe:
-                    continue
-                if self._stopping():
-                    time.sleep(0.2)
-                    continue
-                if not self.decode_cfg["fallback_to_cpu"]:
-                    time.sleep(5)
-                    continue
-                logger.warning(f"[CAM:{self.ip}] GStreamer pipe unavailable; trying FFmpeg/OpenCV fallback")
-
-            if self._should_use_ffmpeg_vaapi_pipe():
-                used_vaapi_pipe = self._run_ffmpeg_vaapi_pipe()
-                if used_vaapi_pipe:
-                    continue
-                if self._stopping():
-                    time.sleep(0.2)
-                    continue
-                if not self.decode_cfg["fallback_to_cpu"]:
-                    time.sleep(5)
-                    continue
-                logger.warning(f"[CAM:{self.ip}] VAAPI pipe unavailable; trying OpenCV FFmpeg reader")
-
-            if self._stopping():
-                continue
-            self._run_opencv()
-
-    def _run_opencv(self):
-        """마지막 대체 경로: OpenCV(FFmpeg, CPU 디코딩). 프레임은 모두 디코딩(grab)하지만, 초당 max_fps장만
-        BGR로 꺼내(retrieve) 줄인 뒤 넘깁니다(나머지는 BGR 변환·축소 없이 버림)."""
-        cap = self._open_capture()
-        if not cap.isOpened():
-            logger.error(f" [CAM:{self.ip}] RTSP 연결 실패. 5초 후 재시도합니다.")
-            time.sleep(5)
-            return
-
-        self.connected = True
-        logger.info(f"[CAM:{self.ip}] 카메라 스트림 연결 성공.")
-        self.last_t = time.time()
-        last_slot = None
-
-        try:
-            while self.running and cap.isOpened():
-                if time.time() - self.last_t > WATCHDOG_TIMEOUT:
-                    logger.error(f" [CAM:{self.ip}] 카메라 수신 타임아웃({WATCHDOG_TIMEOUT}s). 재연결을 시도합니다.")
-                    break
-
-                if not cap.grab():
-                    break
-                if self.max_fps:
-                    # 1/max_fps초 칸마다 첫 프레임 하나만 꺼냅니다.
-                    slot = int(time.monotonic() * float(self.max_fps))
-                    if slot == last_slot:
-                        continue
-                    last_slot = slot
-                ret, fr = cap.retrieve()
-                if not ret or fr is None:
-                    continue
-
-                disp_w, disp_h = self._scaled_output_shape(fr.shape[1], fr.shape[0])
-                if (disp_w, disp_h) != (fr.shape[1], fr.shape[0]):
-                    fr = cv2.resize(fr, (disp_w, disp_h), interpolation=cv2.INTER_AREA)
-                pts = None
-                if self._OPENCV_PTS:
-                    pos_msec = cap.get(cv2.CAP_PROP_POS_MSEC)
-                    pts = pos_msec / 1000.0 if pos_msec and pos_msec > 0 else None
-                self._publish_frame(self._inference_frame(fr), fr, pts=pts)
-        finally:
-            self.connected = False
-            try: cap.release()
-            except Exception as e: logger.error(f"카메라 리소스 해제 중 예외: {e}")
-
-
-class FramePacer:
-    """AI 처리 간격 맞추기(초당 target_fps번 이하, CameraWorker).
-
-    직전 처리 뒤 1/target_fps초가 안 돼 도착한 프레임을 버리면, 도착 간격이 조금만 흔들려도 10장 중 3~4장이
-    버려집니다. 그래서 버리지 않고 처리할 시각까지 기다렸다가 그때의 최신 프레임을 처리합니다.
-    늦게 온 만큼은 다음 한 번에서만 당겨 써서 평균은 target_fps를 넘지 않습니다."""
-
-    def __init__(self):
-        self.next_due = None
-
-    def delay(self, now):
-        """지금 처리하려면 기다려야 할 초(0이면 바로 처리)."""
-        return 0.0 if self.next_due is None else max(0.0, self.next_due - now)
-
-    def processed(self, now, interval):
-        """처리를 시작했다고 기록합니다. 다음 처리 시각 = max(예정 시각, 지금 - 간격) + 간격."""
-        start = now if self.next_due is None else max(self.next_due, now - interval)
-        self.next_due = start + interval
+# ============================================================================
+# § [17/20] camera — 카메라  (나중 파일: port_cctv/camera.py)
+# § 담은 것: Camera: 프레임 → 추론 결과 → 판정기 → 이벤트 후처리(가리기·알람·저장·녹화), 화면 그리기
+# § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer, plc, container_ocr, receiver_io, media, reader, events_base, cone_ng, early_depart, yt, seaside, ppe, registry)만
+# ============================================================================
+def format_ai_fps_log(cam):
+    """카메라 AI FPS 로그 한 줄. 메인 루프가 CURRENT_FPS_LOG_INTERVAL_SEC(기본 60초)마다 카메라별로 남깁니다.
+    ai_fps는 초당 추론·이벤트 판정 횟수(Camera.current_fps, 화면의 AI FPS와 같음)입니다."""
+    receive_max = cam.reader.max_fps
+    target = SYS_CFG["system_performance"]["target_fps"]
+    line = (f"[AI FPS] CAM:{cam.cam_id}({cam.ip}) events={','.join(cam.events) or '-'} "
+            f"ai_fps={cam.current_fps:.1f} target={target:g}"
+            + (f" receive_max={receive_max:g}" if receive_max else ""))
+    if any(name in cam.events for name in PERSON_TOPDOWN_EVENTS):
+        # topdown 실제 추론 횟수입니다. 감시 대기 중(YT는 양하 감시 전)에는 덜 돌리므로 따로 적습니다.
+        line += f" infer_fps={cam.backreach_infer_fps():.1f}(topdown)"
+    return line
 
 
 class Camera:
@@ -11210,9 +11175,471 @@ class Camera:
             y_pos += px(24)
 
         return fr
-# ==========================================
-# [11]  Platform 송수신 모듈
-# ==========================================
+
+
+# ============================================================================
+# § [18/20] wizard — 설정 마법사  (나중 파일: port_cctv/wizard.py)
+# § 담은 것: 터미널 입력 보호, ROI 그리기, 카메라·묶음·관제 주소 마법사
+# § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer, plc, container_ocr, receiver_io, media, reader, events_base, cone_ng, early_depart, yt, seaside, ppe, registry, camera)만
+# ============================================================================
+def _flush_terminal_input():
+    """원격 터미널에서 다음 질문으로 넘어온 잔여 키 입력을 비웁니다."""
+    try:
+        if not sys.stdin or not sys.stdin.isatty():
+            return
+        import termios
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    except Exception as e:
+        logger.debug(f"터미널 입력 버퍼 정리 실패: {e}")
+
+def _flush_cv2_key_buffer(duration_sec=0.10):
+    """OpenCV 창에 남은 Enter/ESC 키 이벤트가 다음 단계로 넘어가지 않게 비웁니다."""
+    end_time = time.time() + max(0.0, float(duration_sec))
+    while time.time() < end_time:
+        try:
+            cv2.waitKey(1)
+        except Exception:
+            break
+        time.sleep(0.01)
+
+def guard_interactive_input():
+    # RDP/VNC/SSH 환경에서는 키 입력이 늦게 도착해 다음 input/ROI 창에 들어가는 경우가 있습니다.
+    # 짧게 기다린 뒤 OpenCV 키 큐와 터미널 입력 큐를 비워 연속 Enter 오입력을 줄입니다.
+    guard_sec = max(0.0, float(SYS_CFG["INTERACTIVE_INPUT_GUARD_SEC"]))
+    if guard_sec > 0:
+        time.sleep(guard_sec)
+    _flush_cv2_key_buffer(min(0.15, guard_sec if guard_sec > 0 else 0.10))
+    _flush_terminal_input()
+
+def guarded_input(prompt):
+    guard_interactive_input()
+    return input(prompt)
+
+def capture_snapshot(url):
+    """설정 마법사용 스냅샷 캡처"""
+    try:
+        cap = cv2.VideoCapture(sanitize_camera_url(url), cv2.CAP_FFMPEG)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if not cap.isOpened():
+            return None
+        ret, frame = cap.read()
+        cap.release()
+        return frame if ret else None
+    except Exception as e:
+        logger.error(f"스냅샷 캡처 실패: {e}")
+        return None
+
+def get_roi_points_scaled(frame, title, required=False):
+    """마우스 클릭으로 다각형 ROI(관심 영역)를 받습니다."""
+    pts = []
+    orig_h, orig_w = frame.shape[:2]
+    scale = 960 / orig_w
+    disp_h = int(orig_h * scale)
+    disp_frame = cv2.resize(frame, (960, disp_h))
+
+    guard_interactive_input()
+
+    cv2.namedWindow(title)
+    def mouse_cb(e, x, y, f, p):
+        if e == cv2.EVENT_LBUTTONDOWN:
+            pts.append([int(x / scale), int(y / scale)])
+
+    cv2.setMouseCallback(title, mouse_cb)
+
+    if required:
+        logger.info(f"'{title}' 설정 - 경계를 따라 3개 이상의 점을 클릭하십시오. (Enter: 완료, ESC: 이 카메라 설정 취소)")
+    else:
+        logger.info(f"'{title}' 설정 - 화면을 클릭하여 점을 찍으십시오. (전체 화면 적용 시 그냥 Enter 또는 ESC)")
+
+    while True:
+        temp = disp_frame.copy()
+        dp = [[int(p[0] * scale), int(p[1] * scale)] for p in pts]
+
+        if len(dp) > 0:
+            cv2.polylines(temp, [np.array(dp, np.int32)], True, (0, 255, 0), 2)
+
+        cv2.imshow(title, temp)
+        k = cv2.waitKey(1)
+        if k == 13: # Enter
+            if required and polygon_contour(pts) is None:
+                logger.warning("면적이 있는 다각형이 필요합니다. 점을 추가하거나 ESC로 취소하십시오.")
+                continue
+            break
+        if k == 27: # ESC
+            pts = []
+            break
+
+    cv2.destroyWindow(title)
+    guard_interactive_input()
+    return normalize_roi_points(pts, orig_w, orig_h)
+
+def get_numbered_points(frame, title, count):
+    """번호를 붙여 보여 주며 점 count개를 클릭받습니다(Backspace 마지막 점 지우기, Enter 완료, ESC 취소).
+    반환 정규화 점 목록(취소하면 None)."""
+    pts = []
+    orig_h, orig_w = frame.shape[:2]
+    scale = 960 / orig_w
+    disp_frame = cv2.resize(frame, (960, int(orig_h * scale)))
+    guard_interactive_input()
+    cv2.namedWindow(title)
+
+    def mouse_cb(e, x, y, f, p):
+        if e == cv2.EVENT_LBUTTONDOWN and len(pts) < count:
+            pts.append([int(x / scale), int(y / scale)])
+
+    cv2.setMouseCallback(title, mouse_cb)
+    while True:
+        temp = disp_frame.copy()
+        for i, (x, y) in enumerate(pts):
+            pt = (int(x * scale), int(y * scale))
+            cv2.circle(temp, pt, 5, (0, 0, 255), -1)
+            cv2.putText(temp, str(i + 1), (pt[0] + 7, pt[1] - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 3)
+            cv2.putText(temp, str(i + 1), (pt[0] + 7, pt[1] - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 1)
+        if len(pts) >= 2:
+            cv2.line(temp, (int(pts[0][0] * scale), int(pts[0][1] * scale)),
+                     (int(pts[1][0] * scale), int(pts[1][1] * scale)), (255, 0, 0), 2)
+        cv2.imshow(title, temp)
+        k = cv2.waitKey(1)
+        if k == 13:
+            if len(pts) < count:
+                logger.warning(f"점 {count}개가 필요합니다(지금 {len(pts)}개).")
+                continue
+            break
+        if k == 8 and pts:
+            pts.pop()
+        if k == 27:
+            pts = None
+            break
+    cv2.destroyWindow(title)
+    guard_interactive_input()
+    return None if pts is None else normalize_roi_points(pts, orig_w, orig_h)
+
+
+def run_wizard_seaside_setup(frame, ip, old_cfg=None):
+    """해측 추락 방지 카메라 설정(거리 측정 없음): 사람 위치 기준을 고르고 위험 구역과 크레인 구조물 제외 구역을 그립니다.
+    반환 cameras.json event_config.seaside_person 값(취소하면 None). 사람 위치는 비스듬히 보면 박스 아래(b),
+    바로 위에서 내려다보면 박스 가운데(c)로 잽니다."""
+    old_cfg = {k: v for k, v in (old_cfg or {}).items() if k not in SEASIDE_OLD_KEYS}
+    if old_cfg.get("zone_norm") and guarded_input(
+            f"[{ip}] 기존 해측 설정(위험 구역)을 그대로 쓸까요? [Y/n]: ").strip().lower() != 'n':
+        return old_cfg
+    foot = "center" if guarded_input(f"[{ip}] 사람 위치: 박스 아래 b(비스듬히 볼 때, 기본) / 박스 가운데 c(바로 위에서 볼 때): "
+                                     ).strip().lower() == 'c' else "bottom"
+    zone = get_roi_points_scaled(frame, f"Seaside danger zone - CAM: {ip}", required=True)
+    if polygon_contour(zone) is None:
+        return None
+    excludes = [p for p in (old_cfg.get("exclude_polys_norm") or []) if len(p) >= 3]
+    ans = guarded_input(f"[{ip}] 크레인 구조물 제외 구역 (기존 {len(excludes)}개) 그대로 엔터 / 새로 그리기 y / 모두 지우기 0: ").strip().lower()
+    if ans == '0':
+        excludes = []
+    elif ans == 'y':
+        excludes = []
+        while True:
+            poly = get_roi_points_scaled(frame, f"Seaside exclude {len(excludes) + 1} - CAM: {ip}")
+            if polygon_contour(poly) is not None:
+                excludes.append(poly)
+            if guarded_input("   제외 구역을 더 그릴까요? [y/N]: ").strip().lower() != 'y':
+                break
+    return {"foot": foot, "zone_norm": zone, "exclude_polys_norm": excludes}
+
+
+def run_wizard_batch_mode(rtsp_list, existing_configs=None):
+    logger.info("=== 설정 마법사 시작 ===")
+    # 기존 설정을 복사해 둡니다. 마법사에서 고르지 않은 카메라는 그대로 두고, 다시 정한 카메라만 새로 씁니다.
+    configs = existing_configs.copy() if existing_configs else {}
+
+    for i in range(0, len(rtsp_list), BATCH_SIZE):
+        batch = rtsp_list[i : i + BATCH_SIZE]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            frames = list(executor.map(capture_snapshot, batch))
+
+        display = []
+        for frm in frames:
+            if frm is None:
+                blk = np.zeros((360, 640, 3), dtype=np.uint8)
+                cv2.putText(blk, "Conn Fail", (50, 180), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 1)
+                display.append(blk)
+            else:
+                display.append(frm)
+
+        mosaic = create_mosaic_image(display)
+        cols = max(1, math.ceil(math.sqrt(len(display))))
+        rows = max(1, math.ceil(len(display) / cols))
+        cw = SCREEN_WIDTH // cols
+        ch = SCREEN_HEIGHT // rows
+
+        for idx in range(len(display)):
+            r, c = divmod(idx, cols)
+            cx, cy = c * cw, r * ch
+            cv2.rectangle(mosaic, (cx, cy), (cx + 50, cy + 50), (255, 255, 255), -1)
+
+            # 배치 안 번호가 아니라 CSV 전체 기준 번호
+            abs_cam_id = i + idx + 1
+            cv2.putText(mosaic, str(abs_cam_id), (cx + 10, cy + 40), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 0), 1)
+
+        cv2.imshow("Select Cameras", mosaic)
+        cv2.waitKey(1)
+
+        # 입력 안내도 CSV 전체 기준 번호
+        example_ids = f"{i+1},{i+2}" if len(batch) > 1 else f"{i+1}"
+        sel = guarded_input(f">> [Batch {i//BATCH_SIZE + 1}] 설정할 카메라 번호 (예: {example_ids} / 건너뛰기: 엔터): ").strip()
+        if not sel:
+            continue
+
+        try:
+            nums = [int(s.strip()) for s in sel.split(',')]
+            for n in nums:
+                # 입력한 CSV 기준 번호를 이 배치 안 위치로 바꿉니다.
+                local_idx = n - i - 1
+                if 0 <= local_idx < len(batch) and frames[local_idx] is not None:
+                    url = batch[local_idx]
+                    ip = extract_ip(url)
+
+                    menu = list(WIZARD_EVENT_MENU.items())
+                    print(f"[{ip}] " + " ".join(f"{n}.{label}" for n, (_, label) in enumerate(menu, 1)))
+                    evts = guarded_input(f"[{ip}] 이벤트 선택 (예: 1,2): ")
+                    selected_events = {s.strip() for s in evts.split(',') if s.strip()}
+                    events = [name for n, (name, _) in enumerate(menu, 1) if str(n) in selected_events]
+
+                    roi_p = []
+
+                    if YT_HEAD_CRUSH_EVENT in events:
+                        # YT 작업 차선 ROI(초록, 선택): 있으면 그 안의 YT만 감시하고, 없으면 화면 전체를 감시합니다.
+                        if guarded_input("YT 작업 차선 ROI(초록)를 설정하시겠습니까? (없으면 화면 전체 감시) [y/N]: ").strip().lower() == 'y':
+                            roi_p = get_roi_points_scaled(frames[local_idx], f"YT Work Lane (green) - CAM: {ip}")
+                    elif not events or NO_HELMET_EVENT in events or NO_VEST_EVENT in events:
+                        # 안전모·조끼: ROI가 있으면 발과 머리가 그 안인 사람만 봄(없으면 화면 전체). 이벤트 없는 카메라(언더 실빔 등)는
+                        # 화면(노랑)·관제 ROI 사진에만 씀(12/12 사용자)
+                        what = "안전모·조끼는 이 안의 사람만 판정, 없으면 화면 전체" if events else "화면 표시용, 판정 없음"
+                        if guarded_input(f"ROI(노랑)를 설정하시겠습니까? ({what}) [y/N]: ").strip().lower() == 'y':
+                            roi_p = get_roi_points_scaled(frames[local_idx], f"ROI (yellow) - CAM: {ip}")
+                    # 콘 미제거 출차는 ROI 없이 화면 전체에서 컨테이너·콘을 찾습니다.
+                    # YT 위험구역(5번, 노랑)은 그리지 않습니다. 감시가 시작되면 빈 샤시로 자동으로 만듭니다.
+                    old_conf = configs.get(ip) or {}
+                    seaside_cfg = None
+                    if SEASIDE_PERSON_EVENT in events:
+                        # 해측: 안벽 끝선·바다 쪽 점·위험 구역을 그립니다(거리 측정 없음). 취소하면 기존 설정 유지.
+                        old_seaside = ((configs.get(ip) or {}).get("event_config") or {}).get(SEASIDE_PERSON_EVENT)
+                        seaside_cfg = run_wizard_seaside_setup(frames[local_idx], ip, old_seaside)
+                        if seaside_cfg is None:
+                            logger.info(f"[CAM:{ip}] 해측 설정을 취소했습니다. 기존 설정을 유지합니다.")
+                            continue
+
+                    # 다시 정한 카메라는 예전 설정 위에 덧쓰지 않고 새로 씁니다.
+                    # 관제 전송 켜짐·꺼짐(receiver_event_status, 사람이 적는 값)은 새로 고른 이벤트 것만 남깁니다.
+                    old_status = (configs.get(ip) or {}).get("receiver_event_status")
+                    configs[ip] = {
+                        "url": url,
+                        "events": events,
+                        "roi_poly_norm": roi_p,
+                        "roi_lines_norm": []
+                    }
+                    event_cfg = {}
+                    if seaside_cfg is not None:
+                        event_cfg[SEASIDE_PERSON_EVENT] = seaside_cfg
+                    old_early = (old_conf.get("event_config") or {}).get(EARLY_DEPART_EVENT)
+                    if EARLY_DEPART_EVENT in events and old_early:
+                        # 작업중 트럭출발 카메라별 설정(사람이 적은 값)은 다시 정해도 그대로 둡니다.
+                        event_cfg[EARLY_DEPART_EVENT] = old_early
+                    for name in (NO_HELMET_EVENT, NO_VEST_EVENT):
+                        # 안전모·조끼 카메라별 설정(조끼 cross_cam_maps·vest_infer_interval_sec 등 사람이 적은 값)도 그대로 둡니다.
+                        old_ppe = (old_conf.get("event_config") or {}).get(name)
+                        if name in events and old_ppe:
+                            event_cfg[name] = old_ppe
+                    if event_cfg:
+                        configs[ip]["event_config"] = event_cfg
+                    if isinstance(old_status, dict):
+                        kept_status = {name: on for name, on in old_status.items() if name in events}
+                        if kept_status:
+                            configs[ip]["receiver_event_status"] = kept_status
+                    # 관제 전송 꺼짐 시간대(receiver_event_off_hours): 기본값이 있는 이벤트를 고르면 그 값을 적고, 전에 적어 둔
+                    # 값은 그대로 둡니다.
+                    off_hours = wizard_receiver_off_hours(events, old_conf.get("receiver_event_off_hours"))
+                    # 현장 스피커 방송(speaker_enable·ip_speaker·sound): 방송하는 이벤트 카메라에 묻지 않고
+                    # false·"none"·"none"으로 적어 둡니다(사람이 나중에 채움).
+                    configs[ip].update(wizard_site_sound(events, old_conf))
+                    if off_hours:
+                        configs[ip]["receiver_event_off_hours"] = off_hours
+                        print(f"[{ip}] 관제 전송 꺼짐 시간대: "
+                              + ", ".join(f"{name} {'~'.join(map(str, hours))}" for name, hours in off_hours.items())
+                              + " (이 시간대에는 판정만 하고 관제로 보내지 않습니다. cameras.json receiver_event_off_hours에서 고칩니다)")
+        except Exception as e:
+            logger.error(f"마법사 설정 중 오류 발생: {e}")
+
+    cv2.destroyWindow("Select Cameras")
+    return configs
+
+
+# 마법사 이벤트 메뉴(번호 = 순서): {이벤트: 표시 이름}. 안전모·조끼 카메라 묶음은 system_config.json
+# event_config.no_helmet.groups와 no_vest.groups(PpeGroup, 이벤트마다 따로 읽음)에 같은 묶음을 손으로 적습니다.
+WIZARD_EVENT_MENU = {CONE_NG_EVENT: "콘 미제거 출차", YT_HEAD_CRUSH_EVENT: "YT 헤드압착", YT_ZONE_PERSON_EVENT: "YT 위험구역 사람 진입",
+                     SEASIDE_PERSON_EVENT: "해측 추락 방지", EARLY_DEPART_EVENT: "작업중 트럭출발 감지",
+                     NO_HELMET_EVENT: "안전모 미착용", NO_VEST_EVENT: "안전조끼 미착용"}
+
+# 카메라 여러 대를 한 묶음(크레인 하나)으로 판정하는 이벤트: {이벤트: (마법사 표시 이름, 묶음 영상 칸 수)}.
+# 묶음은 event_config.<이벤트>.groups {"묶음 이름": [카메라 키(IP), ...]}에 저장합니다. 다른 이벤트는 카메라마다 판정합니다.
+GROUP_EVENTS = {CONE_NG_EVENT: ("콘 미제거 출차", 4), SEASIDE_PERSON_EVENT: ("해측 추락 방지", 4),
+                EARLY_DEPART_EVENT: ("작업중 트럭출발 감지", 4)}
+
+
+def save_event_groups(event_name, groups):
+    """event_config.<이벤트>.groups를 실행 중 설정(SYS_CFG)과 system_config.json에 함께 씁니다."""
+    SYS_CFG["event_config"][event_name]["groups"] = groups
+    try:
+        with open(CONFIG_COMMON_FILE, 'r', encoding='utf-8') as f:
+            cfg = json.load(f)
+        cfg.setdefault("event_config", {}).setdefault(event_name, {})["groups"] = groups
+        with open(CONFIG_COMMON_FILE, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, indent=4, ensure_ascii=False)
+    except Exception as e:
+        logger.error(f"system_config.json에 묶음 저장 실패({event_name}): {e}")
+
+
+def wizard_receiver_url():
+    """마법사 첫 단계: PCTC 관제 receiver 주소를 정해 실행 중 설정(SYS_CFG)과 system_config.json에 씁니다.
+    기본값은 지금 주소(현장에서 바꾼 주소를 지키려고)이고, 예전 설정에 남은 현장 고르기 값(receiver.site)은 지웁니다."""
+    default_url = str(SYS_CFG["receiver"]["base_url"] or "").strip() or RECEIVER_DEFAULT_URL
+    while True:
+        url = guarded_input(f">> PCTC 관제 주소 [엔터={default_url}]: ").strip() or default_url
+        if url.startswith(("http://", "https://")):
+            break
+        print("   http:// 또는 https://로 시작하는 주소를 넣으세요.")
+    SYS_CFG["receiver"]["base_url"] = url
+    SYS_CFG["receiver"].pop("site", None)
+    try:
+        with open(CONFIG_COMMON_FILE, 'r', encoding='utf-8') as f:
+            cfg = json.load(f)
+        receiver = cfg.setdefault("receiver", {})
+        receiver["base_url"] = url
+        receiver.pop("site", None)
+        with open(CONFIG_COMMON_FILE, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, indent=4, ensure_ascii=False)
+    except Exception as e:
+        logger.error(f"system_config.json에 관제 주소 저장 실패: {e}")
+    logger.info(f"[RECEIVER] base_url={url}")
+
+
+def run_wizard_groups(rtsp_list, configs):
+    """마법사 마지막 단계: 묶음 이벤트(GROUP_EVENTS)를 고른 카메라가 2대 이상이면 묶음을 정합니다.
+    번호는 마법사·관제(cctvId)와 같은 cameras.csv 순서 번호입니다. 기본값은 지금 묶음, 없으면 전부를 크레인 하나로."""
+    crane = str(SYS_CFG.get("crane_id") or "").strip() or "crane1"
+    for event_name, (label, tiles) in GROUP_EVENTS.items():
+        cams = {i + 1: extract_ip(url) for i, url in enumerate(rtsp_list)
+                if event_name in ((configs.get(extract_ip(url)) or {}).get("events") or [])}
+        if len(cams) < 2:
+            continue
+        num_of = {ip: n for n, ip in cams.items()}
+        current = [[num_of[k] for k in members if k in num_of]
+                   for members in (SYS_CFG["event_config"][event_name].get("groups") or {}).values()]
+        current = [g for g in current if len(g) >= 2] or [sorted(cams)]
+        show = lambda gs: "; ".join(",".join(map(str, g)) for g in gs)
+        print(f"\n[{label}] 카메라 " + ", ".join(f"{n}({ip})" for n, ip in sorted(cams.items())))
+        print(f"   한 묶음 = 크레인 하나(같은 작업을 함께 판정). 묶음 영상은 앞 {tiles}대를 적은 순서대로 칸에 넣습니다.")
+        while True:
+            ans = guarded_input(f">> 묶음 [{show(current)}] 그대로면 엔터 / 다시 정하려면 번호 "
+                                f"(예: 1,2,3,4  여러 묶음 1,2;3,4  묶지 않음 0): ").strip()
+            if not ans:
+                chosen = current
+            elif ans == "0":
+                chosen = []
+            else:
+                try:
+                    chosen = [[int(s) for s in part.split(',') if s.strip()] for part in ans.split(';') if part.strip()]
+                except ValueError:
+                    print("   숫자와 , ; 만 적어 주세요.")
+                    continue
+                flat = [n for g in chosen for n in g]
+                if any(n not in cams for n in flat) or len(flat) != len(set(flat)) or any(len(g) < 2 for g in chosen):
+                    print(f"   {sorted(cams)} 중에서, 한 번씩만, 묶음마다 2대 이상 적어 주세요.")
+                    continue
+            break
+        names = [crane] if len(chosen) == 1 else [f"{crane}_{k + 1}" for k in range(len(chosen))]
+        groups = {name: [cams[n] for n in g] for name, g in zip(names, chosen)}
+        save_event_groups(event_name, groups)
+        logger.info(f"[WIZARD] {label} 묶음: " + (", ".join(f"{name}={g}" for name, g in zip(names, chosen)) or "없음"))
+        for g in chosen:
+            if len(g) > tiles:
+                logger.warning(f"[WIZARD] {label} 묶음 {g}: 판정은 모두 함께 하지만 묶음 영상에는 앞 {tiles}대만 들어갑니다.")
+
+
+# ============================================================================
+# § [19/20] health — 관제 헬스체크  (나중 파일: port_cctv/health.py)
+# § 담은 것: 온도·NPU 사용률, ROI 사진 전송, HealthCheckDaemon(헬스 보내기·관제 설정 받아 반영)
+# § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer, plc, container_ocr, receiver_io, media, reader, events_base, cone_ng, early_depart, yt, seaside, ppe, registry, camera, wizard)만
+# ============================================================================
+def create_roi_snapshot(cam, frame):
+    """현재 카메라 프레임에 ROI와 설정된 이벤트 명만 그립니다(줄인 사진에도 맞게 정규화 좌표로 그림)."""
+    # 보정(rectify)을 켠 카메라도 ROI 사진(/roi/img)과 관제가 주는 roiSettings는 원본 화면 좌표로 둡니다(1·2단계 모두).
+    # 관제가 보정 화면 좌표로 ROI를 그리게 되면 여기와 roiSettings 받는 곳에서 H_f(rectify_matrix)로 바꿔야 합니다.
+    img = frame.copy()
+
+    # 1. ROI Polygon 그리기(해측 카메라는 위험 구역)
+    poly = denormalize_roi_points(control_roi_poly_norm(cam.conf), img.shape[1], img.shape[0])
+    if len(poly) > 2:
+        cv2.polylines(img, [np.array(poly, np.int32)], True, (0, 255, 255), 2)
+
+    # 2. ROI Line 그리기(두 점이 선 하나)
+    lines = denormalize_roi_points(cam.roi_lines_norm, img.shape[1], img.shape[0])
+    for p1, p2 in zip(lines[0::2], lines[1::2]):
+        cv2.line(img, tuple(p1), tuple(p2), (0, 0, 255), 2)
+
+    # 3. 설정된 이벤트 명 좌측 상단에 표시
+    y_pos = 30
+    for evt in cam.events:
+        display_name = EVENT_REGISTRY[evt].gui_name if evt in EVENT_REGISTRY else evt.upper()
+        cv2.putText(img, f"Event: {display_name}", (20, y_pos), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 1)
+        y_pos += 30
+
+    return img
+
+def _send_roi_snapshot_task(cam_id, crane_id, img, roi_info_str, w, h, send_type="hourly"):
+    """관제 서버로 ROI 스냅샷을 백그라운드에서 전송합니다."""
+    if not receiver_send_enabled(cam_id):
+        return False
+    url = receiver_url("roi_snapshot")
+    if not url:
+        return False
+    send_label = {
+        "roi_refresh": "ROI 설정반영 스냅샷",
+        "startup": "시작 ROI 스냅샷",
+        "hourly": "1시간 정기 ROI 스냅샷",
+    }.get(str(send_type), f"ROI 스냅샷({send_type})")
+    try:
+        # 이미지를 메모리 상에서 JPEG 바이너리로 인코딩
+        ok, img_encoded = cv2.imencode('.jpg', img)
+        if not ok:
+            raise ValueError('ROI JPEG encoding failed')
+
+        data = {
+            "craneId": str(crane_id),
+            "cctvId": int(cam_id),
+            "imageWidth": int(w),
+            "imageHeight": int(h),
+            "cctvServerId": str(SYS_CFG["cctv_server_id"]),
+            "isReqRoiSetup": False,
+            "roiInfo": roi_info_str
+        }
+
+        files = {
+            "image": (f"snapshot_cam{cam_id}.jpg", img_encoded.tobytes(), "image/jpeg")
+        }
+
+        resp = requests.post(url, data=data, files=files, verify=SYS_CFG["roi_snapshot"]["verify_tls"],
+                             timeout=SYS_CFG["roi_snapshot"]["timeout_sec"])
+
+        if receiver_response_ok(resp):
+            logger.info(f" [ROI Snapshot][{send_label}] CAM:{cam_id} 전송 성공")
+            return True
+        else:
+            logger.error(
+                f" [ROI Snapshot][{send_label}] CAM:{cam_id} API 에러 "
+                f"({resp.status_code}): {resp.text}"
+            )
+    except Exception as e:
+        logger.error(f" [ROI Snapshot][{send_label}] CAM:{cam_id} 전송 실패: {e}")
+    return False
+
 def get_system_temperature():
     """OS 환경(Linux, Edge Device 등)에 맞게 시스템 온도를 안전하게 수집합니다."""
     try:
@@ -11280,277 +11707,6 @@ def get_npu_usage():
     used, unit, total, pct = mem[-1]
     used_gib = float(used) * {"KiB": 1 / 1048576, "MiB": 1 / 1024, "GiB": 1.0}[unit]
     return util, (used_gib, float(total), float(pct))
-
-# PCTC 크레인 PLC·CPS 최신 값(인터페이스 서버 GET plc_cps.url, PlcCpsPoller가 채움). 판정에서는 plc_cps_now()로 읽습니다.
-# data: 응답 dict, received_at: 받은 time.time(),
-# plc_changed_at·lane_changed_at: plc_update_at·lane_updated_at이 마지막으로 바뀐 time.monotonic()(앱을 켠 뒤 처음 받은 값은 안 셈),
-# plc_bad·lane_bad: 판정에 못 쓰는 값이면 그 이유(plc_cps_problem), 괜찮으면 None
-# crane: 크레인 상태 요약(CraneState.snapshot, PlcCpsPoller가 PLC를 받을 때마다 통째로 바꿔 넣음, 12/03 그림자 단계)
-PLC_CPS_LATEST = {"data": None, "received_at": None, "plc_changed_at": None, "lane_changed_at": None,
-                  "plc_bad": None, "lane_bad": None, "crane": None}
-class PlcAirLock:
-    """착지 신호 없이 잠긴 잠김(공중 잠김, 짐 없는 스프레더)을 가려 판정에 줄 PLC 값을 안 잠긴 것으로 바꿉니다(12/08).
-    update(plc, now, limit)를 PLC 값을 받을 때마다 부르고, 바꾼(또는 그대로인) 값을 돌려받습니다. 앱을 켰을 때 이미 잠겨 있으면
-    잠긴 순간을 못 봐 그대로 둡니다. 재생 스크립트도 이 클래스로 같은 판단을 합니다."""
-
-    def __init__(self):
-        self.land_at = self.prev = None
-        self.air = False
-
-    def update(self, plc, now, limit):
-        if plc is None:
-            return None
-        if plc.get("spreader_landPin") is True:
-            self.land_at = now
-        locked = plc.get("spreader_twistLock") is True
-        if locked and self.prev is False:
-            self.air = bool(limit) and (self.land_at is None or now - self.land_at > float(limit))
-            if self.air:
-                ago = "없음" if self.land_at is None else f"{now - self.land_at:.0f}초 전"
-                logger.info(f"[PLC_CPS] 착지 신호 없이 잠김(마지막 착지 {ago}, 기준 {float(limit):g}초): 짐 없는 잠김으로 보고 "
-                            f"풀릴 때까지 판정에는 안 잠긴 것으로 씀. H={plc.get('hoist_pos')} T={plc.get('trolley_pos')}")
-        elif not locked:
-            self.air = False
-        self.prev = locked
-        return dict(plc, spreader_twistLock=False, air_lock=True) if locked and self.air else plc
-
-
-PLC_AIR_LOCK = PlcAirLock()
-PLC_FLAG_KEYS = ("hoist_cmd", "trolley_cmd", "gantry_cmd", "spreader_landPin", "spreader_twistLock",
-                 "spreader_twinMode", "hatchCover_mode")
-PLC_INT_KEYS = ("hoist_pos", "trolley_pos", "gantry_pos", "spreader_length")
-
-
-def plc_cps_problem(data):
-    """판정에 쓰기 전 값 검사 → (PLC 문제, 차선 문제), 문제가 없으면 None. 서버는 형식(400)만 보고 범위는 보지 않습니다.
-    위치(mm)는 0점을 몰라(호이스트는 레일 아래로 내려가면 음수일 수 있음) 정수인지만 봅니다."""
-    bad = [k for k in PLC_FLAG_KEYS if not isinstance(data.get(k), bool)]
-    bad += [k for k in PLC_INT_KEYS if type(data.get(k)) is not int]   # bool도 int라서 type으로 봅니다
-    if not bad and data["spreader_length"] not in (20, 40, 45, 400):   # 400 = 트윈(yt_plc_target)
-        bad.append(f"spreader_length={data['spreader_length']}(20·40·45·400(트윈)이 아님)")
-    lane = data.get("lane")
-    return ", ".join(bad) or None, None if type(lane) is int and lane >= 1 else f"lane={lane}"
-
-
-def plc_cps_ingest(data, now):
-    """GET 응답 하나를 PLC_CPS_LATEST에 넣습니다(now = time.monotonic()). 서버는 마지막 값을 계속 돌려주므로,
-    plc_update_at·lane_updated_at이 이전 응답과 달라졌을 때만 새로 들어온 값으로 봅니다."""
-    prev = PLC_CPS_LATEST["data"]
-    bads = dict(zip(("plc", "lane"), plc_cps_problem(data)))
-    changed = {key: prev is not None and data.get(at_key) != prev.get(at_key)
-               for key, at_key in (("plc", "plc_update_at"), ("lane", "lane_updated_at"))}
-    for key, name in (("plc", "PLC"), ("lane", "차선")):
-        if changed[key] and bads[key] and bads[key] != PLC_CPS_LATEST[key + "_bad"]:
-            logger.warning(f"[PLC_CPS] {name} 값 이상이라 판정에 안 씀: {bads[key]}")
-    PLC_CPS_LATEST.update(data=data, received_at=time.time(), plc_bad=bads["plc"], lane_bad=bads["lane"])
-    if not bads["plc"]:
-        PLC_AIR_LOCK.update(data, now, SYS_CFG["plc_cps"].get("air_lock_land_sec"))
-    for key in ("plc", "lane"):
-        if changed[key]:
-            PLC_CPS_LATEST[key + "_changed_at"] = now
-
-
-def plc_cps_now(now=None):
-    """판정에 쓸 PLC·CPS 값 {"plc": 값 dict 또는 None, "lane": CPS 차선 또는 None, "why": {"plc"·"lane": 못 쓰는 이유}}.
-    None이면 그 값 없이 지금까지처럼 영상만으로 판정합니다. 못 쓰는 경우: plc_cps.use_for_events 꺼짐,
-    앱을 켠 뒤 시각(plc_update_at·lane_updated_at)이 한 번도 안 바뀜(서버에 남은 시험 값·옛 값), stale_sec 넘게 안 바뀜(끊김),
-    값 이상(plc_cps_problem)."""
-    cfg, latest = SYS_CFG["plc_cps"], PLC_CPS_LATEST
-    now = time.monotonic() if now is None else now
-    out = {"plc": None, "lane": None, "why": {}}
-    for key in ("plc", "lane"):
-        at, bad = latest[f"{key}_changed_at"], latest[f"{key}_bad"]
-        if not cfg.get("use_for_events"):
-            out["why"][key] = "use_for_events 꺼짐"
-        elif at is None:
-            out["why"][key] = "앱을 켠 뒤 새 값이 안 옴"
-        elif now - at > float(cfg["stale_sec"]):
-            out["why"][key] = f"{now - at:.0f}초째 안 바뀜(기준 {float(cfg['stale_sec']):g}초)"
-        elif bad:
-            out["why"][key] = f"값 이상({bad})"
-    data = latest["data"]
-    if "plc" not in out["why"]:
-        out["plc"] = {k: data[k] for k in PLC_FLAG_KEYS + PLC_INT_KEYS}
-        if PLC_AIR_LOCK.air and out["plc"]["spreader_twistLock"] is True:
-            out["plc"].update(spreader_twistLock=False, air_lock=True)   # 공중 잠김: 짐 없는 잠김(PlcAirLock)
-    if "lane" not in out["why"]:
-        out["lane"] = data["lane"]
-    return out
-
-
-class CraneState:
-    """PLC 값만으로 정하는 크레인 상태(12/03 사용자 설계). update(t, plc)를 PLC를 받을 때마다 부르고, plc가 None이면
-    (끊김·멈춤·값 이상·use_for_events 꺼짐) 모름입니다. H = hoist_pos(클수록 낮음), T = trolley_pos(클수록 바다 쪽).
-    선적·양하는 잠긴 곳으로 나눕니다(차선에서 낮게 잠김 = 선적, 11/28~12/01 잠김→풀림 1,180회 중 차선→배 659·배→차선 432).
-    이벤트 동작(사용자 결정 12/03, 3단계에서 판정에 씀): HDS 구역은 HDS_ZONE 상태에서 켜고 자리는 지금 T를 따름,
-    헤드압착은 HEAD_CRUSH 상태, VIDEO_ONLY 상태는 지금처럼 영상만으로 판정. 같은 규칙의 오프라인 계산기와 검증 결과는
-    docs/deliverables/크레인상태_20261203(git 미추적)에 있습니다."""
-    (UNKNOWN, HIGH, EMPTY_DOWN, EMPTY_HOVER, LANDED, LOAD_LIFT, CARRY_HIGH, DISCHARGE_DOWN, AFTER_DISCHARGE, SHIP_LOW,
-     LAND_OFF_LANE) = ("UNKNOWN", "HIGH", "EMPTY_DOWN", "EMPTY_HOVER", "LANDED", "LOAD_LIFT", "CARRY_HIGH",
-                       "DISCHARGE_DOWN", "AFTER_DISCHARGE", "SHIP_LOW", "LAND_OFF_LANE")
-    KO = {UNKNOWN: "모름", HIGH: "위에서 대기", EMPTY_DOWN: "빈 스프레더 내려옴", EMPTY_HOVER: "빈 스프레더 낮게 멈춤",
-          LANDED: "착지·잠김", LOAD_LIFT: "선적 들어 올림", CARRY_HIGH: "잠김·위", DISCHARGE_DOWN: "양하 내려옴",
-          AFTER_DISCHARGE: "양하 뒤 올라감", SHIP_LOW: "배 쪽 낮음", LAND_OFF_LANE: "육측 차선 밖 낮음"}
-    HDS_ZONE = frozenset((EMPTY_DOWN, LANDED, LOAD_LIFT, DISCHARGE_DOWN))
-    HEAD_CRUSH = frozenset((EMPTY_DOWN, DISCHARGE_DOWN, LOAD_LIFT))
-    VIDEO_ONLY = frozenset((UNKNOWN, LAND_OFF_LANE))
-
-    def __init__(self, cfg):
-        self.cfg = cfg
-        self.state, self.since = self.UNKNOWN, None
-        self.lock_id = 0
-        self.lock_kind = None      # "선적"(차선에서 낮게 잠김) / "선적 운반"(2000을 넘음) / "양하" / None(잠긴 순간을 못 봄)
-        self.locked_prev = self.pin_prev = None   # None = 직전 값을 모름(앱 시작·PLC 복구 직후)
-        self.after_discharge = False
-        self.gantry_at = self.descend_at = None
-        self.lane = None
-        self.recent_h = deque()    # (t, H) descend_win_sec 동안
-
-    def update(self, t, plc):
-        c = self.cfg
-        if plc is None:
-            self.locked_prev = self.pin_prev = self.descend_at = None
-            self.recent_h.clear()
-            return self._set(t, self.UNKNOWN)
-        T, H = plc["trolley_pos"], plc["hoist_pos"]
-        locked, pin = plc["spreader_twistLock"] is True, plc["spreader_landPin"] is True
-        self.lane = next((str(name) for name, lo, hi in c["lanes"] if lo <= T < hi), None)
-        low = H >= c["low_h"]
-        if plc["gantry_cmd"] is True:
-            self.gantry_at = t
-        self.recent_h.append((t, H))
-        while t - self.recent_h[0][0] > c["descend_win_sec"]:
-            self.recent_h.popleft()
-        if H - self.recent_h[0][1] >= c["descend_min"]:
-            self.descend_at = t
-        if locked and self.locked_prev is False:                   # 잠긴 순간
-            self.lock_id += 1
-            self.lock_kind = "선적" if self.lane and low else "양하"
-        elif locked and self.locked_prev is None:                  # 잠긴 채로 시작: 어디서 잠겼는지 모름
-            self.lock_kind = None
-        if locked and not low and self.lock_kind == "선적":        # 선적 들어 올림은 2000을 넘으면 끝
-            self.lock_kind = "선적 운반"
-        if not locked and self.locked_prev:                        # 풀린 순간: 차선에서 낮게 풀리면 양하 끝
-            self.after_discharge = bool(self.lane and low)
-            self.lock_kind = None
-        # 다시 내려앉음(같은 차선 다시 잡기). 양하는 내려앉음과 풀림이 같은 1초에 함께 들어오는 일이 많아 풀린 순간은 뺌
-        if not locked and pin and self.pin_prev is False and self.locked_prev is False:
-            self.after_discharge = False
-        if not low:
-            self.after_discharge = False
-        self.locked_prev, self.pin_prev = locked, pin
-
-        if not low:
-            s = self.CARRY_HIGH if locked else self.HIGH
-        elif not self.lane and not (locked and self.lock_kind == "선적"):
-            s = self.SHIP_LOW if T >= c["ship_t"] else self.LAND_OFF_LANE
-        elif locked:
-            s = self.LANDED if pin else self.LOAD_LIFT if self.lock_kind == "선적" else self.DISCHARGE_DOWN
-        elif self.after_discharge:
-            s = self.AFTER_DISCHARGE
-        elif pin:
-            s = self.LANDED
-        elif self.descend_at is not None and t - self.descend_at <= c["descend_hold_sec"]:
-            s = self.EMPTY_DOWN
-        else:
-            s = self.EMPTY_HOVER                                   # 낮게 멈춤: HDS 안 켬(사용자 12/03)
-        return self._set(t, s)
-
-    def gantry_moving(self, t):
-        return self.gantry_at is not None and t - self.gantry_at <= self.cfg["gantry_hold_sec"]
-
-    def _set(self, t, s):
-        if s != self.state:
-            self.state, self.since = s, t
-        return s
-
-    def snapshot(self, t):
-        return {"state": self.state, "name": self.KO[self.state], "since_sec": round(t - (self.since or t), 1),
-                "lane": self.lane, "lock_id": self.lock_id, "lock_kind": self.lock_kind,
-                "gantry_moving": self.gantry_moving(t)}
-
-
-# 화면에 크레인 상태·PLC 값을 그리는 카메라(PLC를 쓰는 이벤트)와 잠긴 곳 영어 이름(Camera.draw, 글꼴이 한글을 못 그림)
-PLC_HUD_EVENTS = (YT_HEAD_CRUSH_EVENT, YT_ZONE_PERSON_EVENT, CONE_NG_EVENT, EARLY_DEPART_EVENT)
-LOCK_KIND_EN = {"선적": "LOAD", "선적 운반": "LOAD CARRY", "양하": "DISCHARGE"}
-
-
-class PlcCpsPoller:
-    def __init__(self, cfg):
-        self.url = str(cfg["url"]).strip()
-        self.interval = max(0.2, float(cfg["interval_sec"]))
-        self.timeout = max(0.5, float(cfg["timeout_sec"]))
-        self.running = True
-        self._failures = 0
-        self._last = None
-        self._usable = None   # (PLC를 판정에 씀, 차선을 판정에 씀). 바뀔 때만 로그
-        self.crane = CraneState(SYS_CFG["crane_state"])
-        self._gantry = False
-        self.thread = threading.Thread(target=self._run, name="plc-cps", daemon=True)
-        self.thread.start()
-
-    def _fetch(self):
-        response = requests.get(self.url, timeout=self.timeout)
-        response.raise_for_status()
-        data = response.json()  # 문서의 StandardResponse가 아니라 값들만 담긴 dict가 옵니다(lane, hoist_pos, ...)
-        if not isinstance(data, dict):
-            raise ValueError(f"JSON 객체가 아닙니다: {str(data)[:200]}")
-        return data
-
-    def _run(self):
-        logger.info(f"[PLC_CPS] 수신 시작 url={self.url} interval={self.interval:g}s")
-        while self.running:
-            started = time.monotonic()
-            try:
-                data = self._fetch()
-            except Exception as e:
-                comm_stat("plc_cps", "failed")
-                self._failures += 1
-                if self._failures == 1:
-                    logger.warning(f"[PLC_CPS] 수신 실패(다시 될 때까지 남기지 않음): {e}")
-            else:
-                comm_stat("plc_cps", "ok")
-                if self._failures:
-                    logger.info(f"[PLC_CPS] 수신 다시 됨 (연속 실패 {self._failures}회 뒤)")
-                    self._failures = 0
-                plc_cps_ingest(data, time.monotonic())
-                # 시각(*_at)만 바뀐 응답은 남기지 않습니다(주기적으로 보내면 매초 한 줄이 됨). 끊김은 아래 판정 사용 로그로 봅니다.
-                values = {k: v for k, v in data.items() if not k.endswith("_at")}
-                if values != self._last:
-                    self._last = values
-                    if all(v is None for v in data.values()):
-                        logger.info("[PLC_CPS] 데이터 없음 (모든 값 null: CPS·PLC가 아직 보내지 않음)")
-                    else:
-                        logger.info("[PLC_CPS] " + " ".join(f"{k}={v}" for k, v in data.items()))
-            state = plc_cps_now()
-            usable = (state["plc"] is not None, state["lane"] is not None)
-            if usable != self._usable:
-                self._usable = usable
-                logger.info("[PLC_CPS] 판정에 씀: " + ", ".join(
-                    f"{name} {'예' if ok else '아니오(' + state['why'][key] + ')'}"
-                    for (key, name), ok in zip((("plc", "PLC"), ("lane", "차선")), usable)))
-            self._update_crane(state["plc"])
-            time.sleep(max(0.0, self.interval - (time.monotonic() - started)))
-
-    def _update_crane(self, plc):
-        """크레인 상태를 갱신하고 PLC_CPS_LATEST["crane"]에 넣습니다(통째로 바꿔 넣어 읽는 쪽은 잠금 없이 읽음)."""
-        crane, now = self.crane, time.monotonic()
-        prev, prev_since = crane.state, crane.since
-        s = crane.update(now, plc)
-        PLC_CPS_LATEST["crane"] = crane.snapshot(now)
-        if s != prev:
-            took = f"{now - prev_since:.0f}초 뒤" if prev_since is not None else "처음"
-            what = ("PLC 없음" if plc is None else
-                    f"T={plc['trolley_pos']} H={plc['hoist_pos']} 잠김 {plc['spreader_twistLock']} "
-                    f"착지 {plc['spreader_landPin']} 차선 {crane.lane or '-'} 잠금 #{crane.lock_id} {crane.lock_kind or ''}")
-            logger.info(f"[CRANE] {crane.KO[prev]} → {crane.KO[s]} ({took}) {what}".rstrip())
-        gantry = crane.gantry_moving(now)
-        if gantry != self._gantry:
-            self._gantry = gantry
-            logger.info(f"[CRANE] 갠트리 이동 {'시작' if gantry else '끝'}")
-
-    def stop(self):
-        self.running = False
 
 
 class HealthCheckDaemon:
@@ -11962,6 +12118,12 @@ class HealthCheckDaemon:
             self.thread.join(timeout=2.0)
 
 
+# ============================================================================
+# § [20/20] app — 앱 시작  (나중 파일: port_cctv/app.py)
+# § 담은 것: GUI 모드 고르기, 중복 실행 잠금, main(카메라 워커·워치독·화면)
+# § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer, plc, container_ocr, receiver_io, media, reader, events_base, cone_ng, early_depart, yt, seaside, ppe, registry, camera, wizard, health)만
+# § 나눌 때: multi_event_port.py는 진입 파일로 남아 이름을 다시 내보냄
+# ============================================================================
 def resolve_gui_mode(cli_gui):
     """--gui이거나 system_config.json gui.display(예 ":0") 화면에 붙을 수 있으면 GUI 모드(11/29).
     붙을 수 있을 때만 DISPLAY·XAUTHORITY를 넣고, 못 붙으면 경고하고 화면 없이 돕니다(로그아웃 등으로 판정이 멈추지 않게)."""
@@ -11984,6 +12146,7 @@ def resolve_gui_mode(cli_gui):
 
 
 INSTANCE_LOCK_FILE = os.path.join(PROJECT_ROOT, ".multi_event_port.lock")
+
 _instance_lock = None   # 잠근 파일을 앱이 끝날 때까지 열어 둡니다(닫히면 잠금이 풀림)
 
 
