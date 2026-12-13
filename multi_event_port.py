@@ -6434,6 +6434,10 @@ YT_DEFAULT_CONFIG = {
     # 위치 맞추는 작은 앞뒤 허용). 0이면 안 봄. 12/13 감독 세션 "일단 1초", 재생 0·1·2초 견준 뒤 정함
     "entry_stop_sec": 1.0,
     "entry_stop_px": 30.0,
+    # 내려놓음(12/13 사용자 "GrabSpreader → Spreader로 바뀐 뒤 작업 종료가 느림"): 작업 차선에서 들기 상자를 본 뒤 착지했고 그 뒤 빈 스프레더가
+    # 이만큼 이어지면 그 작업을 끝냄: 양하작업 해제, 작업구역·하차 구역·헤드압착을 스프레더가 그 차선을 떠나거나 들기 상자가 다시 보일 때까지
+    # 끔(차량진입은 그대로). 0이면 안 봄(빈 스프레더가 올라갈 때 AFTER_DISCHARGE로만 해제)
+    "flow_end_empty_sec": 1.0,
     # 운전자 하차 칸을 양옆에서 이만큼 열씩 덜어냄(12/10 사용자 "주황색 구역 폭을 2칸 줄여줘" → 1, 헤드 자체 열보다 좁아지지는 않음)
     "grid_driver_trim_cols": 1,
     # 운전자 하차 칸 크기 [열, 행](12/10 20시 사용자 "운전자 위험구역은 5*5로"): 헤드 가운데가 있는 칸을 가운데로 한 고정 크기 칸.
@@ -7585,6 +7589,8 @@ class YTGridZones:
         self.entry, self.etrk, self.estill = {}, {}, {}
         self.t_start = self.wl = None          # 처음 판정 시각 / 마지막 작업 차선(스프레더가 고른 차선)
         self.flow_note = None                  # 마지막 양하작업 해제 (시각, 까닭) 화면 표시
+        # (grid_entry_state) 이 차선 작업에서 들기 상자를 봄 / 착지를 봄 / 착지 뒤 빈 스프레더를 처음 본 시각 / 내려놓은 차선(떠날 때까지 구역 끔)
+        self.grab_seen, self.flow_land, self.empty_since, self.put_lane, self.put_prev = False, False, None, None, None
 
     # ---------- 격자 ----------
     def _scale(self, frame_size):
@@ -7677,6 +7683,26 @@ class YTGridZones:
         self.vision.heads.pop(lid, None)
         self.vision.bases.pop(lid, None)
         self.vision.hit_since = None
+
+    def _put_down(self, t, lane, state, grab):
+        """(grid_entry_state) 내려놓음: 작업 차선에서 들기 상자(grab True)를 보고 착지(LANDED)한 뒤 빈 스프레더(grab False)가
+        flow_end_empty_sec 이어짐. 들기 상자를 다시 보거나 짐 상태를 모르면(9클래스) 처음부터 셈. 착지 전 SPREADER 깜빡임은 안 셈.
+        스프레더가 차선을 벗어나면 기록을 지움."""
+        if lane is None:
+            self.grab_seen, self.flow_land, self.empty_since, self.put_prev = False, False, None, None
+            return False
+        sec = float(self.cfg.get("flow_end_empty_sec", 1.0) or 0)
+        # 착지는 들기 상자를 본 뒤 내려앉은 때만(빈 스프레더로 내려와 착지한 뒤 집어 드는 선적은 안 셈)
+        self.flow_land = self.flow_land or (state == "LANDED" and self.put_prev != "LANDED" and self.grab_seen)
+        self.put_prev, self.grab_seen = state, self.grab_seen or grab is True
+        if grab is not False or not self.flow_land or state not in ("LANDED", "AFTER_DISCHARGE", "EMPTY_HOVER"):
+            self.empty_since = None
+            return False
+        self.empty_since = t if self.empty_since is None else self.empty_since
+        if sec <= 0 or t - self.empty_since < sec:
+            return False
+        self.grab_seen = self.flow_land = False
+        return True
 
     def _entry_set(self, lid, on, t, why, note=None, d=None, head_ok=True):
         """(grid_entry_state) 차선 lid 차량진입을 켜거나 끔(켤 때 그 차량진입의 진행 방향 d). 끌 때 그 차선 양하작업도 해제."""
@@ -7917,6 +7943,13 @@ class YTGridZones:
                 if ee["again"] == "wait" and lane != lid:
                     ee["again"] = "left"   # 빈 스프레더가 올라가 해제된 뒤 스프레더가 그 차선을 떠남: 새 컨테이너를 들고 오면 다시 켬
             if ent:
+                if lane != self.put_lane or vs.get("grab") is True:
+                    self.put_lane = None   # 내려놓은 차선을 스프레더가 떠났거나 들기 상자가 다시 옴
+                put = self._put_down(t, lane, state, vs.get("grab"))
+                if put:
+                    self.put_lane = lane
+                    if self.flow is None:
+                        logger.info(f"[YT GRID] {self.name} 내려놓음: 차선 {lane}, 양하작업 없이 켠 구역(단계 규칙)을 끔({state})")
                 # 차량진입(12/13 사용자): 그 차선 차량진입 + YT 섬 + 빈 샤시(또는 빈 스프레더 해제 뒤 스프레더가 떠났다 옴) + 컨테이너 든
                 # 스프레더가 그 차선 위(떠 있을 때부터, DISCHARGE_DOWN만 기다리면 시험 3장면·216 양하 HDS 6건을 놓침)
                 # 컨테이너를 든 스프레더 = 상태 이름이 아니라 loaded(들기 상자이거나 3초 안 상자 안 컨테이너): 상태 머신은 s 1.08~1.3에 떠 있으면
@@ -7934,6 +7967,11 @@ class YTGridZones:
                     self.flow = [lane, t]
                     logger.info(f"[YT GRID] {self.name} 양하작업 시작: 차선 {lane}, 근거(차량진입 {t - e['t_on']:.1f}초, YT 섬, "
                                 f"{'빈 스프레더 해제 뒤 다시 옴' if e['again'] else ('작업 구분 양하(빈 샤시)' if cargo == 'DISCHARGE' else '반 샤시에 20ft 더 내림')}, 컨테이너 든 스프레더 {state})")
+                elif put and self.flow is not None and lane == self.flow[0]:
+                    # 내려놓음: 빈 스프레더가 올라가기(AFTER_DISCHARGE) 전에 끝냄
+                    self.flow_note = (t, "PUT DOWN")
+                    self._flow_end(t, f"내려놓음: 착지 뒤 빈 스프레더로 {float(cfg.get('flow_end_empty_sec', 1.0)):g}초({state}, s {vs.get('s')})")
+                    e["again"] = "wait"
                 elif self.flow is not None and lane == self.flow[0] and state == "AFTER_DISCHARGE":
                     # 착지 뒤 빈 스프레더가 올라감(12/13 사용자 "박스 크기가 커지면 해제"). AFTER_DISCHARGE는 LANDED에서만 오므로 그 작업에
                     # 착지가 있었던 것. 같은 차량이 남아 있어도 스프레더가 차선을 떠났다 컨테이너를 들고 올 때까지 다시 안 켬
@@ -7956,6 +7994,8 @@ class YTGridZones:
                 by_yt = self.flow is not None or cargo == "LOAD"
                 if self.flow is not None:
                     head_on = hds_on = True
+                elif self.put_lane is not None or any(x["again"] == "wait" for x in self.entry.values()):
+                    head_on = hds_on = False   # 내려놓은(또는 빈 스프레더가 올라간) 뒤 스프레더가 그 차선을 떠나기 전: 같은 작업이라 단계 규칙으로 안 켬
                 elif cargo == "LOAD":
                     head_on, hds_on = False, self.phase == "rise" and state == "LOAD_LIFT"
             else:
