@@ -8321,18 +8321,19 @@ class YTGridZones:
         out, d0 = {}, self.lane_dir()
         for tid, (_, b, dirn, rb) in [*self.moving.items(), *((k, (None, b, d0, rb)) for k, (b, rb) in still.items() if d0)]:
             # 열은 차가 실제로 선 차선(점선 한 칸, 1초 가운데 상자로), 행은 지금 상자 앞 끝부터(1초 가운데값은 달리는 만큼 뒤처짐)
-            cc, rr = self.cols_of(b) and self._ground_lane(b), self.rows_of(rb)
+            cc, rr = self.cols_of(b) and self._ground_lane(b, cells=True), self.rows_of(rb)
             if cc and rr:
                 out[tid] = (cc[0], cc[1], rr[1], self.rows - 1) if dirn > 0 else (cc[0], cc[1], 0, rr[0])
         return out
 
-    def _ground_lane(self, box):
-        """달리는 차가 실제로 선 차선의 열 (c0, c1): 점선 한 칸이 차선 하나(vision_grid lanes가 있으면 그 차선).
+    def _ground_lane(self, box, cells=False):
+        """달리는 차가 실제로 선 차선의 열 (c0, c1): 점선 한 칸이 차선 하나(vision_grid lanes가 있으면 그 차선). cells면 lanes를 안 쓰고
+        늘 점선 한 칸(2열): 차 진행 차로 구역(12/13 사용자 "차가 지나다니는 차선은 그리드상 2칸", 226 lanes [[0,2],[3,5]]면 4열이 됐음).
         위에서 비스듬히 봐서 차 상자는 높이만큼 한쪽으로 넓게 잡혀(236 차선 하나 = 2열인데 상자가 4열에 걸침, 12/10 사용자 "실제 차선
         차폭 2칸인데 4칸으로 잡음"), 밀리지 않는 쪽 상자 끝(땅에 닿은 차 옆면)에서 점선 칸 폭 0.3만큼 들어간 점이 든 차선을 고릅니다.
         밀리는 쪽을 모르면(self.lean 0) 상자와 가장 많이 겹친 차선."""
         y = (box[1] + box[3]) / 2.0
-        spans = self.lanes or [(k, k + 1) for k in range(len(self.dash_bounds) - 1)]
+        spans = (None if cells else self.lanes) or [(k, k + 1) for k in range(len(self.dash_bounds) - 1)]
         xs = [(self.X(a * self.split, y), self.X(b * self.split, y), a, b) for a, b in spans]
         if self.lean:
             g = float(np.median([(xb - xa) / (b - a) for xa, xb, a, b in xs]))
