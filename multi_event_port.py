@@ -990,6 +990,44 @@ def _write_jsonl_records(path, records):
         logger.error(f"[InferLog] JSONL write failed: {path} | {e}")
 
 
+class PeriodicWorker:
+    """정해진 주기로 같은 일을 하는 백그라운드 스레드(PLC 수신, 관제 헬스체크)의 기반 클래스.
+    하위 클래스는 tick()(한 주기에 할 일)과 interval(초)을 정하고, 준비가 끝나면 start()를 부릅니다.
+    - tick()에서 난 예외는 on_error()가 로그로 남기고 다음 주기에 다시 합니다(스레드가 죽지 않음).
+    - 기다림은 wait_after(started)가 정합니다. 기본은 tick을 시작한 때부터 interval이 될 때까지 남은 시간."""
+    thread_name = None    # 스레드 이름(None이면 파이썬 기본 이름)
+
+    def start(self):
+        self.running = True
+        self.thread = threading.Thread(target=self._run, name=self.thread_name, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.running = False
+
+    def _run(self):
+        self.on_start()
+        while self.running:
+            started = time.monotonic()
+            try:
+                self.tick()
+            except Exception as e:
+                self.on_error(e)
+            self.wait_after(started)
+
+    def on_start(self):
+        """스레드가 처음 돌 때 한 번."""
+
+    def tick(self):
+        raise NotImplementedError
+
+    def on_error(self, e):
+        logger.error(f"🚨 [{type(self).__name__}] 반복 중 예외(다음 주기에 다시 함): {e}\n{traceback.format_exc()}")
+
+    def wait_after(self, started):
+        time.sleep(max(0.0, self.interval - (time.monotonic() - started)))
+
+
 # ============================================================================
 # § [4/20] infer — NPU 추론  (나중 파일: port_cctv/infer.py)
 # § 담은 것: dx_engine 확인(HAS_DX_ENGINE), 모델 경로·출력 형식·클래스 점수 기준, YoLoDeepX, SimpleTracker
@@ -1639,19 +1677,19 @@ PLC_HUD_EVENTS = (YT_HEAD_CRUSH_EVENT, YT_ZONE_PERSON_EVENT, CONE_NG_EVENT, EARL
 LOCK_KIND_EN = {"선적": "LOAD", "선적 운반": "LOAD CARRY", "양하": "DISCHARGE"}
 
 
-class PlcCpsPoller:
+class PlcCpsPoller(PeriodicWorker):
+    thread_name = "plc-cps"
+
     def __init__(self, cfg):
         self.url = str(cfg["url"]).strip()
         self.interval = max(0.2, float(cfg["interval_sec"]))
         self.timeout = max(0.5, float(cfg["timeout_sec"]))
-        self.running = True
         self._failures = 0
         self._last = None
         self._usable = None   # (PLC를 판정에 씀, 차선을 판정에 씀). 바뀔 때만 로그
         self.crane = CraneState(SYS_CFG["crane_state"])
         self._gantry = False
-        self.thread = threading.Thread(target=self._run, name="plc-cps", daemon=True)
-        self.thread.start()
+        self.start()
 
     def _fetch(self):
         response = requests.get(self.url, timeout=self.timeout)
@@ -1661,40 +1699,39 @@ class PlcCpsPoller:
             raise ValueError(f"JSON 객체가 아닙니다: {str(data)[:200]}")
         return data
 
-    def _run(self):
+    def on_start(self):
         logger.info(f"[PLC_CPS] 수신 시작 url={self.url} interval={self.interval:g}s")
-        while self.running:
-            started = time.monotonic()
-            try:
-                data = self._fetch()
-            except Exception as e:
-                comm_stat("plc_cps", "failed")
-                self._failures += 1
-                if self._failures == 1:
-                    logger.warning(f"[PLC_CPS] 수신 실패(다시 될 때까지 남기지 않음): {e}")
-            else:
-                comm_stat("plc_cps", "ok")
-                if self._failures:
-                    logger.info(f"[PLC_CPS] 수신 다시 됨 (연속 실패 {self._failures}회 뒤)")
-                    self._failures = 0
-                plc_cps_ingest(data, time.monotonic())
-                # 시각(*_at)만 바뀐 응답은 남기지 않습니다(주기적으로 보내면 매초 한 줄이 됨). 끊김은 아래 판정 사용 로그로 봅니다.
-                values = {k: v for k, v in data.items() if not k.endswith("_at")}
-                if values != self._last:
-                    self._last = values
-                    if all(v is None for v in data.values()):
-                        logger.info("[PLC_CPS] 데이터 없음 (모든 값 null: CPS·PLC가 아직 보내지 않음)")
-                    else:
-                        logger.info("[PLC_CPS] " + " ".join(f"{k}={v}" for k, v in data.items()))
-            state = plc_cps_now()
-            usable = (state["plc"] is not None, state["lane"] is not None)
-            if usable != self._usable:
-                self._usable = usable
-                logger.info("[PLC_CPS] 판정에 씀: " + ", ".join(
-                    f"{name} {'예' if ok else '아니오(' + state['why'][key] + ')'}"
-                    for (key, name), ok in zip((("plc", "PLC"), ("lane", "차선")), usable)))
-            self._update_crane(state["plc"])
-            time.sleep(max(0.0, self.interval - (time.monotonic() - started)))
+
+    def tick(self):
+        try:
+            data = self._fetch()
+        except Exception as e:
+            comm_stat("plc_cps", "failed")
+            self._failures += 1
+            if self._failures == 1:
+                logger.warning(f"[PLC_CPS] 수신 실패(다시 될 때까지 남기지 않음): {e}")
+        else:
+            comm_stat("plc_cps", "ok")
+            if self._failures:
+                logger.info(f"[PLC_CPS] 수신 다시 됨 (연속 실패 {self._failures}회 뒤)")
+                self._failures = 0
+            plc_cps_ingest(data, time.monotonic())
+            # 시각(*_at)만 바뀐 응답은 남기지 않습니다(주기적으로 보내면 매초 한 줄이 됨). 끊김은 아래 판정 사용 로그로 봅니다.
+            values = {k: v for k, v in data.items() if not k.endswith("_at")}
+            if values != self._last:
+                self._last = values
+                if all(v is None for v in data.values()):
+                    logger.info("[PLC_CPS] 데이터 없음 (모든 값 null: CPS·PLC가 아직 보내지 않음)")
+                else:
+                    logger.info("[PLC_CPS] " + " ".join(f"{k}={v}" for k, v in data.items()))
+        state = plc_cps_now()
+        usable = (state["plc"] is not None, state["lane"] is not None)
+        if usable != self._usable:
+            self._usable = usable
+            logger.info("[PLC_CPS] 판정에 씀: " + ", ".join(
+                f"{name} {'예' if ok else '아니오(' + state['why'][key] + ')'}"
+                for (key, name), ok in zip((("plc", "PLC"), ("lane", "차선")), usable)))
+        self._update_crane(state["plc"])
 
     def _update_crane(self, plc):
         """크레인 상태를 갱신하고 PLC_CPS_LATEST["crane"]에 넣습니다(통째로 바꿔 넣어 읽는 쪽은 잠금 없이 읽음)."""
@@ -1712,9 +1749,6 @@ class PlcCpsPoller:
         if gantry != self._gantry:
             self._gantry = gantry
             logger.info(f"[CRANE] 갠트리 이동 {'시작' if gantry else '끝'}")
-
-    def stop(self):
-        self.running = False
 
 
 # ============================================================================
@@ -11724,12 +11758,11 @@ def get_npu_usage():
     return util, (used_gib, float(total), float(pct))
 
 
-class HealthCheckDaemon:
+class HealthCheckDaemon(PeriodicWorker):
     def __init__(self, crane_id, version, interval_sec, cams, config_file=CONFIG_CAMERAS_FILE):
         self.crane_id = crane_id
         self.version = version
         self.interval = max(1, int(interval_sec))
-        self.running = True
         self.url = receiver_url("health_check")
         self.cams = list(cams)
         self.config_file = config_file
@@ -11737,8 +11770,7 @@ class HealthCheckDaemon:
         self._roi_snapshot_refresh_cctv_ids = set()
         self._roi_snapshot_refresh_lock = threading.Lock()
         self._consecutive_failures = 0
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
+        self.start()
 
     @staticmethod
     def _clean_cctv_ids(cctv_ids):
@@ -12031,103 +12063,102 @@ class HealthCheckDaemon:
         return requests.post(self.url, headers={"accept": "application/json"}, data=data, timeout=10,
                              verify=SYS_CFG["health_check"]["verify_tls"])
 
-    def _run(self):
-        while self.running:
+    def tick(self):
+        # 1. 시스템 자원 및 하드웨어 정보 수집
+        cpu = psutil.cpu_percent(interval=1.0)
+        mem = psutil.virtual_memory().percent
+        sys_temp = get_system_temperature()
+        npu_temp = get_npu_temperature()
+        npu_util, npu_mem = get_npu_usage()
+
+        # 디스크 용량 수집
+        disk_usage = shutil.disk_usage(PROJECT_ROOT)
+        disk_free_gb = disk_usage.free / (1024 ** 3)
+        disk_total_gb = disk_usage.total / (1024 ** 3)
+
+        # 카메라 연결 상태 확인
+        total_cams = len(self.cams)
+        active_cams = 0
+        zombie_cams = 0
+        current_time_for_check = time.time()
+
+        for cam in self.cams:
+            if cam.reader.connected:
+                last_t = cam.reader.last_t
+                # 마지막 프레임 수신 시간이 WATCHDOG_TIMEOUT(기본 30초)을 초과했다면 데드락(좀비)으로 간주
+                if current_time_for_check - last_t > WATCHDOG_TIMEOUT:
+                    zombie_cams += 1
+                else:
+                    active_cams += 1
+
+        # ISO 8601 포맷 타임스탬프
+        reported_at = now_kst().strftime('%Y-%m-%dT%H:%M:%S')
+
+        # API 데이터 (API 서버가 NPU 온도를 모를 수 있으므로, 둘 중 가장 높은 위험 온도를 대표로 보냅니다)
+        data = {
+            "craneId": str(self.crane_id),
+            "reportedAt": reported_at,
+            # 한 크레인의 언더(1)·탑(2) 단말 헬스를 관제가 가르는 값(12/07 관제 OpenAPI에 /health에도 추가됨)
+            "cctvServerId": str(SYS_CFG["cctv_server_id"]),
+            "cpuUsage": round(cpu, 1),
+            "memoryUsage": round(mem, 1),
+            "temperature": round(max(sys_temp, npu_temp), 1),
+            "softwareVersion": self.version,
+            "isRoiSetupRequired": False,
+            "eventStatus": json.dumps(self.build_event_status(), ensure_ascii=False),
+        }
+
+        response = self.post_health(data)
+        api_status = "DISABLED"
+
+        # 2. 결과 종합 및 로깅
+        if response is not None:
+            comm_stat("health", "ok" if receiver_response_ok(response) else "failed")
+        if response is not None and receiver_response_ok(response):
+            api_status = "OK"
+            if self._consecutive_failures > 0:
+                api_status = f"RECOVERED({self._consecutive_failures})"
+            self._consecutive_failures = 0
+
             try:
-                # 1. 시스템 자원 및 하드웨어 정보 수집
-                cpu = psutil.cpu_percent(interval=1.0)
-                mem = psutil.virtual_memory().percent
-                sys_temp = get_system_temperature()
-                npu_temp = get_npu_temperature()
-                npu_util, npu_mem = get_npu_usage()
+                payload = response.json()
+                logger.debug("[Health Check] response=%s", json.dumps(to_json_safe(payload), ensure_ascii=False)[:2000])
+                self._apply_active_settings(payload)
+                updated_ids = self._apply_roi_settings_from_response(payload)
+                if updated_ids:
+                    self.request_roi_snapshot_refresh(updated_ids, reason="roi_settings_applied_from_health_response")
+            except Exception:
+                logger.exception("[Health Check] response settings could not be applied")
+            send_queue_kick()   # 관제가 받으니 대기열에 남은 건을 다시 보냄(activeStreaming을 받은 뒤)
+        elif response is not None:
+            self._consecutive_failures += 1
+            api_status = f"FAIL({response.status_code})"
+            logger.error("[Health Check] HTTP=%s response=%s", response.status_code, response.text[:1000])
 
-                # 디스크 용량 수집
-                disk_usage = shutil.disk_usage(PROJECT_ROOT)
-                disk_free_gb = disk_usage.free / (1024 ** 3)
-                disk_total_gb = disk_usage.total / (1024 ** 3)
+        # 좀비 스레드(Deadlock) 상태를 명시적으로 모니터링 로그에 추가
+        # NPU: 코어 3개 사용률, NPU_MEM: NPU 메모리 사용/전체(못 읽으면 -)
+        npu_util_text = "/".join(f"{u:.0f}%" for u in npu_util) or "-"
+        npu_mem_text = f"{npu_mem[0]:.2f}/{npu_mem[1]:.2f}GiB({npu_mem[2]:.0f}%)" if npu_mem else "-"
+        logger.info(
+            f"📊 [SYSTEM STATUS] API:{api_status} | CAM:{active_cams}/{total_cams} (Zombie:{zombie_cams}) | "
+            f"CPU:{cpu:.1f}% | MEM:{mem:.1f}% | DISK:{disk_free_gb:.1f}/{disk_total_gb:.1f}GB | "
+            f"TEMP(Sys/NPU):{sys_temp:.1f}'C/{npu_temp:.1f}'C | NPU:{npu_util_text} | NPU_MEM:{npu_mem_text}"
+        )
 
-                # 카메라 연결 상태 확인
-                total_cams = len(self.cams)
-                active_cams = 0
-                zombie_cams = 0
-                current_time_for_check = time.time()
+    def on_error(self, e):
+        comm_stat("health", "failed")
+        self._consecutive_failures += 1
+        logger.error(f"🚨 [Health Check] 네트워크/데이터 수집 실패 (누적:{self._consecutive_failures}): {e}")
 
-                for cam in self.cams:
-                    if cam.reader.connected:
-                        last_t = cam.reader.last_t
-                        # 마지막 프레임 수신 시간이 WATCHDOG_TIMEOUT(기본 30초)을 초과했다면 데드락(좀비)으로 간주
-                        if current_time_for_check - last_t > WATCHDOG_TIMEOUT:
-                            zombie_cams += 1
-                        else:
-                            active_cams += 1
-
-                # ISO 8601 포맷 타임스탬프
-                reported_at = now_kst().strftime('%Y-%m-%dT%H:%M:%S')
-
-                # API 데이터 (API 서버가 NPU 온도를 모를 수 있으므로, 둘 중 가장 높은 위험 온도를 대표로 보냅니다)
-                data = {
-                    "craneId": str(self.crane_id),
-                    "reportedAt": reported_at,
-                    # 한 크레인의 언더(1)·탑(2) 단말 헬스를 관제가 가르는 값(12/07 관제 OpenAPI에 /health에도 추가됨)
-                    "cctvServerId": str(SYS_CFG["cctv_server_id"]),
-                    "cpuUsage": round(cpu, 1),
-                    "memoryUsage": round(mem, 1),
-                    "temperature": round(max(sys_temp, npu_temp), 1),
-                    "softwareVersion": self.version,
-                    "isRoiSetupRequired": False,
-                    "eventStatus": json.dumps(self.build_event_status(), ensure_ascii=False),
-                }
-
-                response = self.post_health(data)
-                api_status = "DISABLED"
-
-                # 2. 결과 종합 및 로깅
-                if response is not None:
-                    comm_stat("health", "ok" if receiver_response_ok(response) else "failed")
-                if response is not None and receiver_response_ok(response):
-                    api_status = "OK"
-                    if self._consecutive_failures > 0:
-                        api_status = f"RECOVERED({self._consecutive_failures})"
-                    self._consecutive_failures = 0
-
-                    try:
-                        payload = response.json()
-                        logger.debug("[Health Check] response=%s", json.dumps(to_json_safe(payload), ensure_ascii=False)[:2000])
-                        self._apply_active_settings(payload)
-                        updated_ids = self._apply_roi_settings_from_response(payload)
-                        if updated_ids:
-                            self.request_roi_snapshot_refresh(updated_ids, reason="roi_settings_applied_from_health_response")
-                    except Exception:
-                        logger.exception("[Health Check] response settings could not be applied")
-                    send_queue_kick()   # 관제가 받으니 대기열에 남은 건을 다시 보냄(activeStreaming을 받은 뒤)
-                elif response is not None:
-                    self._consecutive_failures += 1
-                    api_status = f"FAIL({response.status_code})"
-                    logger.error("[Health Check] HTTP=%s response=%s", response.status_code, response.text[:1000])
-
-                # 좀비 스레드(Deadlock) 상태를 명시적으로 모니터링 로그에 추가
-                # NPU: 코어 3개 사용률, NPU_MEM: NPU 메모리 사용/전체(못 읽으면 -)
-                npu_util_text = "/".join(f"{u:.0f}%" for u in npu_util) or "-"
-                npu_mem_text = f"{npu_mem[0]:.2f}/{npu_mem[1]:.2f}GiB({npu_mem[2]:.0f}%)" if npu_mem else "-"
-                logger.info(
-                    f"📊 [SYSTEM STATUS] API:{api_status} | CAM:{active_cams}/{total_cams} (Zombie:{zombie_cams}) | "
-                    f"CPU:{cpu:.1f}% | MEM:{mem:.1f}% | DISK:{disk_free_gb:.1f}/{disk_total_gb:.1f}GB | "
-                    f"TEMP(Sys/NPU):{sys_temp:.1f}'C/{npu_temp:.1f}'C | NPU:{npu_util_text} | NPU_MEM:{npu_mem_text}"
-                )
-
-            except Exception as e:
-                comm_stat("health", "failed")
-                self._consecutive_failures += 1
-                logger.error(f"🚨 [Health Check] 네트워크/데이터 수집 실패 (누적:{self._consecutive_failures}): {e}")
-
-            # interval(기본 60초) 대기하되, 프로세스 종료 신호(running)를 1초마다 감시
-            for _ in range(self.interval):
-                if not self.running:
-                    break
-                time.sleep(1)
+    def wait_after(self, started):
+        # interval(기본 60초) 대기하되, 프로세스 종료 신호(running)를 1초마다 감시
+        for _ in range(self.interval):
+            if not self.running:
+                break
+            time.sleep(1)
 
     def stop(self):
-        self.running = False
+        super().stop()
         if self.thread.is_alive():
             self.thread.join(timeout=2.0)
 
