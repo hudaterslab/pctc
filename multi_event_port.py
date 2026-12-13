@@ -8068,8 +8068,9 @@ class YTGridZones:
                 by_yt = self.flow is not None or cargo == "LOAD" or (cargo == "DISCHARGE" and vs.get("grab") is True)
                 if by_yt:
                     head_on = hds_on = self.flow is not None
-        # PLC 상태 흐름: 예전 PLC 창(hds_lock = 잠김 + 낮음)이 켜진 동안은 작업 구역 유지(착지·들고 올라감을 잠김이 풀릴 때까지, 12/13 밤 사용자)
-        hds_on = hds_on or bool(vs.get("hold"))
+        # PLC 상태 흐름: 양하면 예전 PLC 창(hds_lock = 잠김 + 낮음)이 켜진 동안 작업 구역 유지(착지·들고 올라감을 잠김이 풀릴 때까지, 12/13 밤
+        # 사용자). 선적은 영상 규칙 그대로(착지·잠금 동안 끔, 컨테이너 들고 올라갈 때 LOAD_LIFT 동안만, 판독 226 12/12 13:31:24)
+        hds_on = hds_on or (bool(vs.get("hold")) and cargo == "DISCHARGE")
         if plc_cargo is not False and ent and not (self.entry.get(lane) or {}).get("on"):
             # PLC 상태 흐름: 그 차선에 차량진입(YT)이 없으면 작업·하차 구역 안 켬(12/13 밤 사용자 판독: 226 12/12 13:17:29 YT 없는 곳 오알람)
             hds_on = False
