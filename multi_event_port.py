@@ -4323,6 +4323,11 @@ class FramePacer:
         self.next_due = start + interval
 
 
+# 이벤트가 stream_reader에 적는 수신기 이름 → 클래스(Camera._reader_spec). 새 수신기를 만들면 여기에 더합니다.
+# 이름 문자열로 globals()를 찾지 않아 나중에 모듈로 나눠도 그대로 됩니다.
+READER_CLASSES = {"FrameReader": FrameReader}
+
+
 # ============================================================================
 # § [10/20] events_base — 판정기 공통  (나중 파일: port_cctv/events/base.py)
 # § 담은 것: 판정기 기반 클래스(BaseEventDetector), ROI 안 판정, topdown 트랙 가리기 번호 바꾸기
@@ -10311,7 +10316,7 @@ class Camera:
             logger.warning(f"[CAM:{self.ip}] 이벤트마다 다른 전용 수신기를 원합니다({sorted(set(own))}) → {own[0]}을 씁니다.")
         rates = [fps for _, fps, _ in specs]
         max_fps = None if any(fps is None for fps in rates) else max(rates)
-        return globals()[own[0] if own else "FrameReader"], max_fps, max(width for _, _, width in specs)
+        return READER_CLASSES[own[0] if own else "FrameReader"], max_fps, max(width for _, _, width in specs)
 
     def backreach_inference_due(self, now=None):
         """topdown을 이번 프레임에 추론할지. YT 양하 감시 중이면 매 프레임, 아니면(이벤트를 낼 수 없는 동안)
