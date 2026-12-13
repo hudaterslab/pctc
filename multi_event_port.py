@@ -9342,6 +9342,11 @@ def run_wizard_batch_mode(rtsp_list, existing_configs=None):
                     if EARLY_DEPART_EVENT in events and old_early:
                         # 작업중 트럭출발 카메라별 설정(사람이 적은 값)은 다시 정해도 그대로 둡니다.
                         event_cfg[EARLY_DEPART_EVENT] = old_early
+                    for name in (NO_HELMET_EVENT, NO_VEST_EVENT):
+                        # 안전모·조끼 카메라별 설정(조끼 cross_cam_maps·vest_infer_interval_sec 등 사람이 적은 값)도 그대로 둡니다.
+                        old_ppe = (old_conf.get("event_config") or {}).get(name)
+                        if name in events and old_ppe:
+                            event_cfg[name] = old_ppe
                     if event_cfg:
                         configs[ip]["event_config"] = event_cfg
                     if isinstance(old_status, dict):
