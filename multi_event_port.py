@@ -6389,6 +6389,10 @@ YT_DEFAULT_CONFIG = {
     # (12/09 재생: 216 41사이클 중 14:27:35 위험 장면 하나만, 236 42사이클 0). 헤드 방향이 작업마다 바뀌는 카메라(226·246)는 끔.
     "vision_nohead_chassis": False,
     "vision_nohead_full_ratio": 0.8,
+    # 차선 가로 고정(vision_map.lanes[i].f_cross가 있는 차선만, 12/13 사용자 "F가 차선 가로로 바뀌면 이상"): 높이 든 스프레더는 원근으로
+    # 지도 descent.bx보다 더 가로로 밀려 보여(236 20ft 정상 착지로 다시 맞춘 bx 698 대 지도 168) s 1.15 넘으면 차선이 안 잡힘. 차선 잡기
+    # 가로 허용을 bx가 미는 쪽으로만 (s − 1) × L0 × 이 값만큼 넓힘. F 가로 자리는 f_cross 그대로라 넓혀도 F는 차선 밖으로 안 감
+    "vision_cross_tol_per_s": 2.5,
     # YT 통과(12/10 사용자, YTDischargeMonitor._pass_chassis): 헤드압착 창이 열려 F가 있을 때 그 아래를 지나가는 YT(헤드·빈·반 샤시)가
     # pass_chassis_hold_sec 넘게 보이면 헤드압착. 지나감 = 앞뒤 끝이 같은 쪽으로 1초에 F 길이 × pass_chassis_min_speed 넘게 움직임.
     # 착지 자리 아래 섰던 것(짐 받는 YT·짐 받고 떠나는 YT)은 뺍니다. hold 0이면 끔.
@@ -7379,7 +7383,12 @@ class VisionCraneState:
                 tol = max(0.15 * L0, float(d.get("res_p90", 0.0)) + 0.05 * L0)
                 a0 = float((ln.get("aspect") or {}).get(size) or asp)
                 score = cross / L0 + 0.3 * along / L0 + abs(asp - a0) / a0
-                if cross <= tol and along <= 0.5 * L0 and (best is None or score < best[0]):
+                ok = cross <= tol
+                if not ok and ln.get("f_cross") is not None:
+                    # (f_cross) 높이 밀림을 지도 bx가 덜 잡은 만큼: bx(가로 차선이면 by)가 미는 쪽으로만 허용을 넓힘
+                    off, push = ((cx - ex), d["bx"]) if vertical else ((cy - ey), d["by"])
+                    ok = off * push > 0 and cross <= tol + float(cfg.get("vision_cross_tol_per_s", 2.5)) * max(0.0, s - 1.0) * L0
+                if ok and along <= 0.5 * L0 and (best is None or score < best[0]):
                     best = (score, ln, size, s, cx - ex, cy - ey)
         if any(_yt_point_in_box(_yt_center(c.box), box) for c in containers) or grab:
             self.loaded_at = t
@@ -7392,6 +7401,12 @@ class VisionCraneState:
         self.lane, self.size, self.s = ln["id"], size, s
         land = ln["landing"][size]
         self.f_box = [land[0] + ox, land[1] + oy, land[2] + ox, land[3] + oy]
+        if ln.get("f_cross") is not None:
+            # 차선 가로 방향은 그 차선 착지 자리에 고정(YT는 차선 안에 서고, 높은 스프레더는 원근 때문에 가로로 밀려 보임). 차선 따라는 위 그대로
+            a = 0 if land[3] - land[1] >= land[2] - land[0] else 1
+            dc = float(ln["f_cross"]) - (self.f_box[a] + self.f_box[a + 2]) / 2.0
+            self.f_box[a] += dc
+            self.f_box[a + 2] += dc
         old = [x for x in self.hist if 1.5 <= t - x[0] <= 2.5]
         rate = ((L - float(np.median([x[3] for x in old]))) / float(ln["L0"][size]) / 2.0) if old else 0.0
         if self.state == self.LANDED and rate > 0.02:
@@ -7563,6 +7578,7 @@ class YTGridZones:
         self.plc_logged = None                 # PLC 방식 위험구역 로그를 마지막으로 남긴 (켬, 구역 칸, 하차 칸)
         self.drift_t, self.drift_hits = None, []
         self.ytlog, self.yt_last = {}, {}      # (grid_op_from_yt) 차선 id → (t, 실은 것 "LOAD"/"DISCHARGE") 기록 / YT를 마지막으로 본 시각
+        self.half_t = {}                       # (grid_op_from_yt) 차선 id → 반 샤시(YT_CHASSIS_HALF, 20ft 하나 더 실을 자리)를 마지막으로 본 시각
         self.flow = None                       # 양하작업 [차선 id, 시작 시각]
         self.fwd = {}                          # 추적 번호 → (상자, 방향): 앞으로 달리는 YT(양하작업 해제)
         # (grid_entry_state) 차선 id → 차량진입 상태 / 추적 번호 → 처음·마지막 상자·2초 기록 / (차선, 클래스 이름) → 가운데 기록(섬)
@@ -7636,6 +7652,8 @@ class YTGridZones:
         lanes.pop(None, None)
         for lid, names in lanes.items():
             self.yt_last[lid] = t
+            if "YT_CHASSIS_HALF" in names:
+                self.half_t[lid] = t
             kind = "LOAD" if conts & set(names) else ("DISCHARGE" if empty & set(names) else None)
             q = self.ytlog.setdefault(lid, deque())
             if kind:
@@ -7901,11 +7919,21 @@ class YTGridZones:
             if ent:
                 # 차량진입(12/13 사용자): 그 차선 차량진입 + YT 섬 + 빈 샤시(또는 빈 스프레더 해제 뒤 스프레더가 떠났다 옴) + 컨테이너 든
                 # 스프레더가 그 차선 위(떠 있을 때부터, DISCHARGE_DOWN만 기다리면 시험 3장면·216 양하 HDS 6건을 놓침)
-                if self.flow is None and e is not None and e["on"] and e["stopped"] and state in ("CARRY_HIGH", "DISCHARGE_DOWN") \
-                        and (e["again"] == "left" or (e["again"] is None and cargo == "DISCHARGE")):
+                # 컨테이너를 든 스프레더 = 상태 이름이 아니라 loaded(들기 상자이거나 3초 안 상자 안 컨테이너): 상태 머신은 s 1.08~1.3에 떠 있으면
+                # 들고 있어도 EMPTY_HOVER라(든 채 떠 있는 상태 이름이 없음) 12/11 3-2 16:49 20ft 시험에서 양하작업이 한 번도 안 켜졌음
+                va = self.vision
+                held = va.loaded_at is not None and t - va.loaded_at <= 3.0
+                # 20ft 하나 실은 YT의 빈 반 샤시에 두 번째 20ft를 내림(16:49: TANK_20FT + YT_CHASSIS_HALF라 작업 구분이 LOAD로 고정돼 안 켜졌음).
+                # 들기 상자(grab True)일 때만: 빈 스프레더도 YT 위 컨테이너가 상자 안에 들면 loaded로 보여(02:59·05:16 꼴) 그것으로는 못 가름.
+                # 들어 올리고 있는(rise) 컨테이너는 빼냄(선적)이라 안 셈
+                half = cargo == "LOAD" and vs.get("grab") is True and self.phase != "rise" \
+                    and t - self.half_t.get(lane, -1e9) <= YT_LANE_ACTIVE_SEC
+                if self.flow is None and e is not None and e["on"] and e["stopped"] and held \
+                        and state in ("CARRY_HIGH", "DISCHARGE_DOWN", "EMPTY_HOVER", "EMPTY_DOWN") \
+                        and (e["again"] == "left" or (e["again"] is None and (cargo == "DISCHARGE" or half))):
                     self.flow = [lane, t]
                     logger.info(f"[YT GRID] {self.name} 양하작업 시작: 차선 {lane}, 근거(차량진입 {t - e['t_on']:.1f}초, YT 섬, "
-                                f"{'빈 스프레더 해제 뒤 다시 옴' if e['again'] else '작업 구분 양하(빈 샤시)'}, 컨테이너 든 스프레더 {state})")
+                                f"{'빈 스프레더 해제 뒤 다시 옴' if e['again'] else ('작업 구분 양하(빈 샤시)' if cargo == 'DISCHARGE' else '반 샤시에 20ft 더 내림')}, 컨테이너 든 스프레더 {state})")
                 elif self.flow is not None and lane == self.flow[0] and state == "AFTER_DISCHARGE":
                     # 착지 뒤 빈 스프레더가 올라감(12/13 사용자 "박스 크기가 커지면 해제"). AFTER_DISCHARGE는 LANDED에서만 오므로 그 작업에
                     # 착지가 있었던 것. 같은 차량이 남아 있어도 스프레더가 차선을 떠났다 컨테이너를 들고 올 때까지 다시 안 켬
