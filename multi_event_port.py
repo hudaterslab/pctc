@@ -7591,6 +7591,7 @@ class YTGridZones:
         self.flow_note = None                  # 마지막 양하작업 해제 (시각, 까닭) 화면 표시
         # (grid_entry_state) 이 차선 작업에서 들기 상자를 봄 / 착지를 봄 / 착지 뒤 빈 스프레더를 처음 본 시각 / 내려놓은 차선(떠날 때까지 구역 끔)
         self.grab_seen, self.flow_land, self.empty_since, self.put_lane, self.put_prev = False, False, None, None, None
+        self.job_done = False                  # (grid_entry_state) 내려놓아 작업이 끝남: 다음 들기 상자·차량진입이 바뀔 때까지 선 YT 차로 안 그림
 
     # ---------- 격자 ----------
     def _scale(self, frame_size):
@@ -7710,6 +7711,7 @@ class YTGridZones:
         logger.info(f"[YT GRID] {self.name} 차량진입 {'켜짐' if on else '꺼짐'}: 차선 {lid}, 근거({why})"
                     + (f", 진행 방향 {'아래' if d > 0 else '위'}" if on and d else ""))
         e.update(on=on, dir=d if on else None, head_ok=head_ok, exit={}, back={}, cargo=None, again=None)
+        self.job_done = False   # 차량이 바뀜
         if on:
             e.update(t_on=t, stood=e["stopped"])
         else:
@@ -7946,8 +7948,10 @@ class YTGridZones:
                 if lane != self.put_lane or vs.get("grab") is True:
                     self.put_lane = None   # 내려놓은 차선을 스프레더가 떠났거나 들기 상자가 다시 옴
                 put = self._put_down(t, lane, state, vs.get("grab"))
+                if lane is not None and vs.get("grab") is True:
+                    self.job_done = False   # 다음 컨테이너가 그 차선 위로 옴
                 if put:
-                    self.put_lane = lane
+                    self.put_lane, self.job_done = lane, True
                     if self.flow is None:
                         logger.info(f"[YT GRID] {self.name} 내려놓음: 차선 {lane}, 양하작업 없이 켠 구역(단계 규칙)을 끔({state})")
                 # 차량진입(12/13 사용자): 그 차선 차량진입 + YT 섬 + 빈 샤시(또는 빈 스프레더 해제 뒤 스프레더가 떠났다 옴) + 컨테이너 든
@@ -7977,7 +7981,7 @@ class YTGridZones:
                     # 착지가 있었던 것. 같은 차량이 남아 있어도 스프레더가 차선을 떠났다 컨테이너를 들고 올 때까지 다시 안 켬
                     self.flow_note = (t, "EMPTY SPREADER UP")
                     self._flow_end(t, f"빈 스프레더 올라감({state}, s {vs.get('s')})")
-                    e["again"] = "wait"
+                    e["again"], self.job_done = "wait", True
             elif self.flow is None and cargo == "DISCHARGE" and state == "DISCHARGE_DOWN":
                 self.flow = [lane, t]
                 q = self.ytlog[lane]
@@ -8258,6 +8262,10 @@ class YTGridZones:
         # 차량진입이면 선 YT 유지는 실제로 작업 차선(스프레더가 고른 차선의 점선 칸)에 선 것만: 넓힌 띠는 옆 차선까지 걸쳐 246 2→19건
         wl = self._ground_lane(self._lane_land(self.flow[0] if self.flow is not None else self.wl)) if ent and self.vision.lanes else None
         inwork = (lambda b: self._ground_lane(b) == wl) if ent else (lambda b: self._band(b) is not None)
+        if ent and self.job_done:
+            # 내려놓은(또는 빈 스프레더가 올라간) 뒤 그 작업이 끝남: 선 YT 앞 차 진행 차로를 남기지 않음(12/13 사용자, 216 08:48·09:01:
+            # 스프레더가 떠난 뒤 YT 위에 놓인 컨테이너로 구역이 다시 생겨 울림). 달리는 YT는 그대로
+            keep = False
         for tid, (is_head, bm, d) in cur.items():
             if tid in members:
                 self.moving.pop(tid, None)   # 헤드가 보이는 YT의 샤시·짐은 헤드로 판단(상자가 바뀌어도 안 달림)
