@@ -4389,6 +4389,82 @@ def topdown_privacy_tracks(t_topdown):
     return np.asarray(rows, dtype=float).reshape(-1, 7)
 
 
+def save_group_companions(group, source_key, event_id):
+    """묶음 카메라 한 대에서 이벤트가 나면 묶인 나머지 카메라도 같은 이벤트로 함께 남깁니다(같은 객체인지는 따지지 않음).
+    group은 묶음 판정기(ConeNgGroup·SeaSideGroup: KIND, RECORDERS, members, video). 카메라마다 그 순간 녹화 화면
+    (VideoRecorder 최근 화면) 1장을 events/<KIND>/<그룹>/companions/<event_id>/에 저장하고, 묶음 4분할 영상 meta에
+    event_id를 남깁니다. 반환 {카메라 키: 사진 경로}(이벤트 meta의 group_companions)."""
+    if group is None:
+        return {}
+    out = {}
+    for key in group.members:
+        if key == source_key or key not in group.RECORDERS:
+            continue
+        recorder = group.RECORDERS[key][0]
+        with recorder.lock:
+            item = recorder.buffer[-1] if recorder.buffer else None
+        if item is None:
+            continue
+        path = os.path.join(EVENT_ROOT_DIR, "events", group.KIND, safe_id_part(group.name), "companions",
+                            str(event_id), f"{safe_id_part(key)}.jpg")
+        IMAGE_SAVER_POOL.submit(_write_image_file, path, item[0], "group_companion", event_id)
+        out[key] = path
+    if group.video is not None:
+        group.video.event_ids.append(event_id)
+    logger.info(f"[{group.KIND.upper()}] group={group.name} event_id={event_id} 이벤트 카메라={source_key} "
+                f"함께 저장={sorted(out)}")
+    return out
+
+
+class EventGroup:
+    """같은 크레인 카메라 묶음(콘·트럭출발·해측·PPE)의 기반 클래스. 같은 객체인지는 따지지 않습니다(사용자 결정).
+    - 묶음 이름: 설정 groups에서 이 카메라가 든 묶음, 없으면 자기 카메라 키(1대 묶음)
+    - 등록부(_groups)는 하위 클래스마다 따로 둡니다(__init_subclass__). 카메라 워커 스레드들이 같이 부르므로 잠금 안에서 만듭니다.
+    - scope를 주면 (scope, 묶음 이름)으로 따로 둡니다(PPE는 안전모·조끼가 서로 막지 않게 이벤트마다).
+    - 하위 클래스가 정할 것: KIND(묶음 결과 폴더 events/<KIND>/<묶음>/), RECORDERS(카메라 키 -> (VideoRecorder, cam_id)),
+      START_LOG(묶음을 처음 만들 때 남길 로그, {name}·{members}). 로그에 더 넣을 묶음은 start_log를 재정의"""
+    KIND = "group"
+    RECORDERS = {}
+    START_LOG = "[GROUP] 묶음 '{name}' 시작 (카메라 {members})"
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        cls._groups = {}
+        cls._registry_lock = threading.Lock()
+
+    @classmethod
+    def for_camera(cls, camera_key, cfg, scope=None):
+        name = next((g for g, members in (cfg.get("groups") or {}).items() if camera_key in members), camera_key)
+        key = name if scope is None else (scope, name)
+        with cls._registry_lock:
+            if key not in cls._groups:
+                cls._groups[key] = cls(name, cfg)
+                logger.info(cls.start_log(name, (cfg.get("groups") or {}).get(name, [camera_key]), scope, cfg))
+            return cls._groups[key]
+
+    @classmethod
+    def start_log(cls, name, members, scope, cfg):
+        """묶음을 처음 만들 때 남길 로그 한 줄."""
+        return cls.START_LOG.format(name=name, members=members)
+
+    def __init__(self, name, cfg):
+        self.name, self.cfg = name, cfg
+        self.lock = threading.Lock()
+        self.video = None   # 묶음 4분할 영상(만드는 묶음만). save_group_companions가 event_id를 붙임
+
+    @property
+    def members(self):
+        return (self.cfg.get("groups") or {}).get(self.name) or []
+
+    def claim(self, camera_key, now):
+        """이 카메라가 이벤트를 내도 되는지(묶음 쿨다운). 기본은 쿨다운 없음."""
+        return True
+
+    def on_event(self, camera_key, event_id):
+        """이벤트를 낸 뒤: 묶인 카메라가 2대 이상이면 나머지 카메라 그 순간 사진을 남깁니다."""
+        return save_group_companions(self, camera_key, event_id) if len(self.members) >= 2 else {}
+
+
 # ============================================================================
 # § [11/20] cone_ng — 콘 미제거 출차(cone_ng)  (나중 파일: port_cctv/events/cone_ng.py)
 # § 담은 것: 카메라별 착지 상태, 묶음 판정(ConeNgFusion·ConeNgGroup), 콘 관측기, 4분할 영상, ConeNgDetector
@@ -5090,62 +5166,18 @@ class ConeGroupVideo:
                     f"{self.HIT_TAG}={sorted(self.cone_cams)} OCR={ocr_cam or '-'} 카메라별 장수={meta['camera_frames']}")
 
 
-def save_group_companions(group, source_key, event_id):
-    """묶음 카메라 한 대에서 이벤트가 나면 묶인 나머지 카메라도 같은 이벤트로 함께 남깁니다(같은 객체인지는 따지지 않음).
-    group은 묶음 판정기(ConeNgGroup·SeaSideGroup: KIND, RECORDERS, members, video). 카메라마다 그 순간 녹화 화면
-    (VideoRecorder 최근 화면) 1장을 events/<KIND>/<그룹>/companions/<event_id>/에 저장하고, 묶음 4분할 영상 meta에
-    event_id를 남깁니다. 반환 {카메라 키: 사진 경로}(이벤트 meta의 group_companions)."""
-    if group is None:
-        return {}
-    out = {}
-    for key in group.members:
-        if key == source_key or key not in group.RECORDERS:
-            continue
-        recorder = group.RECORDERS[key][0]
-        with recorder.lock:
-            item = recorder.buffer[-1] if recorder.buffer else None
-        if item is None:
-            continue
-        path = os.path.join(EVENT_ROOT_DIR, "events", group.KIND, safe_id_part(group.name), "companions",
-                            str(event_id), f"{safe_id_part(key)}.jpg")
-        IMAGE_SAVER_POOL.submit(_write_image_file, path, item[0], "group_companion", event_id)
-        out[key] = path
-    if group.video is not None:
-        group.video.event_ids.append(event_id)
-    logger.info(f"[{group.KIND.upper()}] group={group.name} event_id={event_id} 이벤트 카메라={source_key} "
-                f"함께 저장={sorted(out)}")
-    return out
-
-
-class ConeNgGroup:
+class ConeNgGroup(EventGroup):
     """크레인 한 차선의 카메라들이 함께 쓰는 판정기와 NG 때 OCR에 넘길 원본 크롭.
 
     카메라 워커 스레드마다 update()를 부르므로 잠금 안에서 처리합니다. NG는 콘·출발·콘 이동을 모두 본
     카메라(cone_cams[0])의 다음 프레임에서 그 카메라 이벤트로 냅니다(증거 사진이 그 카메라 화면이 되도록)."""
     KIND = "cone_group"              # 묶음 결과 폴더 events/cone_group/<그룹>/ (save_group_companions)
     RECORDERS = CONE_GROUP_RECORDERS
-    _groups = {}
-    _registry_lock = threading.Lock()
-
-    @property
-    def members(self):
-        return (self.cfg.get("groups") or {}).get(self.name) or []
-
-    @classmethod
-    def for_camera(cls, camera_key, cfg):
-        name = next((g for g, members in (cfg.get("groups") or {}).items() if camera_key in members), camera_key)
-        with cls._registry_lock:
-            if name not in cls._groups:
-                cls._groups[name] = cls(name, cfg)
-                logger.info(f"[CONE_NG] 판정 그룹 '{name}' 시작 "
-                            f"(카메라 {(cfg.get('groups') or {}).get(name, [camera_key])})")
-            return cls._groups[name]
+    START_LOG = "[CONE_NG] 판정 그룹 '{name}' 시작 (카메라 {members})"
 
     def __init__(self, name, cfg):
-        self.name = name
-        self.cfg = cfg
+        super().__init__(name, cfg)
         self.fusion = ConeNgFusion(cfg.get("logic") or {})
-        self.lock = threading.Lock()
         self.pending = defaultdict(list)     # 카메라 -> 그 카메라가 낼 이벤트
         self.ocr_frames = defaultdict(list)  # 카메라 -> [{'t', 'area', 'box', 'crop', 'offset'}] (이번 세션)
         self._ocr_session = None
@@ -5153,8 +5185,7 @@ class ConeNgGroup:
         self._session = None
         self.landed_ocr = None
         self.cone_cams = set()
-        self.video_started = False
-        self.video = None   # 이번 세션 4분할 영상(ConeGroupVideo)
+        self.video_started = False   # 이번 세션 4분할 영상(self.video = ConeGroupVideo)을 만들었는지
         self.gantry_moving = False
 
     def hold_for_gantry(self, plc):
@@ -5824,35 +5855,18 @@ class EarlyDepartCamState:
         return "WATCH" if self.anchor is not None else "WAIT"
 
 
-class EarlyDepartGroup:
+class EarlyDepartGroup(EventGroup):
     """같은 차선을 보는 카메라 묶음의 감시 구간(PLC)과 카메라별 출발 판정. 카메라 워커마다 부르므로 잠금 안에서 처리합니다."""
     KIND = "early_depart_group"        # 묶음 결과 폴더 events/early_depart_group/<그룹>/ (save_group_companions)
     RECORDERS = EARLY_DEPART_RECORDERS
-    _groups = {}
-    _registry_lock = threading.Lock()
-
-    @property
-    def members(self):
-        return (self.cfg.get("groups") or {}).get(self.name) or []
-
-    @classmethod
-    def for_camera(cls, camera_key, cfg):
-        name = next((g for g, members in (cfg.get("groups") or {}).items() if camera_key in members), camera_key)
-        with cls._registry_lock:
-            if name not in cls._groups:
-                cls._groups[name] = cls(name, cfg)
-                logger.info(f"[EARLY_DEPART] 판정 그룹 '{name}' 시작 "
-                            f"(카메라 {(cfg.get('groups') or {}).get(name, [camera_key])})")
-            return cls._groups[name]
+    START_LOG = "[EARLY_DEPART] 판정 그룹 '{name}' 시작 (카메라 {members})"
 
     def __init__(self, name, cfg):
-        self.name, self.cfg = name, cfg
+        super().__init__(name, cfg)   # 묶음 4분할 영상은 만들지 않음(video는 늘 None)
         self.logic = {**EARLY_DEPART_DEFAULTS, **(cfg.get("logic") or {})}
         self.gate = EarlyDepartGate(self.logic, name)
         self.cams = {}
-        self.lock = threading.Lock()
         self.sent_session = None
-        self.video = None              # save_group_companions가 봄(묶음 4분할 영상은 만들지 않음)
 
     def gate_update(self, plc, now):
         with self.lock:
@@ -9276,33 +9290,17 @@ class SeaSideGroupVideo(ConeGroupVideo):
     LOG = "[SEASIDE_GROUP_VIDEO]"
 
 
-class SeaSideGroup:
+class SeaSideGroup(EventGroup):
     """같은 크레인 해측 카메라 묶음: 묶음 쿨다운·함께 저장. 같은 사람인지는 따지지 않습니다.
     묶이지 않은 카메라는 자기 키 이름의 1대 묶음입니다."""
     KIND = "seaside_group"
     RECORDERS = SEASIDE_GROUP_RECORDERS
-    _groups = {}
-    _registry_lock = threading.Lock()
-
-    @classmethod
-    def for_camera(cls, camera_key, cfg):
-        name = next((g for g, members in (cfg.get("groups") or {}).items() if camera_key in members), camera_key)
-        with cls._registry_lock:
-            if name not in cls._groups:
-                cls._groups[name] = cls(name, cfg)
-                logger.info(f"[SEASIDE] 묶음 '{name}' 시작 (카메라 {(cfg.get('groups') or {}).get(name, [camera_key])})")
-            return cls._groups[name]
+    START_LOG = "[SEASIDE] 묶음 '{name}' 시작 (카메라 {members})"
 
     def __init__(self, name, cfg):
-        self.name, self.cfg = name, cfg
-        self.lock = threading.Lock()
+        super().__init__(name, cfg)
         self.last_event_t = None
         self.seq = 0
-        self.video = None
-
-    @property
-    def members(self):
-        return (self.cfg.get("groups") or {}).get(self.name) or []
 
     def claim(self, camera_key, now):
         """이 카메라가 이벤트를 내도 되는지(묶음 쿨다운). 되면 지금 시각을 묶음 마지막 이벤트로 잡습니다."""
@@ -9593,22 +9591,17 @@ class PpeGroup(SeaSideGroup):
     안전모와 조끼가 서로 막지 않도록 이벤트마다 묶음을 따로 둡니다. 같은 사람인지는 따지지 않습니다."""
     KIND = "ppe_group"
     RECORDERS = PPE_GROUP_RECORDERS
-    _groups = {}
-    _registry_lock = threading.Lock()
 
     @classmethod
     def for_event(cls, event_name, camera_key, cfg):
-        name = next((g for g, members in (cfg.get("groups") or {}).items() if camera_key in members), camera_key)
-        with cls._registry_lock:
-            if (event_name, name) not in cls._groups:
-                cls._groups[(event_name, name)] = cls(name, cfg)
-                logger.info(f"[PPE] {event_name} 묶음 '{name}' 시작 (카메라 {(cfg.get('groups') or {}).get(name, [camera_key])}, "
-                            f"묶음 쿨다운 {float(cfg.get('group_cooldown_sec', 30.0)):g}초)")
-            return cls._groups[(event_name, name)]
+        return cls.for_camera(camera_key, cfg, scope=event_name)
 
-    def on_event(self, camera_key, event_id):
-        """이벤트를 낸 뒤: 묶인 카메라가 2대 이상이면 나머지 카메라 그 순간 사진을 남깁니다(4분할 영상은 안 만듦)."""
-        return save_group_companions(self, camera_key, event_id) if len(self.members) >= 2 else {}
+    @classmethod
+    def start_log(cls, name, members, scope, cfg):
+        return f"[PPE] {scope} 묶음 '{name}' 시작 (카메라 {members}, 묶음 쿨다운 {float(cfg.get('group_cooldown_sec', 30.0)):g}초)"
+
+    # 4분할 영상은 만들지 않으므로 이벤트 뒤에는 기반 클래스처럼 사진만 남깁니다(해측의 영상 on_event를 쓰지 않음).
+    on_event = EventGroup.on_event
 
 
 EDGE_PX = 3   # 사람 상자가 화면 좌우 끝에서 이 픽셀 안이면 잘린 사람으로 봄(안전모·조끼 색 판정 안 함, 12/01)
