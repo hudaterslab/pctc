@@ -4343,6 +4343,14 @@ def fps_cap(value, default):
     return value if value > 0 else None
 
 
+class FrameContext:
+    """판정기 입력(frame_inputs)을 만들 때 쓰는 이번 프레임 값. Camera._run_logic이 프레임마다 하나 만듭니다."""
+    __slots__ = ("fr", "fid", "t_main", "t_topdown", "yt_snapshot")
+
+    def __init__(self, fr, fid, t_main, t_topdown, yt_snapshot):
+        self.fr, self.fid, self.t_main, self.t_topdown, self.yt_snapshot = fr, fid, t_main, t_topdown, yt_snapshot
+
+
 class BaseEventDetector:
     gui_name = "BASE"
     # ---- 영상 수신 이름표: 카메라가 자기 이벤트들의 이름표를 모아 수신기를 하나 만듭니다(Camera._reader_spec). ----
@@ -4368,6 +4376,27 @@ class BaseEventDetector:
 
     def process(self, tracks, track_map, frame, fid, **kwargs):
         return []
+
+    # ---- Camera._run_logic이 부르는 훅: 이벤트 이름으로 가르지 않고 판정기가 자기 입력·알람 전 확인·저장 전후 일을 정합니다.
+    #      새 이벤트는 필요한 훅만 재정의합니다(기본은 아무것도 하지 않음). ----
+    def frame_inputs(self, cam, ctx):
+        """process()에 넘길 kwargs(이번 프레임, ctx = FrameContext). 기본은 사진 가리기용 추적(privacy_tracks)만."""
+        return {'privacy_tracks': ctx.t_main}
+
+    def claim(self, camera_key, now, cooldown):
+        """카메라 쿨다운을 지난 이벤트를 정말 낼지(묶음·공용 쿨다운). False면 이번 이벤트는 내지 않습니다."""
+        return True
+
+    def on_fired(self, ev):
+        """이벤트를 내기로 정한 직후(사진·알람 전)."""
+
+    def before_save(self, cam, ev, event_id, event_name):
+        """사진 저장 전에 예약할 일. 반환 (OCR 결과 폴더, OCR Future), 없으면 (None, None)."""
+        return None, None
+
+    def companions(self, camera_key, event_id, trace):
+        """사진 저장 뒤 묶인 다른 카메라 그 순간 사진. 반환 dict(이벤트 meta group_companions), None이면 남기지 않음."""
+        return None
 
 
 def point_in_polygon(poly, x, y):
@@ -4463,6 +4492,43 @@ class EventGroup:
     def on_event(self, camera_key, event_id):
         """이벤트를 낸 뒤: 묶인 카메라가 2대 이상이면 나머지 카메라 그 순간 사진을 남깁니다."""
         return save_group_companions(self, camera_key, event_id) if len(self.members) >= 2 else {}
+
+
+class SourceFrameDetector(BaseEventDetector):
+    """원본 프레임(큰 그림에서 콘·컨테이너를 찾음)과 카메라 시각(카메라 여러 대를 같은 시간축으로 묶음)을 받는 판정기(콘 NG·작업중 트럭출발).
+    group_class(묶음 판정기)의 이름 있는 묶음에 든 카메라면 이벤트 뒤 나머지 카메라 그 순간 사진을 함께 남깁니다."""
+    group_class = None
+
+    def frame_inputs(self, cam, ctx):
+        meta = cam.current_frame_meta or {}
+        camera_time_of = getattr(cam.reader, 'camera_time_of', None)
+        return {
+            'privacy_tracks': ctx.t_main,
+            'camera_key': cam.camera_key,
+            'source_frame': cam.reader.source_frame,
+            # PTS가 없는 GStreamer 수신(콘 카메라 기본)은 같은 기준(PC monotonic)의 받은 시각을 씁니다.
+            'camera_time': (camera_time_of(meta.get("pts")) if callable(camera_time_of) and meta.get("pts") is not None
+                            else meta.get("recv_monotonic")),
+        }
+
+    def companions(self, camera_key, event_id, trace):
+        group_name = trace.get('group')
+        if self.group_class is None or not group_name or group_name == camera_key:
+            return None
+        # 묶음 카메라: 나머지 카메라도 같은 이벤트로 그 순간 화면을 함께 남깁니다(남긴 것이 없어도 빈 dict를 meta에 둠).
+        return save_group_companions(self.group_class._groups.get(group_name), camera_key, event_id)
+
+
+class TopdownDetector(BaseEventDetector):
+    """topdown(또는 한진 사람 모델) 추적 결과를 받는 판정기(YT·해측·안전모·조끼).
+    사진 가리기는 그 트랙을 메인 모델 번호(사람·차량)로 바꿔 씁니다(topdown_privacy_tracks)."""
+
+    def frame_inputs(self, cam, ctx):
+        return {
+            'privacy_tracks': topdown_privacy_tracks(ctx.t_topdown),
+            'topdown_tracks': ctx.t_topdown,
+            'camera_key': cam.camera_key,
+        }
 
 
 # ============================================================================
@@ -5297,12 +5363,13 @@ class ConeNgGroup(EventGroup):
         frames.sort(key=lambda f: f["t"])
 
 
-class ConeNgDetector(BaseEventDetector):
+class ConeNgDetector(SourceFrameDetector):
     """콘 미제거 출차(NG): 양하 후 착지한 컨테이너에 콘이 달린 채 YT가 출발하면 NG입니다(판정은 ConeNgFusion).
 
     run_logic이 넘기는 값: camera_key, source_frame(수신기 원본 프레임, 가로 1920), camera_time(받은 시각).
     원본 프레임이 없으면 추론 프레임으로 대신하지만 콘·번호가 작아 권장하지 않습니다."""
     gui_name = "CONE_NG"
+    group_class = ConeNgGroup
     TID_BASE = 900000  # 이벤트 tid = TID_BASE + 그룹 세션 번호(차량 추적 ID와 겹치지 않게)
 
     @classmethod
@@ -5311,6 +5378,13 @@ class ConeNgDetector(BaseEventDetector):
         720폭에서는 콘이 너무 작아 잡히지 않습니다(최고 점수 0.02, 1920폭 0.77)."""
         cfg = SYS_CFG["event_config"][CONE_NG_EVENT]
         return cls.stream_reader, fps_cap(cfg["source_max_fps"], 10.0), int(cfg["source_max_width"])
+
+    def before_save(self, cam, ev, event_id, event_name):
+        # NG 컨테이너의 번호: 착지 중 모아 둔 원본 크롭으로 별도 스레드에서 읽습니다(container_ocr.json).
+        # 사진 저장·전송보다 먼저 예약해, 관제 사진의 detectedObjects에 번호를 넣어 보냅니다.
+        # 착지 OCR(ocr_on "LANDED")로 이미 읽고 있으면 그 결과를 씁니다.
+        return (ev.get('container_ocr_request')
+                or request_container_ocr(cam, event_id, event_name, ev.get('container_ocr_frames')))
 
     def __init__(self, config, roi_poly=None, roi_lines=None):
         super().__init__(config, roi_poly, roi_lines)
@@ -5905,10 +5979,11 @@ class EarlyDepartGroup(EventGroup):
             return event, st
 
 
-class EarlyDepartDetector(BaseEventDetector):
+class EarlyDepartDetector(SourceFrameDetector):
     """작업중 트럭출발 감지. run_logic이 넘기는 값: camera_key, source_frame, camera_time(콘 NG와 같음),
     cone_obs(같은 카메라 콘 NG가 이번 프레임에 찾은 side 검출, 있으면 다시 추론하지 않음)."""
     gui_name = "EARLY DEPART"
+    group_class = EarlyDepartGroup
     TID_BASE = 950000  # 이벤트 tid = TID_BASE + 감시 세션 번호(콘 900,000+와 겹치지 않게)
 
     @classmethod
@@ -5916,6 +5991,10 @@ class EarlyDepartDetector(BaseEventDetector):
         """원본 가로 early_depart.source_max_width(기본 1280)로, 초당 source_max_fps(기본 10)장 받습니다."""
         cfg = SYS_CFG["event_config"][EARLY_DEPART_EVENT]
         return cls.stream_reader, fps_cap(cfg.get("source_max_fps"), 10.0), int(cfg.get("source_max_width") or 1280)
+
+    def frame_inputs(self, cam, ctx):
+        # 콘 NG와 같은 원본·시각. 같은 카메라 콘 NG가 이번 프레임에 찾은 side 검출(last_obs)을 같이 씁니다.
+        return {**super().frame_inputs(cam, ctx), 'cone_obs': getattr(cam.handlers.get(CONE_NG_EVENT), "last_obs", None)}
 
     def __init__(self, config, roi_poly=None, roi_lines=None):
         super().__init__(config, roi_poly, roi_lines)
@@ -8682,7 +8761,7 @@ class YTDischargeMonitor:
                 or vision.get("state") in VisionCraneState.ACTIVE)
 
 
-class _YTDetectorBase(BaseEventDetector):
+class _YTDetectorBase(TopdownDetector):
     """YT 이벤트 공통. 카메라의 양하 감시 상태(kwargs['yt_snapshot'])를 받아 판단만 합니다."""
     gui_name = "YT"
     # topdown(1280 입력)을 쓰므로 가로 1280으로 받습니다.
@@ -8692,6 +8771,10 @@ class _YTDetectorBase(BaseEventDetector):
     def __init__(self, config, roi_poly=None, roi_lines=None):
         super().__init__(deep_merge_dict(YT_DEFAULT_CONFIG, config), roi_poly, roi_lines)
         self.report_seen = {}   # 신고 상자용: 종류별 마지막으로 본 topdown 상자(_yt_reported_events)
+
+    def frame_inputs(self, cam, ctx):
+        # 이번 프레임의 양하 감시 상태(카메라의 YTDischargeMonitor가 프레임마다 한 번 갱신)를 YT 두 이벤트가 같이 받습니다.
+        return {**super().frame_inputs(cam, ctx), 'yt_snapshot': ctx.yt_snapshot}
 
 
 class YTHeadCrushDetector(_YTDetectorBase):
@@ -8896,6 +8979,9 @@ class YTZonePersonDetector(_YTDetectorBase):
         self.last_inside = {}    # 추적 번호 -> 구역 안으로 마지막으로 잡힌 시각(기준 전에 나간 사람 로그용)
         self.fired = {}          # 알람 낸 사람 추적 번호 -> {"box": 마지막 상자, "t": 알람 시각, "seen": 마지막으로 본 시각}
         self._t = None           # 마지막 판정 시각(remember가 씀)
+
+    def on_fired(self, ev):
+        self.remember(ev['tid'], ev['bbox'])   # 번호가 바뀐 같은 사람을 쿨다운 동안 거름(_same_as_fired)
 
     def remember(self, tid, box):
         """Camera가 이 판정기의 이벤트를 실제로 낸 뒤 부릅니다(쿨다운에 막힌 판정은 기억하지 않음).
@@ -9324,7 +9410,7 @@ class SeaSideGroup(EventGroup):
         return save_group_companions(self, camera_key, event_id)
 
 
-class SeaSidePersonDetector(BaseEventDetector):
+class SeaSidePersonDetector(TopdownDetector):
     """해측 위험 구역(설치 때 그린 그대로) 안에 사람 위치가 person_hold_sec 이상 머물면 알람합니다(카메라마다 판정).
     이벤트를 낼지는 Camera가 묶음 쿨다운(SeaSideGroup.claim)으로 한 번 더 봅니다."""
     gui_name = "SEASIDE PERSON"
@@ -9348,6 +9434,17 @@ class SeaSidePersonDetector(BaseEventDetector):
 
     def near(self, now):
         return now < self.near_until
+
+    def claim(self, camera_key, now, cooldown):
+        # 묶음 쿨다운: 같은 크레인의 다른 카메라가 방금 이벤트를 냈으면 안 냄(겹치는 화면의 같은 사람일 수 있음).
+        return self.group.claim(camera_key, now)
+
+    def on_fired(self, ev):
+        self.remember(ev['bbox'])   # 이 자리는 비워질 때까지 다시 알람 안 함
+
+    def companions(self, camera_key, event_id, trace):
+        # 해측 묶음: 나머지 카메라 그 순간 사진과 4분할 영상(묶음이 2대 이상일 때)
+        return self.group.on_event(camera_key, event_id) or None
 
     def remember(self, box):
         """Camera가 이 판정기의 이벤트를 실제로 낸 뒤 부릅니다(쿨다운에 막힌 판정은 기억하지 않음).
@@ -9607,7 +9704,7 @@ class PpeGroup(SeaSideGroup):
 EDGE_PX = 3   # 사람 상자가 화면 좌우 끝에서 이 픽셀 안이면 잘린 사람으로 봄(안전모·조끼 색 판정 안 함, 12/01)
 
 
-class NoHelmetDetector(BaseEventDetector):
+class NoHelmetDetector(TopdownDetector):
     """안전모 미착용(no_helmet). hai multi_event.py HelmetDetector의 판정을 그대로 옮겼습니다(11/28).
     사람은 한진 모델 사람(topdown_tracks, topdown PERSON 번호), 머리는 안전모 모델의 no_helmet(helmet_tracks)입니다.
     사람 위 40% 안·좌우 15% 여유 안의 미착용 머리 중 머리 면적 대비 겹침(IoA)이 0.5 이상인 것을 그 사람 머리로 봅니다.
@@ -9615,11 +9712,36 @@ class NoHelmetDetector(BaseEventDetector):
     trigger_total_sec가 되면 한 번 냅니다. 그때 머리 크롭 색이 주황·노랑 안전모 색이면 내지 않고 그 사람을 더 보지 않습니다
     (hai 현장에서 그런 안전모를 미착용으로 잘못 봄). ROI가 있으면 발과 머리가 ROI 안일 때만 봅니다."""
     gui_name = "NO-HELMET"
+    event_name = NO_HELMET_EVENT   # PPE 묶음은 이벤트마다 따로(PpeGroup.for_event)
     # 크레인 측면 카메라는 사람이 멀어 640 추론 프레임에서 머리가 약 9px라 안전모 모델이 못 찾습니다(11/28 시험).
     # 원본(1920)을 받아 사람 머리 둘레를 원본 해상도로 잘라 봅니다(helmet_on_person_crops). 추론 프레임 크기는 그대로입니다.
     stream_max_width = 1920
     PERSON_ID = TOPDOWN_CLASS_NAMES.index("PERSON")
     NO_HELMET_ID = HELMET_CLASS_NAMES.index("no_helmet")
+
+    def _ppe_inputs(self, cam, ctx):
+        """안전모·조끼 공통 입력: topdown 자리의 한진 사람 추적, 차량 상자(운전석 안 사람 빼기), 색 판정용 원본."""
+        return {**super().frame_inputs(cam, ctx),
+                'vehicle_boxes': ppe_vehicle_boxes(cam.last_vehicle_res, getattr(cam.handlers.get(CONE_NG_EVENT), "last_obs", None),
+                                                   ctx.fid, ctx.fr.shape if ctx.fr is not None else None),
+                'source_frame': cam.logic_source_frame}
+
+    def frame_inputs(self, cam, ctx):
+        # 안전모 모델 머리 추적(trk_helmet)은 프레임마다 한 번 갱신합니다.
+        helmet = cam.last_helmet_res if cam.last_helmet_res is not None else np.empty((0, 6))
+        t_helmet = cam.trk_helmet.update(helmet)
+        return {**self._ppe_inputs(cam, ctx), 'helmet_tracks': t_helmet if len(t_helmet) else np.empty((0, 7))}
+
+    def claim(self, camera_key, now, cooldown):
+        # 안전모·조끼 공용 쿨다운: 이 앱의 다른 카메라(또는 다른 PPE 이벤트)가 cooldown_sec 안에 냈으면 안 냄.
+        if not ppe_shared_claim(now, cooldown):
+            return False
+        # PPE 묶음 쿨다운: 묶음의 다른 카메라(콘·PPE)가 방금 같은 이벤트를 냈으면 안 냄(같은 사람일 수 있음).
+        return PpeGroup.for_event(self.event_name, camera_key, self.config).claim(camera_key, now)
+
+    def companions(self, camera_key, event_id, trace):
+        # PPE 묶음: 나머지 카메라 그 순간 사진(묶음이 2대 이상일 때)
+        return PpeGroup.for_event(self.event_name, camera_key, self.config).on_event(camera_key, event_id) or None
 
     def __init__(self, config, roi_poly=None, roi_lines=None):
         super().__init__(config, roi_poly, roi_lines)
@@ -9884,8 +10006,18 @@ class NoVestDetector(NoHelmetDetector):
     몸이 보이는 사람(상자 높이가 화면 높이의 vest_color_min_height_ratio 이상)은 몸통 형광색 비율로도 보고(vest_color_ratio,
     11/30), 크롭이 덮지 않았어도 판정합니다. 형광색이 vest_color_min_ratio 이상이거나 조끼 상자가 맞으면 입은 것입니다."""
     gui_name = "NO-VEST"
+    event_name = NO_VEST_EVENT
     STATS_TAG, REASON = "VEST", "no_vest_duration_exceeded"
     VEST_ID = VEST_CLASS_NAMES.index("vest")
+
+    def frame_inputs(self, cam, ctx):
+        # 조끼 모델 검출(추적 안 함)과 그 크롭 자리. 안전모 머리 추적은 하지 않습니다(안전모 판정기 몫).
+        return {**self._ppe_inputs(cam, ctx),
+                'vest_boxes': cam.last_vest_res if cam.last_vest_res is not None else np.empty((0, 6)),
+                'vest_windows': cam.last_vest_windows,
+                'vest_fresh': cam.last_vest_fresh,   # 이번 프레임에 조끼 모델을 돌렸는지(안 돌린 프레임은 미착용을 세지 않음)
+                # 안전모 모델 검출(머리가 보인 사람만 조끼 판정). 이 카메라에 안전모 이벤트가 없으면 None
+                'head_boxes': cam.last_helmet_res if NO_HELMET_EVENT in cam.events else None}
 
     def __init__(self, config, roi_poly=None, roi_lines=None):
         super().__init__(config, roi_poly, roi_lines)
@@ -10613,77 +10745,14 @@ class Camera:
         current_alarms = {}
         track_map_main = {int(t[4]): int(t[6]) for t in t_main}
         newly_triggered_events = []
+        ctx = FrameContext(fr, fid, t_main, t_topdown, yt_snapshot)
 
         for ename, handler in self.handlers.items():
             # 설정에서 관제 전송을 끈 이벤트(receiver_event_status false)도 판정·녹화는 그대로 합니다.
             # 관제 전송(사진·영상)만 _send_receiver_file이 막습니다.
-            # 1. 이벤트 핸들러에 전달할 인자 세팅
+            # 1. 판정기 입력: 판정기가 정합니다(frame_inputs. 콘·트럭출발은 원본 프레임·카메라 시각, YT·해측·PPE는 topdown 추적).
             handler_tracks, handler_track_map = t_main, track_map_main
-            if ename == CONE_NG_EVENT:
-                # 콘·컨테이너는 원본 프레임에서 찾고, 카메라 여러 대를 같은 시간축(수신 PTS 기준 시각)으로 묶습니다.
-                meta = self.current_frame_meta or {}
-                camera_time_of = getattr(self.reader, 'camera_time_of', None)
-                kwargs = {
-                    'privacy_tracks': t_main,
-                    'camera_key': self.camera_key,
-                    'source_frame': self.reader.source_frame,
-                    # PTS가 없는 GStreamer 수신(콘 카메라 기본)은 같은 기준(PC monotonic)의 받은 시각을 씁니다.
-                    'camera_time': (camera_time_of(meta.get("pts")) if callable(camera_time_of) and meta.get("pts") is not None
-                                    else meta.get("recv_monotonic")),
-                }
-            elif ename == EARLY_DEPART_EVENT:
-                # 작업중 트럭출발: 콘 NG와 같은 원본·시각. 같은 카메라 콘 NG가 이번 프레임에 찾은 side 검출(last_obs)을 같이 씁니다.
-                meta = self.current_frame_meta or {}
-                camera_time_of = getattr(self.reader, 'camera_time_of', None)
-                kwargs = {
-                    'privacy_tracks': t_main,
-                    'camera_key': self.camera_key,
-                    'source_frame': self.reader.source_frame,
-                    'camera_time': (camera_time_of(meta.get("pts")) if callable(camera_time_of) and meta.get("pts") is not None
-                                    else meta.get("recv_monotonic")),
-                    'cone_obs': getattr(self.handlers.get(CONE_NG_EVENT), "last_obs", None),
-                }
-            elif ename in YT_EVENTS:
-                # YT: topdown 추적 결과와 이번 프레임의 양하 감시 상태를 받습니다. 블러는 topdown 트랙을 메인 모델 번호로 바꿔 씁니다.
-                kwargs = {
-                    'privacy_tracks': topdown_privacy_tracks(t_topdown),
-                    'topdown_tracks': t_topdown,
-                    'yt_snapshot': yt_snapshot,
-                    'camera_key': self.camera_key,
-                }
-            elif ename == SEASIDE_PERSON_EVENT:
-                # 해측: 같은 topdown 추적 결과의 사람 발 위치를 끝선에 맞춰 옮긴 위험 구역으로 판정합니다. 블러는 YT와 같습니다.
-                kwargs = {
-                    'privacy_tracks': topdown_privacy_tracks(t_topdown),
-                    'topdown_tracks': t_topdown,
-                    'camera_key': self.camera_key,
-                }
-            elif ename == NO_HELMET_EVENT:
-                # 안전모: 사람 자리의 한진 사람 추적과 안전모 모델 머리 추적(trk_helmet)을 받습니다. 블러는 해측과 같습니다.
-                helmet = self.last_helmet_res if self.last_helmet_res is not None else np.empty((0, 6))
-                t_helmet = self.trk_helmet.update(helmet)
-                kwargs = {
-                    'privacy_tracks': topdown_privacy_tracks(t_topdown),
-                    'topdown_tracks': t_topdown,
-                    'helmet_tracks': t_helmet if len(t_helmet) else np.empty((0, 7)),
-                    'vehicle_boxes': ppe_vehicle_boxes(self.last_vehicle_res, getattr(self.handlers.get(CONE_NG_EVENT), "last_obs", None),
-                                                       fid, fr.shape if fr is not None else None),
-                    'camera_key': self.camera_key, 'source_frame': self.logic_source_frame,
-                }
-            elif ename == NO_VEST_EVENT:
-                # 안전조끼: 안전모와 같은 한진 사람 추적, 조끼 모델 검출(추적 안 함)과 그 크롭 자리, 차량 상자를 받습니다.
-                kwargs = {
-                    'privacy_tracks': topdown_privacy_tracks(t_topdown),
-                    'topdown_tracks': t_topdown,
-                    'vest_boxes': self.last_vest_res if self.last_vest_res is not None else np.empty((0, 6)),
-                    'vest_windows': self.last_vest_windows,
-                    'vest_fresh': self.last_vest_fresh,   # 이번 프레임에 조끼 모델을 돌렸는지(안 돌린 프레임은 미착용을 세지 않음)
-                    # 안전모 모델 검출(머리가 보인 사람만 조끼 판정). 이 카메라에 안전모 이벤트가 없으면 None
-                    'head_boxes': self.last_helmet_res if NO_HELMET_EVENT in self.events else None,
-                    'vehicle_boxes': ppe_vehicle_boxes(self.last_vehicle_res, getattr(self.handlers.get(CONE_NG_EVENT), "last_obs", None),
-                                                       fid, fr.shape if fr is not None else None),
-                    'camera_key': self.camera_key, 'source_frame': self.logic_source_frame,
-                }
+            kwargs = handler.frame_inputs(self, ctx)
 
             try:
                 # 핸들러 실행 (내부에서 과거 시점의 privacy_tracks를 저장하고 ev에 담아 반환해야 함)
@@ -10721,20 +10790,10 @@ class Camera:
                 already = handler.alarm_once_per_object and ename in self.alerted.get(tid, ())
                 cool_key = (ename, tid) if handler.cooldown_per_object else ename
                 if not already and not ev.get('same_person') and (now - self.last_evt_t.get(cool_key, 0) >= cooldown):
-                    if ename == SEASIDE_PERSON_EVENT and not handler.group.claim(self.camera_key, now):
-                        # 묶음 쿨다운: 같은 크레인의 다른 카메라가 방금 이벤트를 냈습니다(겹치는 화면의 같은 사람일 수 있음).
+                    if not handler.claim(self.camera_key, now, cooldown):
+                        # 묶음·공용 쿨다운(해측 묶음, 안전모·조끼 공용·묶음): 다른 카메라가 방금 같은 사람일 수 있는 이벤트를 냈습니다.
                         continue
-                    if ename in (NO_HELMET_EVENT, NO_VEST_EVENT) and not ppe_shared_claim(now, cooldown):
-                        # 안전모·조끼 공용 쿨다운: 이 앱의 다른 카메라(또는 다른 PPE 이벤트)가 cooldown_sec 안에 냈습니다.
-                        continue
-                    if (ename in (NO_HELMET_EVENT, NO_VEST_EVENT)
-                            and not PpeGroup.for_event(ename, self.camera_key, handler.config).claim(self.camera_key, now)):
-                        # PPE 묶음 쿨다운: 묶음의 다른 카메라(콘·PPE)가 방금 같은 이벤트를 냈습니다(같은 사람일 수 있음).
-                        continue
-                    if ename == SEASIDE_PERSON_EVENT:
-                        handler.remember(ev['bbox'])   # 이 자리는 비워질 때까지 다시 알람 안 함
-                    elif ename == YT_ZONE_PERSON_EVENT:
-                        handler.remember(tid, ev['bbox'])   # 번호가 바뀐 같은 사람을 쿨다운 동안 거름(_same_as_fired)
+                    handler.on_fired(ev)   # 해측: 이 자리는 비워질 때까지 다시 알람 안 함. YT 사람 진입: 알람 낸 사람 기억
                     event_ts_dt = now_kst()
                     event_ts = event_ts_dt.isoformat()
                     event_fid = int(ev.get('fid', fid))
@@ -10811,15 +10870,10 @@ class Camera:
                         'decision_trace': decision_trace
                     }
 
-                    ocr_dir = ocr_future = None
-                    if ename == CONE_NG_EVENT:
-                        # NG 컨테이너의 번호: 착지 중 모아 둔 원본 크롭으로 별도 스레드에서 읽습니다(container_ocr.json).
-                        # 사진 저장·전송보다 먼저 예약해, 관제 사진의 detectedObjects에 번호를 넣어 보냅니다.
-                        # 착지 OCR(ocr_on "LANDED")로 이미 읽고 있으면 그 결과를 씁니다.
-                        ocr_dir, ocr_future = (ev.get('container_ocr_request')
-                                               or request_container_ocr(self, event_id, ename, ev.get('container_ocr_frames')))
-                        if ocr_dir:
-                            event_meta['container_ocr_dir'] = ocr_dir
+                    # 사진 저장 전에 예약할 일(콘 NG: 컨테이너 번호 OCR, 관제 사진의 detectedObjects에 번호를 넣어 보냄)
+                    ocr_dir, ocr_future = handler.before_save(self, ev, event_id, ename)
+                    if ocr_dir:
+                        event_meta['container_ocr_dir'] = ocr_dir
 
                     evidence_paths = save_event_image_with_mark(
                         saved_img, self.ip, ename, bbox, tid,
@@ -10836,26 +10890,10 @@ class Camera:
                     )
                     if evidence_paths:
                         event_meta.update(evidence_paths)
-                    group_name = decision_trace.get('group')
-                    if ename == CONE_NG_EVENT and group_name and group_name != self.camera_key:
-                        # 묶음 카메라: 나머지 카메라도 같은 이벤트로 그 순간 화면을 함께 남깁니다.
-                        event_meta['group_companions'] = save_group_companions(ConeNgGroup._groups.get(group_name),
-                                                                               self.camera_key, event_id)
-                    elif ename == EARLY_DEPART_EVENT and group_name and group_name != self.camera_key:
-                        # 작업중 트럭출발 묶음: 나머지 카메라도 그 순간 화면을 같은 이벤트로 남깁니다.
-                        event_meta['group_companions'] = save_group_companions(EarlyDepartGroup._groups.get(group_name),
-                                                                               self.camera_key, event_id)
-                    elif ename in (NO_HELMET_EVENT, NO_VEST_EVENT):
-                        # PPE 묶음: 나머지 카메라 그 순간 사진을 같은 이벤트로 남깁니다(묶음이 2대 이상일 때).
-                        companions = PpeGroup.for_event(ename, self.camera_key, handler.config).on_event(self.camera_key, event_id)
-                        if companions:
-                            event_meta['group_companions'] = companions
-                    elif ename == SEASIDE_PERSON_EVENT:
-                        # 해측 묶음: 나머지 카메라 그 순간 사진과 4분할 영상을 같은 이벤트로 남깁니다(묶음이 2대 이상일 때).
-                        companions = handler.group.on_event(self.camera_key, event_id)
-                        if companions:
-                            event_meta['group_companions'] = companions
-
+                    # 묶인 다른 카메라도 같은 이벤트로 그 순간 사진을 함께 남깁니다(콘·트럭출발·해측·PPE 묶음, 판정기가 정함).
+                    companions = handler.companions(self.camera_key, event_id, decision_trace)
+                    if companions is not None:
+                        event_meta['group_companions'] = companions
 
                     self.recorder.trigger(ename, event_meta=event_meta)
                     self.alerted.setdefault(tid, set()).add(ename)
