@@ -7592,6 +7592,7 @@ class YTGridZones:
         # (grid_entry_state) 이 차선 작업에서 들기 상자를 봄 / 착지를 봄 / 착지 뒤 빈 스프레더를 처음 본 시각 / 내려놓은 차선(떠날 때까지 구역 끔)
         self.grab_seen, self.flow_land, self.empty_since, self.put_lane, self.put_prev = False, False, None, None, None
         self.job_done = False                  # (grid_entry_state) 내려놓아 작업이 끝남: 다음 들기 상자·차량진입이 바뀔 때까지 선 YT 차로 안 그림
+        self.plc_F = None                      # PLC 방식 이번 프레임 F(격자 차선 키의 _lane_land 높이)
 
     # ---------- 격자 ----------
     def _scale(self, frame_size):
@@ -7629,6 +7630,11 @@ class YTGridZones:
         return (1 if v > 0 else -1) if abs(v) >= 2 else (int(self.cfg.get("lane_dir") or 0) or None)
 
     def _lane_land(self, lane_id=None):
+        if isinstance(lane_id, str):
+            # PLC 방식 차선 키 = 격자 차선 열 "c0-c1"(영상 지도 차선과 무관, 12/13 밤 사용자): 그 차선을 PLC F 행 높이로 덮는 상자
+            (c0, c1), F = map(int, lane_id.split("-")), self.plc_F
+            ym = (F[1] + F[3]) / 2.0
+            return [self.X(c0, ym), F[1], self.X(c1 + 1, ym), F[3]]
         lanes = self.vision.lanes
         ln = next((x for x in lanes if x["id"] == lane_id), lanes[0] if lanes else None)
         return None if ln is None else (ln["landing"].get("40") or next(iter(ln["landing"].values())))
@@ -7639,16 +7645,35 @@ class YTGridZones:
         return next((ln["id"] for ln in self.vision.lanes if ln["x_band"][0] - 0.5 * (ln["x_band"][1] - ln["x_band"][0]) <= cx
                      <= ln["x_band"][1] + 0.5 * (ln["x_band"][1] - ln["x_band"][0])), None)
 
+    def _foot(self, box):
+        """바닥 발자국 점(가운데 x, 헤드 쪽 끝 y: plc_drop head_end가 top이면 위 끝, 아니면 아래 끝)."""
+        return (box[0] + box[2]) / 2.0, box[1] if (self.cfg.get("plc_drop") or {}).get("head_end") == "top" else box[3]
+
+    def _plc_work_cols(self, key):
+        """PLC 방식 작업 칸 열(12/13 밤 사용자 "작업 차선은 2칸, 위험 차선은 좌우 2칸 더해 4칸"): 차선 key의 차량진입 YT(샤시, 없으면 헤드,
+        여럿이면 큰 상자) 바닥 발자국이 기울어진 격자에서 든 점선 한 칸 ± grid_work_lane_pad_cols(차선 밖이어도 더하고, 격자 끝이면 안쪽으로 밀어 폭 유지).
+        그 YT가 지금 안 보이면 None."""
+        ks = [k for k in self.etrk.values() if k["lane"] == key]
+        ks = [k for k in ks if k["kind"] == "chassis"] or ks
+        if not ks:
+            return None
+        fx, fy = self._foot(max((k["box"] for k in ks), key=_yt_box_area))
+        n = len(self.dash_bounds) - 1
+        c = next((k for k in range(n - 1) if fx < self.X((k + 1) * self.split, fy)), n - 1) * self.split
+        pad = int(self.cfg.get("grid_work_lane_pad_cols", 1) or 0)
+        w = min(self.split + 2 * pad, self.ncols)
+        c0 = min(max(0, c - pad), self.ncols - w)   # 옆 열이 격자 밖이면 안쪽으로 밀어 폭 유지(사용자 "위험 차선 4칸")
+        return c0, c0 + w - 1
+
     def _band_plc(self, box):
         """PLC 방식의 _band(12/13 밤 사용자 "차선 그리드가 기울어져 있어 반듯한 상자로 하면 안 맞음"): 바닥 발자국 점(가운데 x, 헤드 쪽 끝 y,
-        plc_drop head_end가 top이면 위 끝)이 그 y에서 기울어진 격자선 X(i, y)로 든 격자 차선(vision_grid lanes, 없으면 점선 한 칸)에
-        대응하는 영상 지도 차선 id. 없으면 None. 영상 방식은 _band 그대로."""
-        fx = (box[0] + box[2]) / 2.0
-        fy = box[1] if (self.cfg.get("plc_drop") or {}).get("head_end") == "top" else box[3]
+        plc_drop head_end가 top이면 위 끝)이 그 y에서 기울어진 격자선 X(i, y)로 든 격자 차선(vision_grid lanes, 없으면 점선 한 칸)의
+        열 "c0-c1" = PLC 방식 차선 키(영상 지도와 무관, _lane_land가 받음). 없으면 None. 영상 방식은 _band 그대로."""
+        fx, fy = self._foot(box)
         spans = self.lanes or [(k, k + 1) for k in range(len(self.dash_bounds) - 1)]
         gl = next(((a * self.split, e * self.split - 1) for a, e in spans
                    if self.X(a * self.split, fy) <= fx <= self.X(e * self.split, fy)), None)
-        return next((ln["id"] for ln in self.vision.lanes if gl and self._ground_lane(self._lane_land(ln["id"])) == gl), None)
+        return gl and f"{gl[0]}-{gl[1]}"
 
     def _yt_log(self, t, objects, hang, band=None):
         """(grid_op_from_yt) 차선 띠마다 YT(헤드·빈·반 샤시·매달리지 않은 컨테이너)를 본 시각과 실은 것을 기록: 띠 안(또는 띠 안 헤드와
@@ -7745,7 +7770,7 @@ class YTGridZones:
         self.grab_seen, self.flow_land, self.empty_since, self.put_lane, self.put_prev = False, False, None, None, None
         self.job_done = False
         self.phase, self.op, self.op_src = "idle", None, None
-        self.lane_since = self.lost = self.approach_t = None
+        self.lane_since = self.lost = self.approach_t = self.wl = None
         self.fh.clear()
         for e in self.entry.values():
             e["again"] = None
@@ -8042,6 +8067,9 @@ class YTGridZones:
                     head_on = hds_on = self.flow is not None
         # PLC 상태 흐름: 예전 PLC 창(hds_lock = 잠김 + 낮음)이 켜진 동안은 작업 구역 유지(착지·들고 올라감을 잠김이 풀릴 때까지, 12/13 밤 사용자)
         hds_on = hds_on or bool(vs.get("hold"))
+        if plc_cargo is not False and ent and not (self.entry.get(lane) or {}).get("on"):
+            # PLC 상태 흐름: 그 차선에 차량진입(YT)이 없으면 작업·하차 구역 안 켬(12/13 밤 사용자 판독: 226 12/12 13:17:29 YT 없는 곳 오알람)
+            hds_on = False
         drop["open"], drop["hds_open"] = head_on, hds_on
         if not head_on and drop.get("vision_hit") is not None:
             # 헤드압착은 화면에 켠 구간(HEAD CRUSH)에서만 셈: 상태 머신의 셈(HIT_COUNT)을 단계에 맞춤(12/10 발견한 어긋남)
@@ -8060,7 +8088,8 @@ class YTGridZones:
         if F is not None and zl is not None and self.fh:
             Fm = [float(np.median([f[k] for _, f in self.fh])) for k in range(4)]
             land = self._lane_land(zl)
-            W_, D_ = self._work_cells(self._work_lane_cols(land or Fm), self.rows_of(Fm))
+            cc = self._plc_work_cols(zl) if isinstance(zl, str) else None   # PLC 방식(차선 키가 격자 차선 열 문자열)
+            W_, D_ = self._work_cells(cc or self._work_lane_cols(land or Fm), self.rows_of(Fm))
         T_ = self._traffic(t, objects, hang)
         drv, src = [], None
         self._head_mem(t, [o.box for o in objects if o.name in cfg["head_classes"] and o.score >= float(cfg["vision_head_score"])]
@@ -8099,7 +8128,11 @@ class YTGridZones:
             self._entry(t, objects, lambda b: any(_yt_intersection(b, sp) / max(_yt_box_area(b), 1e-6) >= 0.3 for sp in sps), foot=True)
         F = drop.get("box")
         lane = (self.plc_lane(drop.get("T"), F) if ent else None) or (self.lane_cols(F) if F is not None else None)
-        W_, D_ = self._work_cells(lane[0] if lane else self.cols_of(F), self.rows_of(F)) if F is not None else (None, None)
+        cc = self._plc_work_cols(f"{lane[0][0]}-{lane[0][1]}") if ent and lane else None
+        W_, D_ = self._work_cells(cc or (lane[0] if lane else self.cols_of(F)), self.rows_of(F)) if F is not None else (None, None)
+        if ent and not (lane and (self.entry.get(f"{lane[0][0]}-{lane[0][1]}") or {}).get("on")):
+            # 그 격자 차선에 차량진입(YT)이 없으면 작업·하차 구역 안 켬(12/13 밤 사용자 판독: 226 12/13 08:35:25 차량 없는 곳 오알람)
+            W_ = D_ = None
         drv = self._driver_cells(heads) if drop["hds_open"] and D_ else []
         self._log_plc_zone(drop, F, W_, D_, drv, lane)
         self.view = {"phase": "plc", "state": "PLC", "eff": None, "op": None, "op_src": "plc", "lane": drop.get("lane"),
@@ -8837,15 +8870,16 @@ class YTDischargeMonitor:
                         # (12/13 밤 사용자 "지금 로직의 state 조건을 PLC로") 영상 방식과 같은 격자 상태 흐름에 PLC 값을 넣음. 헤드압착 창(open)은 PLC 그대로
                         g = self.grid
                         g._scale(frame_size)
-                        gl = g.plc_lane(drop.get("T"), F)
-                        lid = next((ln["id"] for ln in g.vision.lanes if gl and g._ground_lane(g._lane_land(ln["id"])) == gl[0]), None)
+                        gl = g.plc_lane(drop.get("T"), F) if F is not None else None
+                        lid = f"{gl[0][0]}-{gl[0][1]}" if gl else None   # 차선 키 = 격자 차선 열(영상 지도 차선 있든 없든 같게)
+                        g.plc_F = F
                         d2 = dict(drop, vision=dict(self._plc_state(t, plc, lid), hold=drop["hds_open"]), driver_heads=heads)
                         g.update(t, d2, objects, frame_size,
                                  plc_cargo={"carry": "DISCHARGE", "loading": "LOAD"}.get(drop["kind"], "LOAD" if getattr(self, "_pickup", False) else None))
                         if lid is not None:
                             drop["hds_open"] = d2["hds_open"]
                         else:
-                            # 영상 지도에 없는 차선(226 차선 B)·차선 밖 트롤리: 예전 PLC 창 구역
+                            # PLC 차선을 모름(트롤리가 어느 차선 구간·snap_t 안에도 없음): 예전 PLC 창 구역
                             g.update_plc(t, drop, heads, frame_size, objects, entry=False)
                     else:
                         self.grid.update_plc(t, drop, heads, frame_size, objects)
@@ -9187,6 +9221,11 @@ class YTDischargeMonitor:
         high = (vis or {}).get("state") == VisionCraneState.HIGH
         # 영상 방식은 스프레더가 실제로 내려오는 중일 때만(pass_chassis_desc_drop, 12/12 3-2: 떠 있는 동안 지나가는 YT마다 울림)
         hover = vis is not None and float(cfg.get("pass_chassis_desc_drop") or 0) > 0 and not vis.get("desc")
+        if vis is None and drop is not None and drop.get("H") is not None and cfg.get("grid_op_from_yt") and cfg.get("grid_entry_state"):
+            # PLC 방식도 같게(12/13 밤 사용자 판독 226 12/12 02:13:18: 안 잠긴 빈 스프레더가 멈춰 떠 있는데 지나간 YT로 울림): 잠김(컨테이너
+            # 듦)이거나 호이스트가 실제로 내려오는 중(t_still_sec 기록에서 descend_min 넘게 H 증가)일 때만 셈
+            hist, mn = self._plc_hist, (self.drop_cfg or {}).get("descend_min", 50)
+            hover = hover or not (self._lock_prev is True or (hist and drop["H"] - hist[0][2] >= mn))
         Fo = box if box is not None and drop.get("open") and not high and not hover else None
         min_ioa = float(cfg["pass_chassis_min_ioa"])
 
