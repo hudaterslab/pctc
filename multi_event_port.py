@@ -12415,6 +12415,15 @@ class CameraWorker(threading.Thread):
                 self.result_buffer.put((fr, fid, connected, [], None, {}, [], None, source_fr))
 
 
+def ask_startup(prompt):
+    """시작할 때 묻는 [y/N] 질문. 입력이 터미널이 아니면(서비스·파이프·nohup) 묻지 않고 기본값(아니오)을 씁니다.
+    예전에는 서비스가 yes ""로 엔터를 넣어 넘겼고, 입력이 /dev/null이면 input()이 EOFError로 앱을 멈췄습니다."""
+    if not sys.stdin or not sys.stdin.isatty():
+        logger.info(f"[STARTUP] 입력이 터미널이 아니라 묻지 않고 기본값(아니오): {prompt.strip()}")
+        return ""
+    return guarded_input(prompt)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Edge AI CCTV Event Detection (DeepX NPU)")
     parser.add_argument('--gui', action='store_true', help="GUI 모드를 활성화하여 모니터에 영상을 렌더링합니다.")
@@ -12445,7 +12454,7 @@ def main():
     camera_configs = {}
 
     # 파일 로그는 늘 DEBUG까지 남기고, 콘솔 출력만 사용자 선택에 따릅니다.
-    if guarded_input(">> CLI 디버그 출력을 활성화하시겠습니까? (파일 로그는 항상 상세히 기록됩니다) [y/N]: ").strip().lower() == 'y':
+    if ask_startup(">> CLI 디버그 출력을 활성화하시겠습니까? (파일 로그는 항상 상세히 기록됩니다) [y/N]: ").strip().lower() == 'y':
         stream_handler.setLevel(logging.DEBUG)
         logger.debug("디버그 모드가 활성화되었습니다. 콘솔 상세 로깅이 시작됩니다.")
 
@@ -12458,7 +12467,7 @@ def main():
                 camera_configs = json.load(f)
         except Exception as e:
             logger.error(f"cameras.json 로드 실패: {e}")
-        if guarded_input(">> 기존 설정(cameras.json)을 무시하고 ROI 및 이벤트를 재설정하시겠습니까? [y/N]: ").strip().lower() == 'y':
+        if ask_startup(">> 기존 설정(cameras.json)을 무시하고 ROI 및 이벤트를 재설정하시겠습니까? [y/N]: ").strip().lower() == 'y':
             logger.info("기존 설정을 무시하고 터미널 마법사를 실행합니다.")
             run_wizard = True
     if run_wizard:
