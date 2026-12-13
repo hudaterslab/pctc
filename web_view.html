@@ -1,0 +1,492 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>PCTC 단말 화면</title>
+<!-- 외부 라이브러리·웹폰트 없이 이 파일 하나. 앱이 :8088/ 로 그대로 준다. -->
+<style>
+:root {
+  --bg: #0F1820;        /* 야간 안벽 강철색 바탕 */
+  --panel: #16222C;
+  --panel-2: #1D2C38;
+  --line: #2C3E4C;      /* 구분선(장식) */
+  --edge: #62788B;      /* 누르는 컨트롤 테두리, bg 대비 3.9:1 */
+  --text: #E8EEF2;      /* bg 대비 15.3:1 */
+  --muted: #9FB1C0;     /* panel 대비 7.3:1 */
+  --crane: #F4B400;     /* 크레인 도색 노랑: 호기 번호판, 포커스, 고른 상태 */
+  --on-crane: #14110A;  /* crane 위 글자 10.2:1 */
+  --ok: #4CC38A;
+  --alert: #FF7A6B;
+  --off: #8696A3;
+  --r-s: 4px;
+  --r-m: 8px;
+  --gap: 12px;
+  --font: "Malgun Gothic", "맑은 고딕", "Noto Sans KR", "Apple SD Gothic Neo", sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 16px/1.5 var(--font);
+  font-variant-numeric: tabular-nums;
+  min-height: 100dvh;
+}
+:focus-visible { outline: 3px solid var(--crane); outline-offset: 2px; }
+h1, h2 { margin: 0; font-weight: 700; }
+h2 { font-size: 15px; color: var(--muted); }
+button { font: inherit; color: inherit; cursor: pointer; }
+
+/* 위 상태 줄 */
+.bar {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 4px 16px;
+  align-items: center;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.hull {
+  grid-row: span 2;
+  display: grid;
+  place-items: center;
+  width: 64px; height: 64px;
+  background: var(--crane);
+  color: var(--on-crane);
+  border-radius: var(--r-s);
+  line-height: 1;
+}
+.hull b { font-size: 38px; font-weight: 800; }
+.hull small { font-size: 13px; font-weight: 700; margin-top: -6px; }
+.ident { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: 0; }
+.ident h1 { font-size: 22px; }
+.ident .host { color: var(--muted); font-size: 14px; }
+.state {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 14px; font-weight: 700;
+  white-space: nowrap;
+}
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); flex: none; }
+.state.is-off .dot { background: var(--off); }
+.state.is-off { color: var(--muted); }
+.facts {
+  grid-column: 2 / -1;
+  display: flex; flex-wrap: wrap; gap: 4px 20px;
+  margin: 0;
+  font-size: 14px;
+}
+.facts div { display: flex; gap: 6px; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; }
+.chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.chip { padding: 0 8px; border-radius: var(--r-s); background: var(--panel-2); }
+
+.stale {
+  margin: 12px 16px 0;
+  padding: 10px 14px;
+  border-radius: var(--r-m);
+  border: 1px solid var(--off);
+  word-break: keep-all;
+  background: var(--panel);
+  font-size: 14px;
+}
+
+/* 본문: 넓으면 영상 + 오른쪽 이벤트, 좁으면 위아래 */
+.layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--gap);
+  padding: var(--gap) 16px 24px;
+}
+@media (min-width: 1100px) {
+  .layout { grid-template-columns: minmax(0, 1fr) 360px; align-items: start; }
+}
+
+/* 4분할: 앱 모자이크 한 장 위에 칸 버튼을 겹친다 */
+.stage { min-width: 0; }
+.mosaic {
+  position: relative;
+  aspect-ratio: 16 / 9;            /* SCREEN_WIDTH x SCREEN_HEIGHT 와 같게 */
+  max-height: calc(100dvh - 190px);
+  max-width: calc((100dvh - 190px) * 16 / 9);  /* 칸 버튼이 그림과 맞으려면 16:9 를 지켜야 함 */
+  margin-inline: auto;
+  background: #000;
+  border-radius: var(--r-m);
+  overflow: hidden;
+}
+.mosaic img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.mosaic.is-paused img { filter: grayscale(.7) brightness(.55); }
+/* 끊겨 img 가 비면 마지막으로 떠 둔 장(--last)이 어둡게 보인다 */
+.mosaic { background: var(--last, none) center / contain no-repeat #000; }
+.mosaic.is-paused { background: linear-gradient(rgb(0 0 0 / .45), rgb(0 0 0 / .45)), var(--last, none) center / contain no-repeat #000; }
+.cells { position: absolute; inset: 0; display: grid; }
+.cell {
+  position: relative;
+  border: 0; padding: 0;
+  background: transparent;
+}
+/* 노란 낙하 구역 위에서도 보이게 안쪽에 검은 띠를 함께 */
+.cell:hover, .cell:focus-visible { outline: 3px solid var(--crane); outline-offset: -3px; box-shadow: inset 0 0 0 6px rgba(0, 0, 0, .7); }
+.tag {
+  position: absolute; top: 8px; right: 8px;
+  display: flex; gap: 8px; align-items: baseline;
+  padding: 2px 8px;
+  border-radius: var(--r-s);
+  background: rgba(15, 24, 32, .82);
+  font-size: 13px; line-height: 1.5;
+  white-space: nowrap;
+}
+.tag b { font-weight: 700; }
+.tag .fps { color: var(--muted); }
+.paused-note {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  padding: 8px 16px; border-radius: var(--r-m);
+  background: var(--panel); border: 1px solid var(--line);
+  font-weight: 700;
+}
+@media (max-width: 600px) {
+  .tag { top: 4px; right: 4px; gap: 6px; padding: 0 6px; font-size: 12px; }
+  .tag .role { display: none; }
+}
+
+/* 영상 아래 받는 화면 줄 */
+.controls {
+  display: flex; flex-wrap: wrap; align-items: center;
+  gap: 8px 20px;
+  margin-top: var(--gap);
+  font-size: 14px;
+}
+.controls .stat dt { color: var(--muted); display: inline; }
+.controls .stat dd { display: inline; margin: 0 0 0 6px; font-weight: 700; }
+.hint { margin: 0; width: 100%; color: var(--muted); font-size: 13px; }
+.controls dl { display: flex; flex-wrap: wrap; gap: 4px 20px; margin: 0; }
+.push { margin-left: auto; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.seg { display: inline-flex; border: 1px solid var(--edge); border-radius: var(--r-m); overflow: hidden; margin: 0; padding: 0; }
+.seg legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.seg label { position: relative; }
+.seg input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+.seg span { display: block; min-height: 44px; padding: 10px 14px; line-height: 24px; }
+.seg input:checked + span { background: var(--crane); color: var(--on-crane); font-weight: 700; }
+.seg input:focus-visible + span { outline: 3px solid var(--text); outline-offset: -3px; }
+.btn {
+  min-height: 44px; padding: 10px 16px;
+  border: 1px solid var(--edge); border-radius: var(--r-m);
+  background: var(--panel-2);
+  font-weight: 700; line-height: 22px;
+}
+.btn:hover { border-color: var(--muted); }
+.btn.is-on { background: var(--text); color: var(--bg); }
+
+/* 최근 이벤트 */
+.events {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--r-m);
+  padding: 14px 16px 6px;
+}
+.events header { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; }
+.events header span { font-size: 13px; color: var(--muted); }
+.events ol { list-style: none; margin: 0; padding: 0; }
+.events li {
+  display: grid;
+  grid-template-columns: 72px 1fr auto;
+  gap: 2px 10px;
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+}
+.events li:first-child { border-top: 0; }
+.events time { color: var(--muted); }
+.events .what { word-break: keep-all; overflow-wrap: anywhere; min-width: 0; }   /* 앱 까닭 이름(person_in_...)이 길어 CAM 칸을 밀어냄 */
+.events .what b { font-weight: 700; }
+.events .what span { color: var(--muted); }
+.events .cam { color: var(--muted); }
+.events li.is-new time { color: var(--alert); font-weight: 700; }
+.events .empty { color: var(--muted); padding: 12px 0; }
+
+/* 한 카메라 크게 */
+dialog {
+  width: min(100vw - 32px, 1440px);
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-m);
+  background: var(--panel);
+  color: var(--text);
+}
+dialog::backdrop { background: rgba(5, 9, 12, .86); }
+.zoom-head {
+  display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap;
+  padding: 8px 8px 8px 16px;
+}
+.zoom-head h2 { color: var(--text); font-size: 18px; }
+.zoom-head .fps { color: var(--muted); font-size: 14px; }
+.zoom-head .btn { margin-left: auto; }
+.zoom-body { background: #000; }
+.zoom-body img { display: block; width: 100%; max-height: calc(100dvh - 110px); object-fit: contain; }
+@media (max-width: 600px) {
+  dialog { width: 100vw; max-width: 100vw; max-height: 100dvh; margin: auto 0; border-radius: 0; border-inline: 0; }
+  .bar { grid-template-columns: auto 1fr; }
+  .hull { width: 52px; height: 52px; }
+  .hull b { font-size: 30px; }
+  .ident h1 { font-size: 19px; }
+  .state { grid-column: 2; justify-self: start; }
+  .facts { grid-column: 1 / -1; }
+  .push { margin-left: 0; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .btn, .cell { transition: border-color .15s, outline-color .15s; }
+}
+</style>
+</head>
+<body>
+
+<header class="bar">
+  <div class="hull" aria-hidden="true"><b id="hull-no">?</b><small id="hull-pos"></small></div>
+  <div class="ident">
+    <h1 id="name">PCTC 단말</h1>
+    <span class="host" id="host"></span>
+  </div>
+  <div class="state is-off" id="state" role="status" aria-atomic="true"><span class="dot" aria-hidden="true"></span><span id="state-text">연결 중</span></div>
+  <dl class="facts">
+    <div><dt>코드</dt><dd id="sha"></dd></div>
+    <div><dt>시각</dt><dd><time id="clock"></time></dd></div>
+    <div><dt>모델</dt><dd class="chips" id="models"></dd></div>
+    <div><dt>이벤트</dt><dd class="chips" id="kinds"></dd></div>
+  </dl>
+</header>
+
+<div class="stale" id="stale" hidden></div>
+
+<main class="layout">
+  <section class="stage" aria-labelledby="stage-h">
+    <h2 id="stage-h" class="sr-only" style="position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)">카메라 화면</h2>
+    <div class="mosaic" id="mosaic">
+      <!-- src 는 스크립트가 넣는다(/stream.mjpg, 멈춤·크게 보기 중이면 /snap.jpg 한 장). 모자이크는 create_mosaic_image 그대로 한 장. -->
+      <img id="stream" alt="카메라 판정 화면, 상자와 구역이 그려진 그대로" width="1280" height="720">
+      <div class="cells" id="cells"></div>
+    </div>
+
+    <div class="controls">
+      <p class="hint">칸을 누르면 그 카메라만 크게 봅니다.</p>
+      <dl>
+        <div class="stat"><dt>받는 화면</dt><dd id="recv">0fps</dd></div>
+        <div class="stat"><dt>보는 사람</dt><dd id="viewers">0명</dd></div>
+      </dl>
+      <div class="push">
+        <fieldset class="seg">
+          <legend>화질</legend>
+          <label><input type="radio" name="q" value="normal" checked><span>보통</span></label>
+          <label><input type="radio" name="q" value="low"><span>낮음 (망 좁을 때)</span></label>
+        </fieldset>
+        <button class="btn" id="pause" type="button">멈춤</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="events" aria-labelledby="ev-h">
+    <header><h2 id="ev-h">최근 이벤트</h2><span>10건까지</span></header>
+    <ol id="events"></ol>
+  </section>
+</main>
+
+<dialog id="zoom" aria-labelledby="zoom-title">
+  <div class="zoom-head">
+    <h2 id="zoom-title">CAM1</h2>
+    <span class="fps" id="zoom-fps"></span>
+    <button class="btn" type="button" id="zoom-close">4분할로 (Esc)</button>
+  </div>
+  <div class="zoom-body">
+    <!-- src="/cam/<n>.mjpg" 는 스크립트가 넣는다. 닫을 때 이 img 를 지우고 새로 만들어야 연결이 끊긴다. -->
+    <img id="zoom-img" alt="">
+  </div>
+</dialog>
+
+<script>
+// 2초마다 /api/status 를 받아 그린다. 2번 잇달아 못 받으면 "연결 끊김".
+// 단말은 누가 받고 있을 때만 화면을 그려 압축하므로, 안 볼 때는 MJPEG 연결을 꼭 끊는다.
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fx = (v) => (Number(v) || 0).toFixed(1);
+let status = null, online = false, fails = 0, streamErr = false, streamAt = 0, paused = false, quality = "normal", zoomN = 0, parked = false;
+const hashCam = location.hash.match(/^#cam(\d+)$/);
+let pendingCam = hashCam ? Number(hashCam[1]) : 0;   // #cam<n> 은 첫 상태를 받은 뒤에 연다
+
+function camLabel(c) { return `CAM${c.n} ${String(c.ip ?? "").split(".").pop()} ${c.role ?? ""}`; }
+
+function render() {
+  const s = status, lost = fails >= 2;
+  $("state").classList.toggle("is-off", !online);
+  const word = online ? "판정 중" : lost ? "연결 끊김" : "연결 중";
+  if ($("state-text").textContent !== word) $("state-text").textContent = word;   // 같은 글자를 다시 넣어도 화면 읽기가 2초마다 다시 읽는다
+  $("stale").hidden = !lost;
+  if (lost) $("stale").textContent = `${s ? s.time.slice(11, 19) + " 이후로 " : ""}단말 상태를 못 받았습니다. 단말이 꺼졌거나 망이 끊겼을 수 있습니다. 2초마다 다시 시도합니다.`;
+  $("mosaic").classList.toggle("is-paused", paused || lost);
+  $("viewers").textContent = `${online ? s.viewers : 0}명`;
+  $("recv").textContent = paused || !online ? "0fps" : `${fx(s.sent_fps)}fps`;
+  if (!s) return;
+
+  $("name").textContent = s.name || s.host || "PCTC 단말";
+  $("host").textContent = s.host;
+  $("hull-no").textContent = String(s.crane ?? "") || "?";   // 호스트 이름을 모르면 crane/pos 가 ""
+  $("hull-pos").textContent = s.pos ?? "";
+  $("sha").textContent = s.sha;
+  $("clock").textContent = s.time.slice(11, 19);
+  $("clock").dateTime = s.time;
+  $("models").innerHTML = s.models.map((m) => `<span class="chip">${esc(m)}</span>`).join("");
+  $("kinds").innerHTML = s.kinds.map((m) => `<span class="chip">${esc(m)}</span>`).join("");
+
+  // 칸 배치는 앱 create_mosaic_image 와 같은 식: cols = ceil(sqrt(n)). 칸은 목록 순서, 이름·주소는 c.n
+  const n = s.cameras.length, cols = Math.max(1, Math.ceil(Math.sqrt(n))), rows = Math.max(1, Math.ceil(n / cols));
+  // 칸은 카메라 목록이 바뀔 때만 새로 만든다(2초마다 다시 그리면 키보드 포커스가 사라짐)
+  const cells = $("cells"), sig = s.cameras.map(camLabel).join("|");
+  if (cells.dataset.sig !== sig) {
+    cells.dataset.sig = sig;
+    cells.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
+    cells.style.gridTemplateRows = `repeat(${rows}, 1fr)`;
+    cells.innerHTML = s.cameras.map((c) =>
+      `<button class="cell" type="button" data-n="${esc(c.n)}">
+         <span class="tag" aria-hidden="true"><b>CAM${esc(c.n)}</b><span class="role">${esc(String(c.ip ?? "").split(".").pop())} ${esc(c.role)}</span><span class="fps"></span></span>
+       </button>`).join("");
+  }
+  s.cameras.forEach((c, i) => {
+    const b = cells.children[i];
+    b.querySelector(".fps").textContent = `${fx(c.fps)}fps`;
+    b.setAttribute("aria-label", `${camLabel(c)}, 판정 ${fx(c.fps)}fps, 크게 보기`);
+  });
+  const zc = zoomN && s.cameras.find((x) => x.n === zoomN);
+  if (zc) $("zoom-fps").textContent = `판정 ${fx(zc.fps)}fps`;
+
+  const ev = $("events");
+  ev.innerHTML = s.recent.length ? s.recent.slice(0, 10).map((e, i) =>
+    `<li class="${i === 0 && e.fresh ? "is-new" : ""}"><time>${esc(e.t)}</time><span class="what"><b>${esc(e.kind)}</b> <span>${esc(e.detail)}</span></span><span class="cam">${e.cam != null ? `CAM${esc(e.cam)}` : ""}</span></li>`).join("")
+    : `<li class="empty">오늘 난 이벤트가 없습니다.</li>`;
+}
+
+// MJPEG <img> 는 src 만 비우거나 요소만 떼어서는 연결이 남을 수 있어 둘 다 하고 새 요소로 바꾼다
+function freshImg(old, src) {
+  const img = document.createElement("img");
+  for (const a of ["id", "alt", "width", "height"]) if (old.hasAttribute(a)) img.setAttribute(a, old.getAttribute(a));
+  if (src) { img.dataset.src = src; img.src = src; }
+  if (src.includes(".mjpg")) streamAt = Date.now();
+  old.removeAttribute("src");
+  old.replaceWith(img);
+}
+const qs = () => (quality === "low" ? "?q=low" : "");
+// 4분할: 보는 중이면 /stream.mjpg, 멈춤이거나 크게 보는 중이면 /snap.jpg 한 장(단말이 두 번 압축하지 않게)
+function syncStream(force) {
+  const cur = $("stream"), live = !paused && !zoomN;
+  const want = live ? `/stream.mjpg${qs()}` : `/snap.jpg${qs() ? qs() + "&" : "?"}t=${Date.now()}`;
+  const curLive = (cur.dataset.src || "").includes(".mjpg");
+  if (force || (live ? cur.dataset.src !== want : curLive || !cur.dataset.src)) freshImg(cur, want);
+}
+function syncZoom(force) {
+  const want = zoomN ? `/cam/${zoomN}.mjpg${qs()}` : "";
+  if (force || ($("zoom-img").dataset.src || "") !== want) freshImg($("zoom-img"), want);
+}
+// 끊긴 MJPEG 는 스스로 다시 붙지 않는다: 오류가 나면 표시해 두고 상태를 다시 받을 때 새로 연결
+for (const box of [$("mosaic"), document.querySelector(".zoom-body")]) box.addEventListener("error", () => { streamErr = true; }, true);
+
+// 연결이 끊기면 Chrome 이 MJPEG 그림을 지워 버린다: 상태를 받을 때마다 지금 장을 떠서 바탕에 둔다
+const shot = document.createElement("canvas");
+function keepFrame() {
+  const img = $("stream");
+  if (!img.naturalWidth) return;
+  shot.width = img.naturalWidth; shot.height = img.naturalHeight;
+  shot.getContext("2d").drawImage(img, 0, 0);
+  shot.toBlob((b) => {
+    if (!b) return;
+    const m = $("mosaic"), old = m.dataset.last;
+    m.dataset.last = URL.createObjectURL(b);
+    m.style.setProperty("--last", `url(${m.dataset.last})`);
+    if (old) URL.revokeObjectURL(old);
+  }, "image/jpeg", 0.8);
+}
+
+async function poll() {
+  if (document.hidden) { parked = true; return; }
+  try {
+    const r = await fetch("/api/status", { cache: "no-store", signal: AbortSignal.timeout(3000) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    status = { models: [], kinds: [], cameras: [], recent: [], time: "", ...(await r.json()) };   // 빠진 칸이 있어도 그리기가 멈추지 않게
+    // 단말은 30초 동안 새 화면이 없으면 MJPEG 를 조용히 끝낸다(img 에 아무 이벤트도 안 옴): 받는 중인데 viewers 가 0이면 끊긴 것
+    // shortcut: 다른 사람도 보고 있으면 viewers 가 0이 안 되어 못 알아챈다. 서버가 접속별 상태를 주면 바꾼다
+    const dead = (zoomN || !paused) && status.viewers === 0 && Date.now() - streamAt > 4000;
+    const back = fails > 0 || streamErr || dead;
+    fails = 0; online = true;
+    if (back) { streamErr = false; syncStream(true); if (zoomN) syncZoom(true); }
+    keepFrame();
+    render();
+    if (pendingCam) { const n = pendingCam; pendingCam = 0; openCam(n); }
+  } catch (e) {
+    if (++fails >= 2) online = false;
+    render();
+  } finally {
+    setTimeout(poll, 2000);
+  }
+}
+
+// 한 카메라 크게: <dialog> 가 Esc·포커스 가두기·닫은 뒤 포커스 되돌리기를 해 준다
+function openCam(n) {
+  const c = status && status.cameras.find((x) => x.n === n);
+  if (!c) return;
+  zoomN = n;
+  $("zoom-title").textContent = camLabel(c);
+  $("zoom-fps").textContent = `판정 ${fx(c.fps)}fps`;
+  $("zoom-img").alt = `${camLabel(c)} 판정 화면`;
+  syncZoom();
+  syncStream();
+  if (!$("zoom").open) $("zoom").showModal();
+  history.replaceState(null, "", `#cam${n}`);
+}
+$("zoom").addEventListener("close", () => {
+  zoomN = 0;
+  syncZoom();
+  syncStream();
+  history.replaceState(null, "", location.pathname + location.search);
+});
+$("zoom-close").addEventListener("click", () => $("zoom").close());
+document.querySelector(".zoom-body").addEventListener("click", () => $("zoom").close());
+$("cells").addEventListener("click", (e) => {
+  const b = e.target.closest(".cell");
+  if (b) openCam(Number(b.dataset.n));
+});
+
+// 멈춤: 연결을 끊어 단말의 보는 사람 수가 0이 되게 한다
+function setPaused(p) {
+  paused = p;
+  $("pause").classList.toggle("is-on", p);  // 글자가 바뀌므로 aria-pressed 는 쓰지 않는다
+  $("pause").textContent = p ? "다시 보기" : "멈춤";
+  let note = $("mosaic").querySelector(".paused-note");
+  if (p && !note) $("mosaic").insertAdjacentHTML("beforeend", `<div class="paused-note">멈춤. 단말은 화면을 만들지 않습니다.</div>`);
+  if (!p && note) note.remove();
+  syncStream();
+  render();
+}
+$("pause").addEventListener("click", () => setPaused(!paused));
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    if ($("zoom").open) $("zoom").close();
+    if (!paused) setPaused(true);
+  } else if (parked) { parked = false; poll(); }
+});
+
+// 화질: 다른 주소로 다시 연결한다
+document.querySelectorAll('input[name="q"]').forEach((r) => r.addEventListener("change", () => {
+  quality = r.value;
+  syncStream();
+  syncZoom();
+}));
+
+if (document.hidden) setPaused(true);   // B 화면에서 뒤쪽 탭으로 열면 처음부터 받지 않는다
+syncStream();
+render();
+poll();
+</script>
+</body>
+</html>

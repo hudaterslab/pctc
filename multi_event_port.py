@@ -30,7 +30,8 @@ import requests
 import socket
 import sqlite3
 import pytz
-from urllib.parse import urlsplit, quote
+from urllib.parse import urlsplit, quote, parse_qs
+import http.server
 from logging.handlers import TimedRotatingFileHandler, QueueHandler, QueueListener
 import argparse
 import signal
@@ -109,6 +110,14 @@ EARLY_DEPART_EVENT = "early_depart"
 
 # 한진 모델 사람만 쓰는 이벤트(topdown 자리에서 한진 모델을 돌림). 해측은 person_model로 topdown도 고를 수 있습니다.
 HANJIN_PERSON_EVENTS = (SEASIDE_PERSON_EVENT, NO_HELMET_EVENT, NO_VEST_EVENT)
+
+# 웹 보기(WebView) 이벤트 이름: 이벤트 → (한국어 이름, 카메라 역할 한 단어). 카메라 역할은 이 순서로 처음 맞는 것.
+WEB_EVENT_NAMES = {CONE_NG_EVENT: ("콘 NG", "콘"), YT_HEAD_CRUSH_EVENT: ("YT 헤드압착", "YT"),
+                   YT_ZONE_PERSON_EVENT: ("사람 진입", "YT"), SEASIDE_PERSON_EVENT: ("해측", "해측"),
+                   NO_HELMET_EVENT: ("안전모 미착용", "안전모"), NO_VEST_EVENT: ("조끼 미착용", "조끼"),
+                   EARLY_DEPART_EVENT: ("트럭 출발", "출발")}
+# 웹 보기 최근 이벤트(낸 시각 KST, 이벤트, 까닭, 카메라 번호). EVENT TRIGGERED 자리에서 넣음
+RECENT_EVENTS = deque(maxlen=10)
 
 # 사람 자리(엔진 결과 last_topdown_res·추적기 trk_topdown)를 쓰는 이벤트입니다.
 PERSON_TOPDOWN_EVENTS = (*YT_EVENTS, *HANJIN_PERSON_EVENTS)
@@ -586,6 +595,10 @@ def load_system_config():
         # sudo)를 그대로 두고 그 화면에 Monitor 창을 띄웁니다. 그 화면에 못 붙으면 화면 없이 돕니다. 비우면 꺼짐(11/29).
         # xauthority가 비면 ~/.Xauthority.
         "gui": {"display": ":0", "xauthority": ""},
+        # 웹 보기(12/13): 브라우저로 http://<단말>:port/ 에서 모니터 화면(모자이크)·카메라별 화면을 봅니다. 인증 없음,
+        # bind를 Tailscale 주소로 좁힐 수 있습니다. 보는 사람이 없으면 화면을 그리지 않습니다. fps·width·quality는 영상 보낼 때
+        "web_view": {"enabled": True, "bind": "0.0.0.0", "port": 8088, "fps": 5, "width": 1280, "quality": 70,
+                     "low": {"fps": 3, "width": 960}},
         "OUTPUT_RETENTION_DAYS": 14,
         "OUTPUT_CLEANUP_INTERVAL_SEC": 86400,
         "INTERACTIVE_INPUT_GUARD_SEC": 0.35,
@@ -11328,6 +11341,7 @@ class Camera:
                         f"Objects -> {objs_log_str}"
                     )
                     logger.warning(log_msg)
+                    RECENT_EVENTS.append((event_ts_dt, ename, str(decision_trace.get('reason') or ''), self.cam_id))
 
                     blur_face_option = handler.config.get("blur_face", True)
                     blur_plate_option = handler.config.get("blur_plate", True)
@@ -12912,6 +12926,227 @@ def ask_startup(prompt):
     return guarded_input(prompt)
 
 
+class WebView:
+    """웹 보기(12/13): 메인 루프가 publish로 넘긴 모자이크·카메라 화면을 MJPEG·JPEG로, 단말 상태를 JSON으로 줍니다.
+    판정 루프는 참조만 바꾸고 JPEG 인코딩은 보는 쪽 스레드에서 합니다. 보는 사람이 없으면(active False) 화면을 그리지 않습니다."""
+
+    def __init__(self, cfg, camera_workers, app, html_path=None):
+        self.fps = max(1.0, float(cfg.get("fps", 5)))
+        self.width = int(cfg.get("width", 1280))
+        self.quality = int(cfg.get("quality", 70))
+        self.low = cfg.get("low") or {"fps": 3, "width": 960}   # ?q=low (망 좁을 때)
+        self.workers = camera_workers   # 메인의 리스트 그대로(워치독 핫스왑이 자리를 바꿈)
+        self.app = app
+        self.html_path = html_path or os.path.join(PROJECT_ROOT, "web_view.html")
+        self.cond = threading.Condition()   # publish가 잡는 락. 인코딩 중에는 잡지 않음
+        self.cache_lock = threading.Lock()
+        self.cache = {}                     # (카메라 번호 또는 None=모자이크, low) -> (version, jpeg)
+        self.version, self.mosaic, self.frames = 0, None, {}
+        self.streams, self.low_streams, self.last_snap, self.sent = 0, 0, 0.0, deque()
+        self.on_since, self.last_pub = None, 0.0
+        self.ident, self.sha = {"name": "", "host": "", "crane": "", "pos": ""}, ""
+
+    @classmethod
+    def start(cls, cfg, camera_workers, app, html_path=None):
+        """꺼져 있거나 열지 못하면(포트 사용 중 등) None. 판정은 그대로 돕니다."""
+        if not cfg.get("enabled"):
+            return None
+        try:
+            web = cls(cfg, camera_workers, app, html_path)
+            srv = http.server.ThreadingHTTPServer((cfg["bind"], int(cfg["port"])), _WebViewHandler)
+        except Exception as e:
+            logger.warning(f"[WEB] 웹 보기를 열지 못해 끕니다(판정은 그대로): {e}")
+            return None
+        srv.web = web
+        # 요청 하나의 오류(브라우저 닫힘 등)마다 stderr에 traceback을 찍지 않음(journal 줄을 셈)
+        srv.handle_error = lambda request, address: logger.debug(f"[WEB] 요청 실패 {address}: {sys.exc_info()[1]}")
+        threading.Thread(target=web._serve, args=(srv,), daemon=True, name="web_view").start()
+        logger.info(f"[WEB] 웹 보기 http://{cfg['bind']}:{cfg['port']}/")
+        return web
+
+    @staticmethod
+    def identity(label, crane_id):
+        """Tailscale 이름(pctc-3-top) → (crane, pos, name). 맞지 않으면 system_config crane_id로."""
+        m = re.fullmatch(r"pctc-(\d)-(top|under)", label)
+        if m:
+            pos = "탑" if m.group(2) == "top" else "언더"
+            return m.group(1), pos, f"PCTC {m.group(1)}호기 {pos}"
+        crane = str(crane_id or "")
+        return crane, "", f"PCTC {crane}호기" if crane else label
+
+    def _serve(self, srv):
+        # 단말 OS 이름은 모두 hudaters-minipcpl64라 Tailscale 이름을 씁니다. 판정 시작을 늦추지 않게 이 스레드에서
+        host = socket.gethostname()
+        try:
+            out = subprocess.run(["tailscale", "status", "--json"], capture_output=True, timeout=5).stdout
+            host = json.loads(out)["Self"]["DNSName"].split(".")[0] or host
+        except Exception:
+            pass
+        try:
+            self.sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=PROJECT_ROOT, capture_output=True,
+                                      text=True, timeout=5).stdout.strip()
+        except Exception:
+            pass
+        crane, pos, name = self.identity(host, SYS_CFG.get("crane_id"))
+        self.ident = {"name": name, "host": host, "crane": crane, "pos": pos}
+        srv.serve_forever()
+
+    def active(self):
+        """메인 루프가 한 바퀴에 한 번 부릅니다. 스트림이 열려 있거나 5초 안에 snap.jpg가 있었으면 True."""
+        now = time.time()
+        on = self.streams > 0 or now - self.last_snap < 5.0
+        self.on_since = (self.on_since or now) if on else None
+        return on
+
+    def due(self):
+        # 쉬다 켜진 뒤 0.3초는 넘기지 않음(last_rendered_frames에 오래된 화면이 남아 있음)
+        now = time.time()
+        return self.on_since is not None and now - self.on_since >= 0.3 and now - self.last_pub >= 1.0 / self.fps
+
+    def publish(self, mosaic, frames):
+        """frames: [(cam_id, 화면)]. 그린 화면은 매번 새 배열이라 복사하지 않습니다."""
+        if mosaic is None:
+            return
+        self.last_pub = time.time()
+        with self.cond:
+            self.mosaic, self.frames = mosaic, dict(frames)
+            self.version += 1
+            self.cond.notify_all()
+
+    def _wait_newer(self, v, timeout):
+        with self.cond:
+            return self.cond.wait_for(lambda: self.version > v, timeout)
+
+    def _jpeg(self, key, low):
+        with self.cond:
+            v, img = self.version, (self.mosaic if key is None else self.frames.get(key))
+        with self.cache_lock:   # 같은 화면을 두 사람이 볼 때 한 번만 인코딩(메인 루프는 이 락을 안 잡음)
+            hit = self.cache.get((key, low))
+            if hit and hit[0] == v:
+                return hit[1]
+            if img is None:
+                return None
+            width = int(self.low["width"]) if low else self.width
+            h, w = img.shape[:2]
+            if w > width:
+                img = cv2.resize(img, (width, max(1, round(h * width / w))), interpolation=cv2.INTER_AREA)
+            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, self.quality])
+            data = buf.tobytes() if ok else None
+            self.cache[(key, low)] = (v, data)
+            return data
+
+    @staticmethod
+    def _send(h, code, body, ctype, cors=False):
+        h.send_response(code)
+        h.send_header("Content-Type", ctype)
+        h.send_header("Content-Length", str(len(body)))
+        h.send_header("Cache-Control", "no-store")
+        if cors:
+            h.send_header("Access-Control-Allow-Origin", "*")
+        h.end_headers()
+        h.wfile.write(body)
+
+    def handle(self, h):
+        u = urlsplit(h.path)
+        q = parse_qs(u.query).get("q")   # 그 밖의 값(t= 등)은 무시
+        if q not in (None, ["low"]):
+            return self._send(h, 400, b"bad q", "text/plain")
+        low = q is not None
+        m = re.fullmatch(r"/cam/(\d{1,6})\.mjpg", u.path)
+        if u.path in ("/", "/index.html"):
+            try:
+                with open(self.html_path, "rb") as f:
+                    body = f.read()
+            except OSError:
+                return self._send(h, 404, "web_view.html 없음".encode(), "text/plain; charset=utf-8")
+            self._send(h, 200, body, "text/html; charset=utf-8")
+        elif u.path == "/stream.mjpg":
+            self._stream(h, None, low)
+        elif m and int(m.group(1)) in [w.cam.cam_id for w in self.workers]:   # 404는 살아 있는 카메라 목록으로 정함
+            self._stream(h, int(m.group(1)), low)
+        elif u.path == "/snap.jpg":
+            self._snap(h, low)
+        elif u.path == "/api/status":
+            self._send(h, 200, json.dumps(self.status(), ensure_ascii=False).encode(), "application/json; charset=utf-8",
+                       cors=True)
+        else:
+            self._send(h, 404, b"not found", "text/plain")
+
+    def _stream(self, h, key, low):
+        gap = 1.0 / (float(self.low["fps"]) if low else self.fps)
+        with self.cond:
+            self.streams += 1
+            self.low_streams += low
+            v = self.version   # 연결 전 화면은 오래됐을 수 있어 새로 넘어온 것부터 보냄
+        try:
+            h.send_response(200)
+            h.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            h.send_header("Cache-Control", "no-store")
+            h.end_headers()
+            while self._wait_newer(v, 30):   # 30초 동안 새 화면이 없으면(메인 루프 멈춤) 끝
+                t0 = time.time()
+                with self.cond:
+                    v = self.version
+                data = self._jpeg(key, low)
+                if data is None:
+                    continue
+                h.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n%s\r\n" % (len(data), data))
+                with self.cond:
+                    self.sent.append(t0)
+                    while t0 - self.sent[0] > 5.0:
+                        self.sent.popleft()
+                time.sleep(max(0.0, gap - (time.time() - t0)))
+        finally:
+            with self.cond:
+                self.streams -= 1
+                self.low_streams -= low
+
+    def _snap(self, h, low):
+        now = time.time()
+        with self.cond:
+            self.last_snap, v = now, self.version
+        # 마지막으로 넘어온 화면이 오래됐으면(쉬던 중) 요청 뒤에 넘어온 화면을 2초까지 기다림
+        if (now - self.last_pub > 1.0 + 1.0 / self.fps or self.mosaic is None) and not self._wait_newer(v, 2.0):
+            return self._send(h, 503, b"no picture yet", "text/plain")
+        data = self._jpeg(None, low)
+        if data is None:
+            return self._send(h, 503, b"no picture yet", "text/plain")
+        self._send(h, 200, data, "image/jpeg", cors=True)
+
+    def status(self):
+        now = time.time()
+        kst = now_kst()
+        cams = [w.cam for w in self.workers]
+        events = {e for c in cams for e in (c.events or [])}
+        # 콘 NG의 side·cone은 ConeObserver가 따로 올려 event_models에 없음
+        keys = list(self.app.event_models) + (["SIDE", "CONE"] if CONE_NG_EVENT in events else [])
+        with self.cond:
+            while self.sent and now - self.sent[0] > 5.0:
+                self.sent.popleft()
+            viewers, sent, low = self.streams, len(self.sent), self.low_streams
+        return {**self.ident, "sha": self.sha, "time": kst.strftime("%Y-%m-%dT%H:%M:%S"),
+                "models": [os.path.splitext(os.path.basename(str(self.app.models_cfg.get(k, k))))[0] for k in keys],
+                "kinds": [label for e, (label, _) in WEB_EVENT_NAMES.items() if e in events],
+                "cameras": [{"n": c.cam_id, "ip": c.ip, "fps": round(float(c.current_fps), 1),
+                             "role": next((r for e, (_, r) in WEB_EVENT_NAMES.items() if e in (c.events or [])), "보기만")}
+                            for c in cams],
+                "recent": [{"t": dt.strftime("%H:%M:%S"), "kind": WEB_EVENT_NAMES.get(e, (e,))[0], "detail": reason,
+                            "cam": cam, "fresh": (kst - dt).total_seconds() < 60}
+                           for dt, e, reason, cam in reversed(list(RECENT_EVENTS))],
+                "viewers": viewers, "sent_fps": round(sent / 5.0 / max(1, viewers), 1),
+                "quality": "low" if viewers and low == viewers else "normal"}
+
+
+class _WebViewHandler(http.server.BaseHTTPRequestHandler):
+    timeout = 10   # 사라진 브라우저는 소켓 시간 초과로 끊음
+
+    def log_message(self, *args):
+        pass   # 요청마다 로그를 남기지 않음(배포 스크립트가 journal 줄을 셈)
+
+    def do_GET(self):
+        self.server.web.handle(self)   # 오류는 서버 handle_error가 조용히 받음
+
+
 def main():
     parser = argparse.ArgumentParser(description="Edge AI CCTV Event Detection (DeepX NPU)")
     parser.add_argument('--gui', action='store_true', help="GUI 모드를 활성화하여 모니터에 영상을 렌더링합니다.")
@@ -13082,6 +13317,8 @@ def main():
         cv2.putText(blank, "WAITING...", (50, 180), cv2.FONT_HERSHEY_SIMPLEX, 1, (150, 150, 150), 2)
         last_rendered_frames[c.ip] = blank
 
+    web = WebView.start(SYS_CFG["web_view"], camera_workers, app)
+
     # 카메라마다 마지막 ROI 사진 시각(roi_snapshot.interval_sec마다 보냄. 처음은 켠 뒤 약 10초)
     roi_snapshot_interval = float(SYS_CFG["roi_snapshot"]["interval_sec"])
     last_roi_snapshot_times = {c.ip: time.time() - roi_snapshot_interval + 10.0 for c in cams}
@@ -13098,6 +13335,9 @@ def main():
 
         while True:
             start_time = time.time()
+            # 화면을 그릴지는 한 바퀴에 한 번만 정함(웹 보기는 보는 사람이 있을 때만)
+            web_active = web is not None and web.active()
+            show = is_gui_mode or web_active
 
             if output_cleanup_interval_sec > 0 and (start_time - last_output_cleanup_time) >= output_cleanup_interval_sec:
                 run_output_retention_cleanup(output_retention_days)
@@ -13154,8 +13394,9 @@ def main():
                 last_fid = last_processed_fids.get(worker.cam.ip, -1)
                 if fid != last_fid:
                     # 원본은 GUI 화면용이고, 안전모 카메라는 머리 크롭에도 씁니다(helmet_on_person_crops).
+                    # 웹 보기를 켠 단말은 보는 사람과 관계없이 늘 넘겨 콘 카메라 녹화가 GUI 단말과 같고 도중에 안 바뀜
                     worker.frame_buffer.put((fr, fid, connected,
-                                             source_fr if is_gui_mode or NO_HELMET_EVENT in worker.cam.events
+                                             source_fr if is_gui_mode or web is not None or NO_HELMET_EVENT in worker.cam.events
                                              or NO_VEST_EVENT in worker.cam.events else None))
                     last_processed_fids[worker.cam.ip] = fid
 
@@ -13199,7 +13440,7 @@ def main():
                         last_processed_fids[c.ip] = -1
                         logger.info(f"✅ [WATCHDOG] CAM:{c.cam_id}({c.ip}) 핫스왑 복구 완료. 모니터링을 재개합니다.")
 
-                    if is_gui_mode: final_imgs.append(last_rendered_frames[c.ip])
+                    if show: final_imgs.append(last_rendered_frames[c.ip])
                     continue
 
                 # 정상 수신 시 활성 시간 갱신
@@ -13242,7 +13483,7 @@ def main():
                     except Exception: pass
 
                 if not connected or fr is None or not c.events:
-                    if is_gui_mode:
+                    if show:
                         # 끊긴 카메라는 NO SIGNAL, 이벤트 없는 카메라는 받은 화면을 그대로 보여 줍니다.
                         live = connected and fr is not None
                         if live:
@@ -13262,7 +13503,7 @@ def main():
                 # 녹화 영상은 GUI 화면과 같은 그림입니다(상자·이름, 알람 빨간 테두리, ROI·YT 구역, 상태 글자).
                 # 관제 요청으로 녹화에는 AI FPS·객체 점수(conf)를 빼고 따로 그립니다(GUI 화면은 그대로).
                 # GUI를 켜지 않고 돌려도 녹화할 화면(infer_meta 있음)은 같은 방법으로 그립니다.
-                if is_gui_mode or infer_meta:
+                if show or infer_meta:
                     inference_shape = None
                     if CONE_NG_EVENT in c.events and source_fr is not None:
                         # 콘 카메라: 원본을 가로 1280으로 줄여 그림(콘이 추론 프레임 640폭에서는 너무 작음)
@@ -13273,7 +13514,7 @@ def main():
                     else:
                         display_source = fr
                     fresh = (infer_meta or {}).get("draw_fresh")
-                    if is_gui_mode:
+                    if show:
                         display_fr = c.draw(display_source.copy(), t_main, t_topdown, alarms, True, inference_shape=inference_shape,
                                             fresh=fresh)
                     if infer_meta:
@@ -13283,15 +13524,24 @@ def main():
                                           infer_meta, timestamp=now_time,
                                           orig=record_frame_from_display(display_source, (fr.shape[1], fr.shape[0])))
 
-                if is_gui_mode:
+                if show:
                     last_rendered_frames[c.ip] = display_fr
                     final_imgs.append(display_fr)
 
             if refreshed_cctv_ids:
                 health_daemon.clear_roi_snapshot_refresh(cctv_ids=refreshed_cctv_ids, reason="roi_snapshot_sent")
 
+            mosaic = create_mosaic_image(final_imgs) if is_gui_mode else None
+            if web_active and web.due():
+                try:
+                    # 웹 보기 버그가 판정 루프를 멈추지 않게 여기서 잡음
+                    web.publish(mosaic if is_gui_mode else create_mosaic_image(final_imgs),
+                                [(w.cam.cam_id, last_rendered_frames[w.cam.ip]) for w in camera_workers])
+                except Exception as e:
+                    logger.warning(f"[WEB] 웹 보기 화면 넘기기 실패: {e}")
+
             if is_gui_mode:
-                if final_imgs: cv2.imshow("Monitor", create_mosaic_image(final_imgs))
+                if mosaic is not None: cv2.imshow("Monitor", mosaic)
                 if cv2.waitKey(1) == ord('q'): break
 
             time.sleep(0.001)
