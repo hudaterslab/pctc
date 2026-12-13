@@ -200,8 +200,9 @@ RECEIVER_ACTIVE_SETTINGS = {}      # {관제 이벤트 이름(RECEIVER_EVENT_NAM
 
 # {관제 이벤트 이름: 현장 방송 횟수}(헬스체크 응답 activeSettings soundNum, 0 = 방송 안 함(12/11 사용자), 99 = 무한, 12/10 사용자). 받기 전이면 SITE_SOUND_REPEAT
 RECEIVER_SOUND_NUM = {}
-
-RECEIVER_ACTIVE_STREAMING = None   # bool: 이벤트 영상을 관제로 보내는지
+# 관제 activeStreaming(bool, 받기 전 None): 이벤트 영상을 관제로 보내는지. 헬스체크가 ["on"]만 바꾸고 다시 묶지 않아,
+# 나중에 모듈로 나눠도 전송 대기열·녹화기가 같은 dict를 봅니다(전역 global 대신).
+RECEIVER_ACTIVE_STREAMING = {"on": None}
 
 
 def deep_merge_dict(base, override):
@@ -2172,7 +2173,7 @@ def _send_queue_drain():
         batch = max(1, int(SYS_CFG["send_queue"].get("drain_batch", 10)))
         rows = send_queue_exec("SELECT id, kind, file_path, config_key, event_meta, extra_fields FROM send_queue "
                                "WHERE status='pending' AND (kind != 'video' OR ?) ORDER BY COALESCE(last_try, 0), id LIMIT ?",
-                               (RECEIVER_ACTIVE_STREAMING is True, batch)) or []
+                               (RECEIVER_ACTIVE_STREAMING["on"] is True, batch)) or []
         sent = failed = 0
         for queue_id, kind, path, config_key, meta, extra in rows:
             claimed = send_queue_exec("UPDATE send_queue SET status='sending' WHERE id=? AND status='pending'", (queue_id,))
@@ -3431,8 +3432,8 @@ class VideoRecorder:
         if not isinstance(meta, dict) or not meta.get("event_id"):
             return
         event_id = str(meta["event_id"])
-        if RECEIVER_ACTIVE_STREAMING is not True:
-            why = "관제 activeStreaming false" if RECEIVER_ACTIVE_STREAMING is False else "관제 activeStreaming 아직 없음"
+        if RECEIVER_ACTIVE_STREAMING["on"] is not True:
+            why = "관제 activeStreaming false" if RECEIVER_ACTIVE_STREAMING["on"] is False else "관제 activeStreaming 아직 없음"
             logger.info(f"[VIDEO API] 영상을 관제로 보내지 않습니다({why}, 사진만). 단말에 남김: {fpath} event_id={event_id}")
             return
         rect = meta.get("rectify")
@@ -11967,7 +11968,6 @@ class HealthCheckDaemon:
     def _apply_active_settings(payload):
         """응답의 activeSettings(이벤트별 관제 전송 켜짐)와 activeStreaming(이벤트 영상 전송)을 기억합니다.
         없거나 형식이 틀린 값은 건너뛰고 전 값을 둡니다. 바뀔 때만 로그를 남깁니다."""
-        global RECEIVER_ACTIVE_STREAMING
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict):
             return
@@ -11985,8 +11985,8 @@ class HealthCheckDaemon:
             RECEIVER_SOUND_NUM.update(sound_num)
             logger.info(f"[Health Check] 관제 현장 방송 횟수(soundNum, 0 = 방송 안 함, 99 = {SITE_SOUND_MAX_SEC:g}초까지 반복): {sound_num}")
         streaming = data.get("activeStreaming")
-        if isinstance(streaming, bool) and streaming is not RECEIVER_ACTIVE_STREAMING:
-            RECEIVER_ACTIVE_STREAMING = streaming
+        if isinstance(streaming, bool) and streaming is not RECEIVER_ACTIVE_STREAMING["on"]:
+            RECEIVER_ACTIVE_STREAMING["on"] = streaming
             logger.info(f"[Health Check] 관제 이벤트 영상 전송(activeStreaming): {streaming}")
 
     def post_health(self, data):
