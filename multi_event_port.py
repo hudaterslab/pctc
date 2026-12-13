@@ -6428,8 +6428,8 @@ YT_DEFAULT_CONFIG = {
     # 올 때만 켜고, 차량진입이 꺼지거나 착지 뒤 빈 스프레더가 올라가면 해제. 작업 구분이 선적이면 헤드압착 끄고 HDS는 컨테이너 들고 올라갈
     # 때만. 헤드가 출구로 나가고 샤시만 남으면 그 차선만 샤시 출구 쪽 끝을 헤드 자리로(head_unseen_chassis). 거짓이면 grid_op_from_yt 그대로
     "grid_entry_state": False,
-    # PLC 방식 작업 칸 폭(열, 12/13 사용자): 2면 F가 고른 차선(vision_grid lanes) 안에서 F 가운데가 든 점선 한 칸, 4면 차선 통째(예전)
-    "plc_work_cols": 2,
+    # PLC 방식 작업 칸 폭(열): 4면 차선 통째(12/13 밤 사용자 "PLC 차선 통째"), 2면 차량진입한 YT 샤시(없으면 헤드, 못 찾으면 F) 가운데가 든 점선 한 칸
+    "plc_work_cols": 4,
     "entry_max_sec": 600.0,   # 차량진입 최대 유지
     "entry_lost_sec": 30.0,   # 출구로 나간 흔적 없이 차선에 아무것도 안 보인 지 이만큼이면 끔(앱 시작 뒤 이 안에 선 YT는 입구 없이 켬)
     # 양하작업을 켜려면 YT(헤드·샤시·컨테이너 가운데)가 이만큼 entry_stop_px(1280×720 기준) 안에서만 움직여야 함(지나가기만 하는 YT 거름,
@@ -7745,7 +7745,7 @@ class YTGridZones:
         v.__init__({}, v.cfg, v.name)
         v.lanes, v.fixed, v.parking, v.grab_model, v.carry = keep
 
-    def _entry(self, t, objects, hang):
+    def _entry(self, t, objects, hang, foot=False):
         """(grid_entry_state, 12/13 사용자) 차선별 차량진입. 차선은 넓힌 띠(_band) 안이고 실제로 선 차선(_ground_lane)이 그 차선 착지 자리와
         같은 헤드·샤시·YT 위 컨테이너만 셈(옆 차선 YT 뺌). 진행 방향은 차량진입마다 정하고 그동안 고정(설정 lane_dir·투표 안 씀).
         켬: 헤드나 샤시(실은 컨테이너 포함)가 차선 위·아래 어느 쪽 화면 끝(한 행 안)에서 처음 잡혀 두 행 넘게 한 방향으로만 움직임. 들어온
@@ -7768,7 +7768,16 @@ class YTGridZones:
             if o.name not in names or (o.name in cfg["container_classes"] and hang(o.box)):
                 continue
             b, lid = list(o.box), self._band(o.box)
-            if lid is None or self._ground_lane(b) != self._ground_lane(self._lane_land(lid)):
+            if foot:
+                # PLC 방식(12/13 밤 사용자 "bbox와 그리드 좌표계가 달라서"): 상자 가운데·밀리는 쪽 끝 대신 바닥 발자국(가운데 x, 헤드 쪽 끝 y)이
+                # 든 격자 차선으로 견줌. head_end가 top이면 위 끝, 아니면 아래 끝
+                fx, fy = (b[0] + b[2]) / 2.0, b[1] if (cfg.get("plc_drop") or {}).get("head_end") == "top" else b[3]
+                spans = self.lanes or [(k, k + 1) for k in range(len(self.dash_bounds) - 1)]
+                gl = next(((a * self.split, e * self.split - 1) for a, e in spans
+                           if self.X(a * self.split, fy) <= fx <= self.X(e * self.split, fy)), None)
+                if lid is None or gl != self._ground_lane(self._lane_land(lid)):
+                    continue
+            elif lid is None or self._ground_lane(b) != self._ground_lane(self._lane_land(lid)):
                 continue
             tid, kind = int(o.tid), ("head" if o.name in heads else "chassis")
             alive.add(tid)
@@ -8079,9 +8088,9 @@ class YTGridZones:
         if ent:
             # 양하작업·내려놓음은 안 돌림(PLC 창이 그 역할)
             sps = [o.box for o in objects if o.name in yt_spreader_names(cfg)]
-            self._entry(t, objects, lambda b: any(_yt_intersection(b, sp) / max(_yt_box_area(b), 1e-6) >= 0.3 for sp in sps))
+            self._entry(t, objects, lambda b: any(_yt_intersection(b, sp) / max(_yt_box_area(b), 1e-6) >= 0.3 for sp in sps), foot=True)
         F = drop.get("box")
-        lane = self.lane_cols(F) if F is not None else None
+        lane = (self.plc_lane(drop.get("T"), F) if ent else None) or (self.lane_cols(F) if F is not None else None)
         cc = lane[0] if lane else (self.cols_of(F) if F is not None else None)
         # F가 고른 격자 차선에 대응하는 영상 지도 차선(없으면 막지 않음: 지도 없는 차선·차선 목록 밖 F는 예전 PLC 그대로)
         mapped = [ln["id"] for ln in self.vision.lanes if self._ground_lane(self._lane_land(ln["id"])) == lane[0]] if ent and lane else []
@@ -8106,6 +8115,18 @@ class YTGridZones:
                      "head_on": drop["open"], "hds_on": drop["hds_open"], "W": W_, "D": D_, "T": {}, "DRV": drv,
                      "DRV_SRC": "head" if drv else None, "F": F, "work_cols": W_[:2] if W_ else None,
                      "lane_dir": self.lane_dir(), "offset_px": round(self.offset, 1)}
+
+    def plc_lane(self, T, F):
+        """(12/13 밤 사용자 "진입 차선은 PLC로") 트롤리 T가 든 plc_lanes 차선을, 그 screen(정규화 x 구간) 가운데에 가장 가까운 격자 차선
+        (self.lanes)으로. lane_cols와 같은 꼴 + PLC 차선 번호. T가 어느 구간에도 없거나 차선 목록·screen이 없으면 None(lane_cols(F)로)."""
+        row = next((r for r in self.cfg.get("plc_lanes") or [] if T is not None and r["trolley_mm"][0] <= T < r["trolley_mm"][1]), None)
+        if row is None or not row.get("screen") or not self.lanes:
+            return None
+        sc = (row["screen"][0] + row["screen"][1]) / 2.0 * self.W
+        mid = lambda ab, y: (self.X(ab[0] * self.split, y) + self.X(ab[1] * self.split, y)) / 2.0
+        a, b = min(self.lanes, key=lambda ab: abs(mid(ab, self.H / 2.0) - sc))
+        d = (F[0] + F[2]) / 2.0 - mid((a, b), (F[1] + F[3]) / 2.0) if F is not None else 0.0
+        return (a * self.split, b * self.split - 1), (a, b), round(d, 1), row["lane"]
 
     def lane_cols(self, F):
         """F 가운데에서 가장 가까운 차선(self.lanes)의 열 범위와 (차선 점선 쌍, F 가운데 − 차선 가운데 px). 한 차선 폭 넘게 멀면 None.
@@ -8134,7 +8155,7 @@ class YTGridZones:
         if on and D_:
             q = self.quad(*D_)
             cells = lambda c: f"열 {c[0]}~{c[1]} 행 {c[2]}~{c[3]}"
-            fit = (f"차선 점선 {lane[1][0]}~{lane[1][1]}에 맞춤(F 가운데가 차선 가운데보다 {lane[2]:+g}px)" if lane
+            fit = (f"차선 점선 {lane[1][0]}~{lane[1][1]}에 맞춤({f'PLC 차선 {lane[3]}, ' if len(lane) > 3 else ''}F 가운데가 차선 가운데보다 {lane[2]:+g}px)" if lane
                    else ("차선 목록에 없는 자리라 F가 걸친 열" if self.lanes else "F가 걸친 열(차선 목록 없음)"))
             logger.info(f"[YT GRID] {self.name} PLC 위험구역 {'바뀜' if was_on else '켬'}: 작업 칸 {cells(W_)}({fit}), 구역 {cells(D_)}"
                         f"(x {round(min(p[0] for p in q))}~{round(max(p[0] for p in q))}, y {round(q[0][1])}~{round(q[2][1])}), "
