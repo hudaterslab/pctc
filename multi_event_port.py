@@ -216,6 +216,90 @@ def deep_merge_dict(base, override):
     return result
 
 
+# 설정 정리(12/13): 아래 목록 두 개는 단말 8대 설정 조사 표에서 스크립트로 뽑은 것입니다(손으로 고칠 때는 경로를 그대로 적기).
+# 버리는 옛 키: 코드가 읽지 않는 키(이벤트 enabled, receiver.site, HJIT 과속·레이더·Backreach, 원본 해상도 캡처, MAIN_V2 등).
+# 단말 파일에 남아 있으면 읽을 때 빼서, 다시 쓸 때 파일에서 사라집니다. 여기 없는 모르는 키(손으로 적은 실험 키)는 그대로 남깁니다.
+# model_confidences.HANJIN_V2.lowerbody는 넣지 않았습니다(지우면 한진 모델 클래스별 점수 기준이 달라짐).
+OBSOLETE_CONFIG_KEYS = (
+    "event_config.cone_ng.enabled", "event_config.yt_head_crush.enabled", "event_config.yt_zone_person.enabled",
+    "event_config.seaside_person.enabled", "event_config.no_helmet.enabled", "event_config.no_vest.enabled",
+    "event_config.early_depart.enabled", "receiver.site", "event_config.no_helmet.min_person_score",
+    "event_config.no_vest.min_person_score", "event_config.speeding.enabled", "event_config.speeding.cooldown_sec",
+    "event_config.speeding.api_event_type", "event_config.speeding.blur_face", "event_config.speeding.blur_plate",
+    "event_config.speeding.speed_limit_kmh", "event_config.speeding.margin_kmh",
+    "event_config.speeding.track_timeout_sec", "event_config.speeding.redetect_guard_sec",
+    "event_config.speeding.redetect_guard_m", "event_config.speeding.same_box_guard_sec",
+    "event_config.speeding.measure_m", "event_config.speeding.lane_min_samples",
+    "event_config.speeding.track_keep_sec", "event_config.speeding.api_wait_sec",
+    "event_config.speeding.same_plate_guard_sec", "event_config.speeding.zone.min_range_m",
+    "event_config.speeding.zone.max_range_m", "event_config.speeding.zone.max_abs_lateral_m",
+    "event_config.speeding.margin_ratio", "event_config.speeding.min_span_sec", "event_config.speeding.min_samples",
+    "event_config.speeding.min_quality", "event_config.speeding.same_vehicle_guard_sec",
+    "event_config.speeding.same_vehicle_guard_m", "event_config.speeding.same_vehicle_trail_m",
+    "event_config.speeding.same_vehicle_trail_lat_m", "event_config.speeding.same_vehicle_trail_kmh",
+    "event_config.backreach.enabled", "event_config.backreach.cooldown_sec", "event_config.backreach.api_event_type",
+    "event_config.backreach.blur_face", "event_config.backreach.blur_plate", "event_config.backreach.idle_infer_fps",
+    "event_config.backreach.spreader_on_sec", "event_config.backreach.spreader_miss_frames", "models.MAIN_V2",
+    "model_confidences.MAIN_V2.person", "model_confidences.MAIN_V2.lowerbody",
+    "model_confidences.MAIN_V2.normalvehicle", "model_confidences.MAIN_V2.trunklinetruck",
+    "model_output_formats.MAIN_V2", "model_engine_pool_sizes.MAIN_V2", "video_decode.max_pts_lag_sec",
+    "fullres_capture.enabled", "fullres_capture.ring_dir", "fullres_capture.ring_sec",
+    "fullres_capture.replay_pre_sec", "fullres_capture.replay_post_sec", "fullres_capture.pre_sec",
+    "fullres_capture.post_sec", "fullres_capture.every_n", "fullres_capture.events", "fullres_capture.jpeg_quality",
+    "fullres_capture.hwaccel", "plr.enabled", "plr.ocr_cpu_model", "plr.pose_model", "plr.ocr_dict",
+    "plr.ocr_cpu_threads", "plr.det_conf", "plr.max_dt_sec", "plr.vehicle_margin", "plr.plate_padding",
+    "plr.compare_csv", "radar_camera.latency_offset_sec", "radar_camera.homography", "radar_camera.image_size",
+    "radar_camera.assoc_gate_px", "radar_camera.display_speed", "radar_camera.calibration_collect",
+    "radar_camera.calibration_dir", "radars.344113.radar_camera.latency_offset_sec",
+    "radars.344113.radar_camera.homography", "radars.344113.radar_camera.image_size",
+    "radars.344113.radar_camera.calibration_collect", "radars.344114.radar_camera.latency_offset_sec",
+    "radars.344114.radar_camera.homography", "radars.344114.radar_camera.image_size",
+    "radars.344114.radar_camera.calibration_collect",
+)
+
+# 내부 값: 기본값 표(default_config)와 읽는 코드는 그대로 두고, 값이 기본값과 같으면 system_config.json에 쓰지 않습니다.
+# 단말 파일에 다른 값이 적혀 있으면 그대로 읽고 그대로 남깁니다. 앱 밖 프로그램이 파일에서 읽는 키(logging.dir·retention_days,
+# OUTPUT_RETENTION_DAYS·OUTPUT_CLEANUP_INTERVAL_SEC, event_api.verify_tls, early_depart.api_event_type)는 넣지 않았습니다.
+INTERNAL_CONFIG_KEYS = (
+    "health_check.interval_sec", "health_check.verify_tls", "video_api.verify_tls", "send_queue.enabled",
+    "roi_snapshot.verify_tls", "system_performance.target_fps", "system_performance.opencv_threads",
+    "logging.event_audit_enabled", "logging.disk_free_warn_gb", "event_config.cone_ng.api_event_type",
+    "event_config.cone_ng.logic", "event_config.cone_ng.source_max_width", "event_config.cone_ng.source_max_fps",
+    "event_config.yt_head_crush.api_event_type", "event_config.yt_zone_person.api_event_type",
+    "event_config.seaside_person.api_event_type", "event_config.seaside_person.person_model",
+    "event_config.no_helmet.api_event_type", "event_config.early_depart.logic",
+    "event_config.early_depart.source_max_width", "event_config.early_depart.source_max_fps",
+    "model_output_formats.FACE", "model_output_formats.PLATE", "model_output_formats.TOPDOWN",
+    "model_output_formats.HANJIN_V2", "model_output_formats.PPE_CROP", "model_output_formats.SIDE",
+    "model_output_formats.CONE", "model_output_formats.CONTAINER_OCR_DET", "model_engine_pool_sizes.FACE",
+    "model_engine_pool_sizes.PLATE", "model_engine_pool_sizes.TOPDOWN", "model_engine_pool_sizes.HANJIN_V2",
+    "model_engine_pool_sizes.PPE_CROP", "model_engine_pool_sizes.SIDE", "model_engine_pool_sizes.CONE",
+    "model_engine_pool_sizes.CONTAINER_OCR_DET", "model_use_ort.TOPDOWN", "video_decode.backend",
+    "video_decode.fps_limit", "video_decode.gstreamer_latency_ms", "video_decode.gstreamer_protocols",
+    "video_decode.stats_log_interval_sec", "container_ocr.enabled", "container_ocr.ocr_npu_model",
+    "container_ocr.ocr_dict", "container_ocr.result_csv", "BATCH_SIZE", "video_record.codec", "video_record.preset",
+    "INTERACTIVE_INPUT_GUARD_SEC", "VISUAL_ALARM_DURATION",
+)
+
+
+def config_get(config, path):
+    """점 경로("a.b.c")의 값입니다. 없으면 None."""
+    for name in path.split("."):
+        config = config.get(name) if isinstance(config, dict) else None
+    return config
+
+
+def config_pop(config, path):
+    """점 경로의 키를 빼고, 그 때문에 빈 표가 된 윗 표도 뺍니다(원래 비어 있던 표는 그대로). 그 키를 뺐으면 True."""
+    head, _, rest = path.partition(".")
+    if not isinstance(config, dict) or head not in config:
+        return False
+    if rest and not (config_pop(config[head], rest) and config[head] == {}):
+        return False
+    del config[head]
+    return True
+
+
 def load_system_config():
     default_config = {
         # 새 관제 receiver API. receiver.enabled를 켜고 crane_id, cctv_ids를 넣어야 전송합니다.
@@ -289,7 +373,7 @@ def load_system_config():
             # 콘 미제거 출차: 양하 후 착지한 컨테이너에 콘이 달린 채 YT가 출발하면 NG.
             # 원본 1920폭 프레임으로 받습니다(ConeNgDetector.stream_spec, 공통 수신기 FrameReader). 판정은 세션당 1회라 cooldown 0.
             "cone_ng": {
-                "enabled": True, "cooldown_sec": 0, "api_event_type": 15, "blur_face": True, "blur_plate": False,
+                "cooldown_sec": 0, "api_event_type": 15, "blur_face": True, "blur_plate": False,
                 # 같은 크레인 차선을 보는 카메라 IP 묶음 {"그룹 이름": ["ip", ...]}. 묶이지 않은 카메라는 혼자 판정합니다.
                 "groups": {},
                 # 판정 기준값(CONE_NG_DEFAULTS) 중 바꿀 것만. 모델(side·cone)과 점수 기준은 models·model_confidences의 SIDE·CONE
@@ -321,16 +405,16 @@ def load_system_config():
             # danger_zone_width_ratio)은 yt_zone_person에 적습니다.
             # 헤드압착은 목숨과 연결되어 쿨다운이 5초이고(12/10 사용자 결정 50 → 5), 위험이 이어지면 같은 컨테이너에도 다시 알람합니다
             # (YTHeadCrushDetector.alarm_once_per_object).
-            YT_HEAD_CRUSH_EVENT: {"enabled": True, "cooldown_sec": 5, "api_event_type": 11,
+            YT_HEAD_CRUSH_EVENT: {"cooldown_sec": 5, "api_event_type": 11,
                                   "blur_face": True, "blur_plate": True},
-            YT_ZONE_PERSON_EVENT: {"enabled": True, "cooldown_sec": 30, "api_event_type": 10,
+            YT_ZONE_PERSON_EVENT: {"cooldown_sec": 30, "api_event_type": 10,
                                    "blur_face": True, "blur_plate": True},
             # 해측 추락 방지(관제 14 SEASIDE_DETECT). 판정 기준값은 SEASIDE_DEFAULT_CONFIG이고 바꿀 값만 여기에 적습니다.
             # groups: 같은 크레인 카메라 묶음 {"묶음 이름": ["ip", ...]}(마법사가 정함). 카메라별 끝선·위험 구역·색과
             # 제외 구역은 cameras.json 카메라의 event_config.seaside_person에 마법사가 적습니다.
             # person_model: 사람 검출 모델 "HANJIN_V2"(hanjin_cctv_v2, 옆·비스듬한 시점) 또는 "TOPDOWN"(topdown PERSON).
             # 쿨다운 600초(12/07 사용자 결정, 묶음 쿨다운 group_cooldown_sec도 600초).
-            SEASIDE_PERSON_EVENT: {"enabled": True, "cooldown_sec": 600, "api_event_type": 14,
+            SEASIDE_PERSON_EVENT: {"cooldown_sec": 600, "api_event_type": 14,
                                    "blur_face": True, "blur_plate": False, "groups": {}, "person_model": "HANJIN_V2"},
             # 안전모 미착용(hai에서 옮김). 관제 이벤트 번호 16 PPE_DETECT(11/30 관제 준비됨, 안전모만 보냄. 그 전에는 None = 단말에만 저장).
             # 사람 머리 쪽(위 40%)에 미착용 머리가 겹친 상태가 min_streak_sec 넘게 이어진 구간을 window_sec 안에서
@@ -344,7 +428,7 @@ def load_system_config():
             # color_on_source: 색을 추론 프레임(640) 대신 수신 원본(1920)에서 봅니다(사람이 작은 화면용, 조끼도 같은 키).
             # shortcut: 색 범위·비율은 맨머리 표본 없이 정한 처음 값, 첫 운영 로그의 helmet_color_ratio 분포로 다시 정함
             # 12/03 기본값을 2호기 시험 설정으로(판정 시간 1초/2초, 색 판정 높이 0.075, 원본에서 색 보기).
-            NO_HELMET_EVENT: {"enabled": True, "cooldown_sec": 30, "api_event_type": 16, "blur_face": True,
+            NO_HELMET_EVENT: {"cooldown_sec": 30, "api_event_type": 16, "blur_face": True,
                               "blur_plate": True, "min_streak_sec": 1.0, "trigger_total_sec": 2.0, "max_gap_sec": 1.5,
                               "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55,
                               "helmet_color_min_height_ratio": 0.075, "helmet_color_min_ratio": 0.25,
@@ -361,7 +445,7 @@ def load_system_config():
             # 12/07 주황을 [2, 16, 110, 60] → [2, 22, 80, 60]으로 넓힘(사용자 요청): 관제 사진 판독(11/30~12/04)에서 조끼 입은
             # 136명 중 몸통 색으로 입었다고 본 사람 40 → 49, 진짜 안 입은 22명은 넓혀도 0(H 0부터·V 50까지 넓히면 1~2명이 입음으로 바뀜).
             # 12/03 기본값을 2호기 시험 설정으로(판정 시간 1초/2초, 몸통 색 판정 높이 0.055, 원본에서 색 보기). 착용 기억 60초는 그대로.
-            NO_VEST_EVENT: {"enabled": True, "cooldown_sec": 30, "api_event_type": None, "blur_face": True,
+            NO_VEST_EVENT: {"cooldown_sec": 30, "api_event_type": None, "blur_face": True,
                             "blur_plate": True, "min_streak_sec": 1.0, "trigger_total_sec": 2.0, "max_gap_sec": 1.5,
                             "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55,
                             "vest_min_ioa": 0.5, "vest_infer_interval_sec": 0.5,
@@ -381,7 +465,7 @@ def load_system_config():
             # groups: 같은 크레인 차선을 보는 카메라 묶음 {"묶음 이름": [카메라 키, ...]}(마법사가 정함, 콘 NG 묶음과 따로).
             # 묶음 안 한 대라도 출발을 보면 그 잠김 동안 이벤트 한 건. 세션당 한 번이라 cooldown 0.
             # side 모델은 콘 NG와 같은 엔진(ConeObserver)을 쓰고, 한 카메라에 콘 NG도 켜져 있으면 콘 NG 검출을 같이 씁니다.
-            EARLY_DEPART_EVENT: {"enabled": True, "cooldown_sec": 0, "api_event_type": 17, "blur_face": True,
+            EARLY_DEPART_EVENT: {"cooldown_sec": 0, "api_event_type": 17, "blur_face": True,
                                  "blur_plate": False, "groups": {}, "logic": {},
                                  "source_max_width": 1280, "source_max_fps": 10.0}
         },
@@ -513,6 +597,8 @@ def load_system_config():
         if os.path.exists(CONFIG_COMMON_FILE):
             with open(CONFIG_COMMON_FILE, 'r', encoding='utf-8') as f:
                 loaded_config = json.load(f)
+        for path in OBSOLETE_CONFIG_KEYS:
+            config_pop(loaded_config, path)
         merged_config = deep_merge_dict(default_config, loaded_config)
         # 점수 기준은 모델마다 파일에 적힌 클래스만 씁니다(기본값의 클래스를 다시 채우지 않아, 지운 클래스는 버림).
         for key, table in (loaded_config.get("model_confidences") or {}).items():
@@ -523,9 +609,15 @@ def load_system_config():
         return default_config
 
     # 기본값을 합친 설정을 파일에 저장합니다(파일이 없으면 새로 만들고, 새 항목도 파일에 보이게).
+    # 내부 값(INTERNAL_CONFIG_KEYS)은 기본값과 같으면 빼고 씁니다(10과 10.0처럼 형이 다르면 다른 값). 돌려주는 설정(SYS_CFG)에는 다 있습니다.
     try:
+        file_config = copy.deepcopy(merged_config)
+        for path in INTERNAL_CONFIG_KEYS:
+            if (json.dumps(config_get(merged_config, path), sort_keys=True)
+                    == json.dumps(config_get(default_config, path), sort_keys=True)):
+                config_pop(file_config, path)
         with open(CONFIG_COMMON_FILE, 'w', encoding='utf-8') as f:
-            json.dump(merged_config, f, indent=4, ensure_ascii=False)
+            json.dump(file_config, f, indent=4, ensure_ascii=False)
     except Exception as e:
         print(f"[Warning] 설정 파일 쓰기 실패: {e}")
     return merged_config
