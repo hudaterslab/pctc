@@ -435,7 +435,9 @@ def load_system_config():
                               "helmet_color_min_height_ratio": 0.075, "helmet_color_min_ratio": 0.25,
                               "helmet_color_hsv": [[0, 180, 0, 60, 170], [20, 35, 90, 255, 120],
                                                    [0, 20, 140, 255, 120], [95, 130, 90, 255, 70]],
-                              "color_on_source": True, "min_box_hw_ratio": 1.4, "groups": {}, "group_cooldown_sec": 30.0},
+                              "color_on_source": True, "min_box_hw_ratio": 1.4, "groups": {}, "group_cooldown_sec": 30.0,
+                              # 12/14 side 7클래스 대피소 안·샤시에 다리 가린 사람은 그 프레임 판정 안 함(ppe_side_skip, 0·빈 띠면 끔)
+                              "shelter_min_ioa": 0.8, "chassis_foot_band": [0.0, 1.0]},
             # 안전조끼 미착용(11/29): 안전모와 같은 시간 규칙. 사람 몸(위 10~80%) 안에 조끼 상자가 조끼 면적의 vest_min_ioa 넘게
             # 들어가면 입은 것. 조끼 모델은 vest_infer_interval_sec마다만 돌림(NPU 아낌). 관제 번호 없음 = 단말에만 저장
             # (관제 PPE_DETECT 16은 안전모와 같이 쓰도록 준비됐지만 조끼는 보내지 않음, 11/30 사용자 결정).
@@ -455,7 +457,8 @@ def load_system_config():
                             # 12/07 밤 범위: 4호기 녹화 20·21시 몸통 판독(주황 조끼 30·노랑 조끼 34·검은·회색 우비 23)에서 입은 사람
                             # 26 → 41, 안 입은 사람 0 → 0. 2호기 관제 사진 밤(입음 121·안 입음 11)에서 42 → 105, 안 입음 0 → 1
                             "vest_color_hsv_night": [[25, 60, 50, 60], [0, 18, 80, 40]], "night_hours": [17.5, 7.5],
-                            "worn_confirm_sec": 1.0, "worn_memory_sec": 60.0, "groups": {}, "group_cooldown_sec": 30.0},
+                            "worn_confirm_sec": 1.0, "worn_memory_sec": 60.0, "groups": {}, "group_cooldown_sec": 30.0,
+                            "shelter_min_ioa": 0.8, "chassis_foot_band": [0.0, 1.0]},   # 12/14 안전모와 같음
             # PPE 묶음(12/02): groups {"묶음 이름": [카메라 키, ...]}(콘 카메라 + PPE 카메라, 안전모·조끼 같은 묶음을 적음).
             # 묶음 안 한 대가 안전모(또는 조끼) 이벤트를 내면 group_cooldown_sec 동안 묶음의 다른 카메라는 같은 이벤트를 안 냄
             # (같은 사람이 여러 화면에 잡혀 2~3건으로 나가지 않게, 같은 사람인지는 따지지 않음).
@@ -5779,6 +5782,8 @@ EARLY_DEPART_DEFAULTS = dict(
 EARLY_DEPART_RECORDERS = {}      # 카메라 키 -> (VideoRecorder, cam_id): 묶음 사진(save_group_companions)이 씁니다
 
 SIDE_YT_HEADER_CLASS = 4         # side.dxnn YT_HEADER
+SIDE_SHELTER_CLASS = 5           # side 7클래스 shelter(대피소, 12/14)
+SIDE_CHASSIS_CLASS = 6           # side 7클래스 chassis(샤시, 12/14)
 
 
 class EarlyDepartGate:
@@ -10231,12 +10236,37 @@ def ppe_vehicle_boxes(hanjin_vehicles, cone_obs, fid, frame_shape, max_age_frame
     운전석 13장 중 한진 차량 0.3은 5장, YT_HEADER(콘 NG 기준 0.25)를 더하면 8장을 뺐고 판정이 필요한 사람 169명은 0명이 빠졌다.
     shortcut: 콘 NG가 쉬는 동안 초당 3번만 보므로 max_age_frames(10장, 약 1초) 안 검출을 씀, 프레임 수가 아닌 시각으로 바꿀 일이 생기면 고침"""
     rows = [[float(v) for v in b[:5]] for b in (hanjin_vehicles if hanjin_vehicles is not None else [])]
-    if cone_obs and frame_shape is not None and 0 <= fid - cone_obs.get("fid", -10 ** 9) <= max_age_frames:
-        iw, ih = cone_obs["wh"]
-        sx, sy = frame_shape[1] / float(iw), frame_shape[0] / float(ih)
-        rows += [[float(o["xyxy"][0]) * sx, float(o["xyxy"][1]) * sy, float(o["xyxy"][2]) * sx, float(o["xyxy"][3]) * sy,
-                  float(o["conf"])] for o in (cone_obs.get("others") or []) if int(o["cls"]) == SIDE_YT_HEADER_CLASS]
-    return rows
+    return rows + ppe_side_boxes(cone_obs, SIDE_YT_HEADER_CLASS, fid, frame_shape, max_age_frames)
+
+
+def ppe_side_boxes(cone_obs, cls, fid, frame_shape, max_age_frames=10):
+    """같은 카메라 콘 NG side 관측(cone_obs)의 cls 상자를 추론 화면 [x1, y1, x2, y2, 점수]로. 관측이 없거나
+    max_age_frames보다 오래됐으면 [](거르지 않음, 12/14 ppe_vehicle_boxes에서 뗌)."""
+    if not (cone_obs and frame_shape is not None and 0 <= fid - cone_obs.get("fid", -10 ** 9) <= max_age_frames):
+        return []
+    iw, ih = cone_obs["wh"]
+    sx, sy = frame_shape[1] / float(iw), frame_shape[0] / float(ih)
+    return [[float(o["xyxy"][0]) * sx, float(o["xyxy"][1]) * sy, float(o["xyxy"][2]) * sx, float(o["xyxy"][3]) * sy,
+             float(o["conf"])] for o in (cone_obs.get("others") or []) if int(o["cls"]) == cls]
+
+
+def ppe_side_skip(box, shelters, chassis, shelter_min_ioa, chassis_foot_band):
+    """side 7클래스로 이 프레임만 안전모·조끼 판정을 뺄 사람이면 _log_stats 키("shelter_skip"·"chassis_skip"), 아니면 None(12/14).
+    대피소: 사람 상자의 shelter_min_ioa 이상이 대피소 상자 안(대피소 안 사람, 사용자 결정, 0이면 끔).
+    샤시: 가운데 x가 샤시 폭 안이고 아래 끝이 샤시 위 끝에서 [a, b]×샤시 높이 띠 안(chassis_foot_band, 비우면 끔).
+    샤시 뒤·옆에 선 사람은 다리가 가려 상자가 샤시 안에서 끝나 판정을 못 믿음. shortcut: 띠 [0, 1]은 처음 값, 현장 로그로 다시 정함"""
+    px1, py1, px2, py2 = box
+    area = max(1.0, (px2 - px1) * (py2 - py1))
+    if shelter_min_ioa > 0 and any(
+            max(0.0, min(px2, sx2) - max(px1, sx1)) * max(0.0, min(py2, sy2) - max(py1, sy1)) / area >= shelter_min_ioa
+            for sx1, sy1, sx2, sy2, *_ in shelters):
+        return "shelter_skip"
+    if chassis_foot_band:
+        a, b = chassis_foot_band
+        if any(cx1 <= (px1 + px2) / 2 <= cx2 and cy1 + a * (cy2 - cy1) <= py2 <= cy1 + b * (cy2 - cy1)
+               for cx1, cy1, cx2, cy2, *_ in chassis):
+            return "chassis_skip"
+    return None
 
 
 def person_pass_model(events):
@@ -10406,10 +10436,14 @@ class NoHelmetDetector(TopdownDetector):
     NO_HELMET_ID = HELMET_CLASS_NAMES.index("no_helmet")
 
     def _ppe_inputs(self, cam, ctx):
-        """안전모·조끼 공통 입력: topdown 자리의 한진 사람 추적, 차량 상자(운전석 안 사람 빼기), 색 판정용 원본."""
+        """안전모·조끼 공통 입력: topdown 자리의 한진 사람 추적, 차량 상자(운전석 안 사람 빼기), side 대피소·샤시 상자
+        (그 프레임 판정 빼기, 12/14), 색 판정용 원본."""
+        cone_obs = getattr(cam.handlers.get(CONE_NG_EVENT), "last_obs", None)
+        shape = ctx.fr.shape if ctx.fr is not None else None
         return {**super().frame_inputs(cam, ctx),
-                'vehicle_boxes': ppe_vehicle_boxes(cam.last_vehicle_res, getattr(cam.handlers.get(CONE_NG_EVENT), "last_obs", None),
-                                                   ctx.fid, ctx.fr.shape if ctx.fr is not None else None),
+                'vehicle_boxes': ppe_vehicle_boxes(cam.last_vehicle_res, cone_obs, ctx.fid, shape),
+                'shelter_boxes': ppe_side_boxes(cone_obs, SIDE_SHELTER_CLASS, ctx.fid, shape),
+                'chassis_boxes': ppe_side_boxes(cone_obs, SIDE_CHASSIS_CLASS, ctx.fid, shape),
                 'source_frame': cam.logic_source_frame}
 
     def frame_inputs(self, cam, ctx):
@@ -10441,6 +10475,12 @@ class NoHelmetDetector(TopdownDetector):
         # 사람 상자 높이/폭이 이보다 작으면 판정 안 함: 창문 너머 상반신(1.0~1.3)·다리만 잡힌 상자(중앙 1.1)를 뺌.
         # 허리 숙인 작업자도 빠짐(12/01 2호기 조끼 입은 사람 68명 중 9명이 1.4 미만). 0이면 끔
         self.min_box_hw_ratio = float(config.get("min_box_hw_ratio", 0.0))
+        # side 7클래스 대피소·샤시 가림(12/14, ppe_side_skip): 그 프레임만 판정 안 함(걸어 나오면 다시 봄), side 관측이 없으면 거르지 않음
+        self.shelter_min_ioa = float(config.get("shelter_min_ioa", 0.8))
+        self.chassis_foot_band = [float(v) for v in (config.get("chassis_foot_band", [0.0, 1.0]) or [])]
+        if self.shelter_min_ioa > 0 or self.chassis_foot_band:
+            logger.info(f"[{self.STATS_TAG}] side 대피소·샤시 거르기: 대피소 겹침 {self.shelter_min_ioa:g} 이상, "
+                        f"샤시 발 띠 {self.chassis_foot_band or '끔'}")
         self.red_helmet_tids = set()
         self.in_vehicle_tids = set()   # 차량 안에서 본 사람 추적 번호(차량 검출이 깜빡여도 계속 뺌)
         self._stats = None
@@ -10614,6 +10654,8 @@ class NoHelmetDetector(TopdownDetector):
         w_img = frame.shape[1] if frame is not None else None
         vehicles = kwargs.get('vehicle_boxes')
         vehicles = [[float(v) for v in b[:4]] for b in (vehicles if vehicles is not None else [])]
+        shelters, chassis = kwargs.get('shelter_boxes') or [], kwargs.get('chassis_boxes') or []
+        side_skips = {"shelter_skip": 0, "chassis_skip": 0}
 
         found = []
         for p in persons:
@@ -10631,10 +10673,14 @@ class NoHelmetDetector(TopdownDetector):
                     or py2 - py1 < self.min_box_hw_ratio * (px2 - px1)
                     or not self._in_roi(((px1 + px2) / 2, py2))):
                 continue
+            skip = ppe_side_skip((px1, py1, px2, py2), shelters, chassis, self.shelter_min_ioa, self.chassis_foot_band)
+            if skip is not None:
+                side_skips[skip] += 1
+                continue
             hit = self._match(p_tid, (px1, py1, px2, py2))
             if hit is not None:
                 found.append(hit)
-        self._log_stats(now, kwargs.get('camera_key', '-'), self._counts(persons, found))
+        self._log_stats(now, kwargs.get('camera_key', '-'), {**self._counts(persons, found), **side_skips})
 
         for nh in found:
             session = next((s for s in self.sessions if s['last_tid'] == nh['tid']
