@@ -170,8 +170,9 @@ TOPDOWN_PRIVACY_CLASS = {TOPDOWN_CLASS_NAMES.index(name): main_id for name, main
     ("PERSON", ID_G_PERSON), ("VEHICLE", ID_G_CAR))}
 
 
-# side.dxnn(콘 카메라 화면) 클래스. 콘 NG 컨테이너(0·1), NG 사진 사람(3)을 씁니다.
-SIDE_CLASS_NAMES = ("container", "tank", "spreader", "person", "YT_HEADER")
+# side.dxnn(콘 카메라 화면) 클래스. 콘 NG 컨테이너(0·1), NG 사진 사람(3)을 씁니다. 12/14 7클래스 모델(side_full7)은
+# 5 shelter·6 chassis를 더했고 4 YT_HEADER는 운전석 부분만입니다(트레일러는 chassis). 5클래스 모델도 그대로 돕니다.
+SIDE_CLASS_NAMES = ("container", "tank", "spreader", "person", "YT_HEADER", "shelter", "chassis")
 
 # container_ocr_detector.dxnn(컨테이너 번호 OCR의 글자 영역) 클래스. 0 BIC 컨테이너 번호, 1 TYPE 크기·형식 코드
 CONTAINER_OCR_DET_CLASS_NAMES = ("BIC", "TYPE")
@@ -511,7 +512,8 @@ def load_system_config():
             # 12/07 4호기 미탐 감시 판독: 맨머리 0.3이면 후드 25명 중 21명을 맨머리로 보고, 우산 3명 중 2명·안전모 보인 8명은 안 봄
             "PPE_CROP": {"helmet": 0.2, "head": 0.3, "vest": 0.2},
             "VEST": {"vest": 0.2},   # 12/03 2호기 시험 설정(전 0.4)
-            "SIDE": {"container": 0.25, "tank": 0.25, "spreader": 0.25, "person": 0.5, "YT_HEADER": 0.25},
+            "SIDE": {"container": 0.25, "tank": 0.25, "spreader": 0.25, "person": 0.5, "YT_HEADER": 0.25,
+                     "shelter": 0.4, "chassis": 0.4},
             "CONE": {"cone": 0.01},
             "CONTAINER_OCR_DET": {"BIC": 0.25, "TYPE": 0.25}
         },
@@ -5097,8 +5099,8 @@ def _cone_crop_canvas(image, roi):
 
 
 class ConeObserver:
-    """콘 카메라 화면 검출(side.dxnn: 0 container, 1 tank, 2 spreader, 3 person, 4 YT_HEADER)과 모서리 크롭의
-    콘 검출(cone.dxnn: 0 콘). 판정에는 컨테이너·탱크만, NG 사진 얼굴 가리기에는 사람만 쓰고, 5클래스 모두 화면에 그립니다.
+    """콘 카메라 화면 검출(side.dxnn: 0 container, 1 tank, 2 spreader, 3 person, 4 YT_HEADER, 7클래스면 5 shelter, 6 chassis)과
+    모서리 크롭의 콘 검출(cone.dxnn: 0 콘). 판정에는 컨테이너·탱크만, NG 사진 얼굴 가리기에는 사람만 쓰고, 모든 클래스를 화면에 그립니다.
 
     두 모델 모두 NPU(YoLoDeepX) raw 출력이어야 합니다. 콘은 0.05 아래 점수까지 판정에 쓰므로
     장치에서 0.25 미만을 버리는 PPU 출력은 쓸 수 없습니다.
@@ -5123,6 +5125,15 @@ class ConeObserver:
         apply_class_confidences(self.det_container, "SIDE")
         apply_class_confidences(self.det_cone, "CONE")
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(2, cone_pool), thread_name_prefix="cone-npu")
+        side_count = self.det_container.raw_yolo_num_classes()
+        if side_count not in (None, 5, len(SIDE_CLASS_NAMES)):
+            logger.warning(f"[CONE_NG] side 모델 클래스 수({side_count})가 5나 {len(SIDE_CLASS_NAMES)}가 아니라 클래스 번호가 맞지 않습니다.")
+        elif side_count == len(SIDE_CLASS_NAMES):
+            table = {str(k).lower() for k in (SYS_CFG["model_confidences"].get("SIDE") or {})}
+            miss = [n for n in SIDE_CLASS_NAMES[5:] if n not in table]
+            if miss:
+                logger.warning(f"[CONE_NG] {side_count}클래스 side인데 model_confidences.SIDE에 {', '.join(miss)}가 없어 그 클래스를 "
+                               f"버립니다(안전모·조끼 샤시·대피소 거르기가 안 됨).")
         cone_name = os.path.basename(str(self.det_cone.engine_path))
         cone_count = self.det_cone.raw_yolo_num_classes()
         self.cone_class = self.CONE_CLASS if cone_count == 1 else None
@@ -5174,7 +5185,7 @@ class ConeObserver:
         """image(원본 BGR)에서 컨테이너 박스와 그 아래 모서리의 콘을 찾습니다.
         반환 (containers, cones, others): containers는 면적 큰 순 [{'xyxy', 'conf', 'cls'}](0 컨테이너, 1 탱크),
         cones는 [{'xyxy', 'conf', 'object_index'}] (object_index = containers 안 위치),
-        others는 컨테이너·탱크 밖 클래스(2 스프레더, 3 사람, 4 YT_HEADER) [{'xyxy', 'conf', 'cls'}](화면 표시용).
+        others는 컨테이너·탱크 밖 클래스(2 스프레더, 3 사람, 4 YT_HEADER, 5 대피소, 6 샤시) [{'xyxy', 'conf', 'cls'}].
         with_cones=False면 모서리 크롭 추론을 건너뜁니다(콘을 판정에 쓰지 않는 단계)."""
         h, w = image.shape[:2]
         dets = self.det_container.infer(image)  # 점수 기준 model_confidences.SIDE
@@ -5219,7 +5230,8 @@ def get_cone_observer():
 
 
 # 콘 카메라 화면에 그리는 side.dxnn 나머지 클래스: 번호 -> (표시 이름, BGR 색)
-SIDE_OTHER_DRAW = {2: ("SPREADER", (255, 128, 0)), 3: ("PERSON", (203, 102, 255)), 4: ("YT_HEADER", (255, 255, 0))}
+SIDE_OTHER_DRAW = {2: ("SPREADER", (255, 128, 0)), 3: ("PERSON", (203, 102, 255)), 4: ("YT_HEADER", (255, 255, 0)),
+                   5: ("SHELTER", (0, 200, 255)), 6: ("CHASSIS", (180, 120, 60))}
 
 CONE_GROUP_RECORDERS = {}   # 콘 카메라 키 -> (VideoRecorder, cam_id): 묶음 4분할 영상이 카메라별 녹화를 씁니다
 
