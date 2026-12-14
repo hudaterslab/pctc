@@ -10434,6 +10434,16 @@ class NoHelmetDetector(TopdownDetector):
     NO_HELMET_ID = HELMET_CLASS_NAMES.index("no_helmet")
     CHASSIS_MIN_IOA = 0.0   # 안전모는 샤시로 거르지 않음(12/14 사용자 결정, 조끼만 0.5)
 
+    # 안전모·조끼는 카메라 ROI(관제가 내려주는 roiSettings, cameras.json roi_poly_norm)를 쓰지 않고 화면 전체에서 판정합니다
+    # (12/14 사용자 "ppe 이벤트 roi는 서버 설정 무시"). 콘 NG·트럭출발 등 다른 이벤트는 그대로 ROI를 씁니다.
+    @property
+    def roi_poly(self):
+        return np.empty((0, 2), dtype=np.int32)
+
+    @roi_poly.setter
+    def roi_poly(self, value):
+        pass   # 처음 만들 때와 관제 ROI가 바뀔 때(_inject_roi_to_handlers) 넣는 값을 버림
+
     def _ppe_inputs(self, cam, ctx):
         """안전모·조끼 공통 입력: topdown 자리의 한진 사람 추적, 차량 상자(운전석 안 사람 빼기), side 대피소·샤시 상자
         (그 프레임 판정 빼기, 12/14), 색 판정용 원본."""
