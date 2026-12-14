@@ -436,8 +436,8 @@ def load_system_config():
                               "helmet_color_hsv": [[0, 180, 0, 60, 170], [20, 35, 90, 255, 120],
                                                    [0, 20, 140, 255, 120], [95, 130, 90, 255, 70]],
                               "color_on_source": True, "min_box_hw_ratio": 1.4, "groups": {}, "group_cooldown_sec": 30.0,
-                              # 12/14 side 7클래스 대피소 안·샤시에 다리 가린 사람은 그 프레임 판정 안 함(ppe_side_skip, 0·빈 띠면 끔)
-                              "shelter_min_ioa": 0.8, "chassis_foot_band": [0.0, 1.0]},
+                              # 12/14 side 7클래스: 사람 상자의 0.8 이상이 대피소 안이면 그 프레임 판정 안 함(ppe_side_skip, 0이면 끔)
+                              "shelter_min_ioa": 0.8},
             # 안전조끼 미착용(11/29): 안전모와 같은 시간 규칙. 사람 몸(위 10~80%) 안에 조끼 상자가 조끼 면적의 vest_min_ioa 넘게
             # 들어가면 입은 것. 조끼 모델은 vest_infer_interval_sec마다만 돌림(NPU 아낌). 관제 번호 없음 = 단말에만 저장
             # (관제 PPE_DETECT 16은 안전모와 같이 쓰도록 준비됐지만 조끼는 보내지 않음, 11/30 사용자 결정).
@@ -458,7 +458,8 @@ def load_system_config():
                             # 26 → 41, 안 입은 사람 0 → 0. 2호기 관제 사진 밤(입음 121·안 입음 11)에서 42 → 105, 안 입음 0 → 1
                             "vest_color_hsv_night": [[25, 60, 50, 60], [0, 18, 80, 40]], "night_hours": [17.5, 7.5],
                             "worn_confirm_sec": 1.0, "worn_memory_sec": 60.0, "groups": {}, "group_cooldown_sec": 30.0,
-                            "shelter_min_ioa": 0.8, "chassis_foot_band": [0.0, 1.0]},   # 12/14 안전모와 같음
+                            # 12/14 대피소는 안전모와 같고, 사람 상자의 0.5 이상이 샤시와 겹쳐도 그 프레임 판정 안 함(조끼만)
+                            "shelter_min_ioa": 0.8, "chassis_min_ioa": 0.5},
             # PPE 묶음(12/02): groups {"묶음 이름": [카메라 키, ...]}(콘 카메라 + PPE 카메라, 안전모·조끼 같은 묶음을 적음).
             # 묶음 안 한 대가 안전모(또는 조끼) 이벤트를 내면 group_cooldown_sec 동안 묶음의 다른 카메라는 같은 이벤트를 안 냄
             # (같은 사람이 여러 화면에 잡혀 2~3건으로 나가지 않게, 같은 사람인지는 따지지 않음).
@@ -10250,23 +10251,20 @@ def ppe_side_boxes(cone_obs, cls, fid, frame_shape, max_age_frames=10):
              float(o["conf"])] for o in (cone_obs.get("others") or []) if int(o["cls"]) == cls]
 
 
-def ppe_side_skip(box, shelters, chassis, shelter_min_ioa, chassis_foot_band):
+def ppe_side_skip(box, shelters, chassis, shelter_min_ioa, chassis_min_ioa):
     """side 7클래스로 이 프레임만 안전모·조끼 판정을 뺄 사람이면 _log_stats 키("shelter_skip"·"chassis_skip"), 아니면 None(12/14).
-    대피소: 사람 상자의 shelter_min_ioa 이상이 대피소 상자 안(대피소 안 사람, 사용자 결정, 0이면 끔).
-    샤시: 가운데 x가 샤시 폭 안이고 아래 끝이 샤시 위 끝에서 [a, b]×샤시 높이 띠 안(chassis_foot_band, 비우면 끔).
-    샤시 뒤·옆에 선 사람은 다리가 가려 상자가 샤시 안에서 끝나 판정을 못 믿음. shortcut: 띠 [0, 1]은 처음 값, 현장 로그로 다시 정함"""
+    사람 상자 넓이 대비 겹침(IoA)이 대피소 상자와 shelter_min_ioa 이상이면 대피소 안 사람, 샤시 상자와 chassis_min_ioa 이상이면
+    샤시에 가린 사람(둘 다 사용자 결정, 0이면 끔). 둘 다 걸리면 대피소로 셈."""
     px1, py1, px2, py2 = box
     area = max(1.0, (px2 - px1) * (py2 - py1))
-    if shelter_min_ioa > 0 and any(
-            max(0.0, min(px2, sx2) - max(px1, sx1)) * max(0.0, min(py2, sy2) - max(py1, sy1)) / area >= shelter_min_ioa
-            for sx1, sy1, sx2, sy2, *_ in shelters):
+
+    def covered(boxes, min_ioa):
+        return min_ioa > 0 and any(
+            max(0.0, min(px2, x2) - max(px1, x1)) * max(0.0, min(py2, y2) - max(py1, y1)) / area >= min_ioa
+            for x1, y1, x2, y2, *_ in boxes)
+    if covered(shelters, shelter_min_ioa):
         return "shelter_skip"
-    if chassis_foot_band:
-        a, b = chassis_foot_band
-        if any(cx1 <= (px1 + px2) / 2 <= cx2 and cy1 + a * (cy2 - cy1) <= py2 <= cy1 + b * (cy2 - cy1)
-               for cx1, cy1, cx2, cy2, *_ in chassis):
-            return "chassis_skip"
-    return None
+    return "chassis_skip" if covered(chassis, chassis_min_ioa) else None
 
 
 def person_pass_model(events):
@@ -10434,6 +10432,7 @@ class NoHelmetDetector(TopdownDetector):
     stream_max_width = 1920
     PERSON_ID = TOPDOWN_CLASS_NAMES.index("PERSON")
     NO_HELMET_ID = HELMET_CLASS_NAMES.index("no_helmet")
+    CHASSIS_MIN_IOA = 0.0   # 안전모는 샤시로 거르지 않음(12/14 사용자 결정, 조끼만 0.5)
 
     def _ppe_inputs(self, cam, ctx):
         """안전모·조끼 공통 입력: topdown 자리의 한진 사람 추적, 차량 상자(운전석 안 사람 빼기), side 대피소·샤시 상자
@@ -10477,10 +10476,10 @@ class NoHelmetDetector(TopdownDetector):
         self.min_box_hw_ratio = float(config.get("min_box_hw_ratio", 0.0))
         # side 7클래스 대피소·샤시 가림(12/14, ppe_side_skip): 그 프레임만 판정 안 함(걸어 나오면 다시 봄), side 관측이 없으면 거르지 않음
         self.shelter_min_ioa = float(config.get("shelter_min_ioa", 0.8))
-        self.chassis_foot_band = [float(v) for v in (config.get("chassis_foot_band", [0.0, 1.0]) or [])]
-        if self.shelter_min_ioa > 0 or self.chassis_foot_band:
+        self.chassis_min_ioa = float(config.get("chassis_min_ioa", self.CHASSIS_MIN_IOA))
+        if self.shelter_min_ioa > 0 or self.chassis_min_ioa > 0:
             logger.info(f"[{self.STATS_TAG}] side 대피소·샤시 거르기: 대피소 겹침 {self.shelter_min_ioa:g} 이상, "
-                        f"샤시 발 띠 {self.chassis_foot_band or '끔'}")
+                        f"샤시 겹침 {f'{self.chassis_min_ioa:g} 이상' if self.chassis_min_ioa > 0 else '끔'}")
         self.red_helmet_tids = set()
         self.in_vehicle_tids = set()   # 차량 안에서 본 사람 추적 번호(차량 검출이 깜빡여도 계속 뺌)
         self._stats = None
@@ -10673,7 +10672,7 @@ class NoHelmetDetector(TopdownDetector):
                     or py2 - py1 < self.min_box_hw_ratio * (px2 - px1)
                     or not self._in_roi(((px1 + px2) / 2, py2))):
                 continue
-            skip = ppe_side_skip((px1, py1, px2, py2), shelters, chassis, self.shelter_min_ioa, self.chassis_foot_band)
+            skip = ppe_side_skip((px1, py1, px2, py2), shelters, chassis, self.shelter_min_ioa, self.chassis_min_ioa)
             if skip is not None:
                 side_skips[skip] += 1
                 continue
@@ -10741,6 +10740,7 @@ class NoVestDetector(NoHelmetDetector):
     event_name = NO_VEST_EVENT
     STATS_TAG, REASON = "VEST", "no_vest_duration_exceeded"
     VEST_ID = VEST_CLASS_NAMES.index("vest")
+    CHASSIS_MIN_IOA = 0.5   # 사람 상자의 0.5 이상이 샤시와 겹치면 몸통이 가려 조끼를 못 믿음(12/14 사용자 결정, 샤시 앞 사람도 빠짐)
 
     def frame_inputs(self, cam, ctx):
         # 조끼 모델 검출(추적 안 함)과 그 크롭 자리. 안전모 머리 추적은 하지 않습니다(안전모 판정기 몫).
