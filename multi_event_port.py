@@ -437,7 +437,8 @@ def load_system_config():
                                                    [0, 20, 140, 255, 120], [95, 130, 90, 255, 70]],
                               "color_on_source": True, "min_box_hw_ratio": 1.4, "groups": {}, "group_cooldown_sec": 30.0,
                               # 12/14 side 7클래스: 사람 상자의 0.8 이상이 대피소 안이면 그 프레임 판정 안 함(ppe_side_skip, 0이면 끔)
-                              "shelter_min_ioa": 0.8},
+                              # 12/15 최근 shelter_hold_sec(갠트리 이동 때 비움)·chassis_hold_sec 안에 본 상자도 씀(0이면 지금 관측만)
+                              "shelter_min_ioa": 0.8, "shelter_hold_sec": 60.0, "chassis_hold_sec": 10.0},
             # 안전조끼 미착용(11/29): 안전모와 같은 시간 규칙. 사람 몸(위 10~80%) 안에 조끼 상자가 조끼 면적의 vest_min_ioa 넘게
             # 들어가면 입은 것. 조끼 모델은 vest_infer_interval_sec마다만 돌림(NPU 아낌). 관제 번호 없음 = 단말에만 저장
             # (관제 PPE_DETECT 16은 안전모와 같이 쓰도록 준비됐지만 조끼는 보내지 않음, 11/30 사용자 결정).
@@ -459,7 +460,7 @@ def load_system_config():
                             "vest_color_hsv_night": [[25, 60, 50, 60], [0, 18, 80, 40]], "night_hours": [17.5, 7.5],
                             "worn_confirm_sec": 1.0, "worn_memory_sec": 60.0, "groups": {}, "group_cooldown_sec": 30.0,
                             # 12/14 대피소는 안전모와 같고, 사람 상자의 0.5 이상이 샤시와 겹쳐도 그 프레임 판정 안 함(조끼만)
-                            "shelter_min_ioa": 0.8, "chassis_min_ioa": 0.5},
+                            "shelter_min_ioa": 0.8, "chassis_min_ioa": 0.5, "shelter_hold_sec": 60.0, "chassis_hold_sec": 10.0},
             # PPE 묶음(12/02): groups {"묶음 이름": [카메라 키, ...]}(콘 카메라 + PPE 카메라, 안전모·조끼 같은 묶음을 적음).
             # 묶음 안 한 대가 안전모(또는 조끼) 이벤트를 내면 group_cooldown_sec 동안 묶음의 다른 카메라는 같은 이벤트를 안 냄
             # (같은 사람이 여러 화면에 잡혀 2~3건으로 나가지 않게, 같은 사람인지는 따지지 않음).
@@ -10447,13 +10448,38 @@ class NoHelmetDetector(TopdownDetector):
     def _ppe_inputs(self, cam, ctx):
         """안전모·조끼 공통 입력: topdown 자리의 한진 사람 추적, 차량 상자(운전석 안 사람 빼기), side 대피소·샤시 상자
         (그 프레임 판정 빼기, 12/14), 색 판정용 원본."""
-        cone_obs = getattr(cam.handlers.get(CONE_NG_EVENT), "last_obs", None)
+        cone = cam.handlers.get(CONE_NG_EVENT)
+        cone_obs = getattr(cone, "last_obs", None)
         shape = ctx.fr.shape if ctx.fr is not None else None
+        # 카메라 시각: 콘 NG와 같은 기준(SourceFrameDetector.frame_inputs), 없으면 PC monotonic
+        meta = cam.current_frame_meta or {}
+        camera_time_of = getattr(cam.reader, 'camera_time_of', None)
+        t = (camera_time_of(meta.get("pts")) if callable(camera_time_of) and meta.get("pts") is not None
+             else meta.get("recv_monotonic"))
+        # 콘 NG가 갠트리 이동으로 쉬는 동안(overlay None, CONE_NG process)은 대피소 붙잡기를 비움
+        shelters, chassis = self._side_hold(cone_obs, ctx.fid, shape, time.monotonic() if t is None else float(t),
+                                            cone is not None and cone.overlay is None)
         return {**super().frame_inputs(cam, ctx),
                 'vehicle_boxes': ppe_vehicle_boxes(cam.last_vehicle_res, cone_obs, ctx.fid, shape),
-                'shelter_boxes': ppe_side_boxes(cone_obs, SIDE_SHELTER_CLASS, ctx.fid, shape),
-                'chassis_boxes': ppe_side_boxes(cone_obs, SIDE_CHASSIS_CLASS, ctx.fid, shape),
+                'shelter_boxes': shelters,
+                'chassis_boxes': chassis,
                 'source_frame': cam.logic_source_frame}
+
+    def _side_hold(self, cone_obs, fid, shape, t, gantry_moving):
+        """side 대피소·샤시 상자(추론 화면): 지금 관측(10프레임 안) + 최근 shelter_hold_sec·chassis_hold_sec(카메라 시각) 안에
+        본 관측의 상자(12/15). 관측마다 상자가 들락날락해 걸러지지 않던 오탐. 대피소는 갠트리가 움직이면 비움(카메라가 크레인과
+        같이 움직여 부스 자리가 바뀜), 샤시는 시각만 봄. 판독 114건 시뮬레이션(오탐점검_20261215 replay_remote.py)과 같은 규칙."""
+        shelters = ppe_side_boxes(cone_obs, SIDE_SHELTER_CLASS, fid, shape)
+        chassis = ppe_side_boxes(cone_obs, SIDE_CHASSIS_CLASS, fid, shape)
+        if cone_obs is not None and cone_obs.get("fid") != self._side_fid:   # 새 관측만 한 번 담음(image는 담지 않음)
+            self._side_fid = cone_obs.get("fid")
+            self._held_sh.append((t, shelters))
+            self._held_ch.append((t, chassis))
+        if gantry_moving:
+            self._held_sh = []
+        self._held_sh = [(ts, b) for ts, b in self._held_sh if 0 <= t - ts <= self.shelter_hold_sec]
+        self._held_ch = [(ts, b) for ts, b in self._held_ch if 0 <= t - ts <= self.chassis_hold_sec]
+        return (shelters + [x for _, b in self._held_sh for x in b], chassis + [x for _, b in self._held_ch for x in b])
 
     def frame_inputs(self, cam, ctx):
         # 안전모 모델 머리 추적(trk_helmet)은 프레임마다 한 번 갱신합니다.
@@ -10487,9 +10513,14 @@ class NoHelmetDetector(TopdownDetector):
         # side 7클래스 대피소·샤시 가림(12/14, ppe_side_skip): 그 프레임만 판정 안 함(걸어 나오면 다시 봄), side 관측이 없으면 거르지 않음
         self.shelter_min_ioa = float(config.get("shelter_min_ioa", 0.8))
         self.chassis_min_ioa = float(config.get("chassis_min_ioa", self.CHASSIS_MIN_IOA))
+        # 12/15 붙잡기(_side_hold, 0이면 지금 관측만): 최근 이 초 안에 본 대피소·샤시 상자도 씀
+        self.shelter_hold_sec = float(config.get("shelter_hold_sec", 60.0))
+        self.chassis_hold_sec = float(config.get("chassis_hold_sec", 10.0))
+        self._side_fid, self._held_sh, self._held_ch = None, [], []   # 마지막으로 담은 관측 fid, [(시각, 상자들)]
         if self.shelter_min_ioa > 0 or self.chassis_min_ioa > 0:
-            logger.info(f"[{self.STATS_TAG}] side 대피소·샤시 거르기: 대피소 겹침 {self.shelter_min_ioa:g} 이상, "
-                        f"샤시 겹침 {f'{self.chassis_min_ioa:g} 이상' if self.chassis_min_ioa > 0 else '끔'}")
+            logger.info(f"[{self.STATS_TAG}] side 대피소·샤시 거르기: 대피소 겹침 {self.shelter_min_ioa:g} 이상"
+                        f"({self.shelter_hold_sec:g}초 붙잡기, 갠트리 이동 때 비움), 샤시 겹침 "
+                        f"{f'{self.chassis_min_ioa:g} 이상({self.chassis_hold_sec:g}초 붙잡기)' if self.chassis_min_ioa > 0 else '끔'}")
         self.red_helmet_tids = set()
         self.in_vehicle_tids = set()   # 차량 안에서 본 사람 추적 번호(차량 검출이 깜빡여도 계속 뺌)
         self._stats = None
