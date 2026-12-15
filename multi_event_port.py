@@ -6480,6 +6480,8 @@ YT_DEFAULT_CONFIG = {
     # (vision_release_on_empty) 착지 뒤 스프레더가 안 보이는(UNKNOWN, vision_lost_sec 지난 뒤) 채 이만큼 이어져도 해제. 0이면 안 봄.
     # 기본 0(끔): 12/15 재생에서 한 번도 안 돌아 검증 안 됨. 카메라별로 켤 때 예: 3.0
     "vision_release_gone_sec": 0.0,
+    # 영상 방식: 차량진입이 없는 차선 위 빈 스프레더(HIGH·EMPTY_HOVER·EMPTY_DOWN, 양하작업 없음)는 단계 규칙으로 구역을 켜지 않음(12/15 사용자 A안, 4호기 탑 15:33:08·16:58:34)
+    "vision_empty_no_entry_off": True,
     # 운전자 하차 칸을 양옆에서 이만큼 열씩 덜어냄(12/10 사용자 "주황색 구역 폭을 2칸 줄여줘" → 1, 헤드 자체 열보다 좁아지지는 않음)
     "grid_driver_trim_cols": 1,
     # 운전자 하차 칸 크기 [열, 행](12/10 20시 사용자 "운전자 위험구역은 5*5로"): 헤드 가운데가 있는 칸을 가운데로 한 고정 크기 칸.
@@ -8141,6 +8143,10 @@ class YTGridZones:
         if plc_cargo is not False and ent and not (self.entry.get(lane) or {}).get("on"):
             # PLC 상태 흐름: 그 차선에 차량진입(YT)이 없으면 작업·하차 구역 안 켬(12/13 밤 사용자 판독: 226 12/12 13:17:29 YT 없는 곳 오알람)
             hds_on = False
+        if plc_cargo is False and ent and cfg.get("vision_empty_no_entry_off") and lane is not None and self.flow is None \
+                and not (self.entry.get(lane) or {}).get("on") and vs.get("grab") is not True and state in ("HIGH", "EMPTY_HOVER", "EMPTY_DOWN"):
+            # 영상 방식: 그 차선에 차량진입 없이 빈 스프레더만 떠 있으면 단계 규칙(다가옴)으로 켠 구역을 끔(12/15 사용자 A안, 246 70초 넘게 떠 있음)
+            head_on = hds_on = False
         drop["open"], drop["hds_open"] = head_on, hds_on
         if not head_on and drop.get("vision_hit") is not None:
             # 헤드압착은 화면에 켠 구간(HEAD CRUSH)에서만 셈: 상태 머신의 셈(HIT_COUNT)을 단계에 맞춤(12/10 발견한 어긋남)
