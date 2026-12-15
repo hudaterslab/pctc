@@ -398,7 +398,10 @@ def load_system_config():
                 "ocr_container_margin": 0.05,
                 # 묶음(groups) 4분할 영상: YT가 출발하면 그 순간 앞 REC_PRE_SEC·뒤 REC_POST_SEC를 묶인 카메라마다 녹화해
                 # 2x2 한 영상으로 합칩니다(관제로 보내지 않고 단말에만 저장). 카메라가 1대인 그룹은 만들지 않습니다.
-                "group_video": True
+                "group_video": True,
+                # 카메라 ROI(관제 roiSettings, cameras.json roi_poly_norm)로 차선 밖 컨테이너를 뺄지. 12/15 사용자 "언더 이벤트들은
+                # roi 이용을 하지않는다"로 기본 끔(화면 전체, max_containers·min_w_frac만). 배경 컨테이너가 들어오면 단말 설정에서 켬
+                "use_camera_roi": False
             },
             # YT 헤드압착(관제 11)과 양하 중 위험구역 사람 진입(관제 10 QC_APRON_HDS). topdown 모델을 씁니다.
             # 판단 기준값(정지 5초, 이탈 5초 등)은 YT_DEFAULT_CONFIG이고, 바꿀 값만 yt_head_crush에 적습니다(두 이벤트가 같이 씀).
@@ -438,7 +441,9 @@ def load_system_config():
                               "color_on_source": True, "min_box_hw_ratio": 1.4, "groups": {}, "group_cooldown_sec": 30.0,
                               # 12/14 side 7클래스: 사람 상자의 0.8 이상이 대피소 안이면 그 프레임 판정 안 함(ppe_side_skip, 0이면 끔)
                               # 12/15 최근 shelter_hold_sec(갠트리 이동 때 비움)·chassis_hold_sec 안에 본 상자도 씀(0이면 지금 관측만)
-                              "shelter_min_ioa": 0.8, "shelter_hold_sec": 60.0, "chassis_hold_sec": 10.0},
+                              "shelter_min_ioa": 0.8, "shelter_hold_sec": 60.0, "chassis_hold_sec": 10.0,
+                              # 12/15 사람 상자 높이가 화면 높이의 0.125(640x360에서 45px)보다 작으면 판정 안 함(0이면 끔)
+                              "min_person_h_ratio": 0.125},
             # 안전조끼 미착용(11/29): 안전모와 같은 시간 규칙. 사람 몸(위 10~80%) 안에 조끼 상자가 조끼 면적의 vest_min_ioa 넘게
             # 들어가면 입은 것. 조끼 모델은 vest_infer_interval_sec마다만 돌림(NPU 아낌). 관제 번호 없음 = 단말에만 저장
             # (관제 PPE_DETECT 16은 안전모와 같이 쓰도록 준비됐지만 조끼는 보내지 않음, 11/30 사용자 결정).
@@ -460,7 +465,8 @@ def load_system_config():
                             "vest_color_hsv_night": [[25, 60, 50, 60], [0, 18, 80, 40]], "night_hours": [17.5, 7.5],
                             "worn_confirm_sec": 1.0, "worn_memory_sec": 60.0, "groups": {}, "group_cooldown_sec": 30.0,
                             # 12/14 대피소는 안전모와 같고, 사람 상자의 0.5 이상이 샤시와 겹쳐도 그 프레임 판정 안 함(조끼만)
-                            "shelter_min_ioa": 0.8, "chassis_min_ioa": 0.5, "shelter_hold_sec": 60.0, "chassis_hold_sec": 10.0},
+                            "shelter_min_ioa": 0.8, "chassis_min_ioa": 0.5, "shelter_hold_sec": 60.0, "chassis_hold_sec": 10.0,
+                            "min_person_h_ratio": 0.125},
             # PPE 묶음(12/02): groups {"묶음 이름": [카메라 키, ...]}(콘 카메라 + PPE 카메라, 안전모·조끼 같은 묶음을 적음).
             # 묶음 안 한 대가 안전모(또는 조끼) 이벤트를 내면 group_cooldown_sec 동안 묶음의 다른 카메라는 같은 이벤트를 안 냄
             # (같은 사람이 여러 화면에 잡혀 2~3건으로 나가지 않게, 같은 사람인지는 따지지 않음).
@@ -473,7 +479,8 @@ def load_system_config():
             # side 모델은 콘 NG와 같은 엔진(ConeObserver)을 쓰고, 한 카메라에 콘 NG도 켜져 있으면 콘 NG 검출을 같이 씁니다.
             EARLY_DEPART_EVENT: {"cooldown_sec": 0, "api_event_type": 17, "blur_face": True,
                                  "blur_plate": False, "groups": {}, "logic": {},
-                                 "source_max_width": 1280, "source_max_fps": 10.0}
+                                 "source_max_width": 1280, "source_max_fps": 10.0,
+                                 "use_camera_roi": False}   # 콘 NG와 같음(12/15 카메라 ROI 안 씀)
         },
         # NPU 모델. 키는 model_confidences·model_output_formats·model_engine_pool_sizes와 같습니다.
         # - FACE(face): 사진 얼굴 가리기. PLATE(plate): 사진 번호판 가리기(모든 이벤트, 앱 시작 때 항상 올림)
@@ -4631,6 +4638,16 @@ class SourceFrameDetector(BaseEventDetector):
     """원본 프레임(큰 그림에서 콘·컨테이너를 찾음)과 카메라 시각(카메라 여러 대를 같은 시간축으로 묶음)을 받는 판정기(콘 NG·작업중 트럭출발).
     group_class(묶음 판정기)의 이름 있는 묶음에 든 카메라면 이벤트 뒤 나머지 카메라 그 순간 사진을 함께 남깁니다."""
     group_class = None
+
+    # 카메라 ROI는 use_camera_roi가 켜졌을 때만 씁니다(12/15 사용자 "언더 이벤트들은 roi 이용을 하지않는다", 기본 끔).
+    # 넣는 값(처음 만들 때·_inject_roi_to_handlers)은 받아 두어 설정만 켜면 다시 씁니다.
+    @property
+    def roi_poly(self):
+        return self._camera_roi if self.config.get("use_camera_roi", False) else np.empty((0, 2), dtype=np.int32)
+
+    @roi_poly.setter
+    def roi_poly(self, value):
+        self._camera_roi = value
 
     def frame_inputs(self, cam, ctx):
         meta = cam.current_frame_meta or {}
@@ -10510,6 +10527,8 @@ class NoHelmetDetector(TopdownDetector):
         # 사람 상자 높이/폭이 이보다 작으면 판정 안 함: 창문 너머 상반신(1.0~1.3)·다리만 잡힌 상자(중앙 1.1)를 뺌.
         # 허리 숙인 작업자도 빠짐(12/01 2호기 조끼 입은 사람 68명 중 9명이 1.4 미만). 0이면 끔
         self.min_box_hw_ratio = float(config.get("min_box_hw_ratio", 0.0))
+        # 사람 상자 높이가 판정 화면 높이의 이 비율보다 작으면 판정 안 함(12/15 사용자 결정, 640x360에서 45px). 0이면 끔
+        self.min_person_h_ratio = float(config.get("min_person_h_ratio", 0.125))
         # side 7클래스 대피소·샤시 가림(12/14, ppe_side_skip): 그 프레임만 판정 안 함(걸어 나오면 다시 봄), side 관측이 없으면 거르지 않음
         self.shelter_min_ioa = float(config.get("shelter_min_ioa", 0.8))
         self.chassis_min_ioa = float(config.get("chassis_min_ioa", self.CHASSIS_MIN_IOA))
@@ -10691,11 +10710,12 @@ class NoHelmetDetector(TopdownDetector):
         self._src = kwargs.get('source_frame') if self.color_on_source and frame is not None else None
         self._frame_inputs(kwargs)
         ignore_y = frame.shape[0] * self.ignore_top_ratio if frame is not None else 0
+        min_h = frame.shape[0] * self.min_person_h_ratio if frame is not None else 0
         w_img = frame.shape[1] if frame is not None else None
         vehicles = kwargs.get('vehicle_boxes')
         vehicles = [[float(v) for v in b[:4]] for b in (vehicles if vehicles is not None else [])]
         shelters, chassis = kwargs.get('shelter_boxes') or [], kwargs.get('chassis_boxes') or []
-        side_skips = {"shelter_skip": 0, "chassis_skip": 0}
+        side_skips = {"shelter_skip": 0, "chassis_skip": 0, "small_skip": 0}
 
         found = []
         for p in persons:
@@ -10712,6 +10732,9 @@ class NoHelmetDetector(TopdownDetector):
                     or (w_img is not None and (px1 <= EDGE_PX or px2 >= w_img - EDGE_PX))
                     or py2 - py1 < self.min_box_hw_ratio * (px2 - px1)
                     or not self._in_roi(((px1 + px2) / 2, py2))):
+                continue
+            if py2 - py1 < min_h:   # 작은(먼) 사람은 판정 안 함(12/15 사용자 결정, min_person_h_ratio)
+                side_skips["small_skip"] += 1
                 continue
             skip = ppe_side_skip((px1, py1, px2, py2), shelters, chassis, self.shelter_min_ioa, self.chassis_min_ioa)
             if skip is not None:
