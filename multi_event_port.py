@@ -442,8 +442,8 @@ def load_system_config():
                               # 12/14 side 7클래스: 사람 상자의 0.8 이상이 대피소 안이면 그 프레임 판정 안 함(ppe_side_skip, 0이면 끔)
                               # 12/15 최근 shelter_hold_sec(갠트리 이동 때 비움)·chassis_hold_sec 안에 본 상자도 씀(0이면 지금 관측만)
                               "shelter_min_ioa": 0.8, "shelter_hold_sec": 60.0, "chassis_hold_sec": 10.0,
-                              # 12/15 사람 상자 높이가 화면 높이의 0.125(640x360에서 45px)보다 작으면 판정 안 함(0이면 끔)
-                              "min_person_h_ratio": 0.125},
+                              # 12/15 사람 상자 높이가 화면 높이의 0.152(640x360에서 55px, 처음 45px에서 올림)보다 작으면 판정 안 함(0이면 끔)
+                              "min_person_h_ratio": 0.152},
             # 안전조끼 미착용(11/29): 안전모와 같은 시간 규칙. 사람 몸(위 10~80%) 안에 조끼 상자가 조끼 면적의 vest_min_ioa 넘게
             # 들어가면 입은 것. 조끼 모델은 vest_infer_interval_sec마다만 돌림(NPU 아낌). 관제 번호 없음 = 단말에만 저장
             # (관제 PPE_DETECT 16은 안전모와 같이 쓰도록 준비됐지만 조끼는 보내지 않음, 11/30 사용자 결정).
@@ -466,7 +466,7 @@ def load_system_config():
                             "worn_confirm_sec": 1.0, "worn_memory_sec": 60.0, "groups": {}, "group_cooldown_sec": 30.0,
                             # 12/14 대피소는 안전모와 같고, 사람 상자의 0.5 이상이 샤시와 겹쳐도 그 프레임 판정 안 함(조끼만)
                             "shelter_min_ioa": 0.8, "chassis_min_ioa": 0.5, "shelter_hold_sec": 60.0, "chassis_hold_sec": 10.0,
-                            "min_person_h_ratio": 0.125},
+                            "min_person_h_ratio": 0.152, "occluded_head_ratio": 0.35},
             # PPE 묶음(12/02): groups {"묶음 이름": [카메라 키, ...]}(콘 카메라 + PPE 카메라, 안전모·조끼 같은 묶음을 적음).
             # 묶음 안 한 대가 안전모(또는 조끼) 이벤트를 내면 group_cooldown_sec 동안 묶음의 다른 카메라는 같은 이벤트를 안 냄
             # (같은 사람이 여러 화면에 잡혀 2~3건으로 나가지 않게, 같은 사람인지는 따지지 않음).
@@ -10575,8 +10575,8 @@ class NoHelmetDetector(TopdownDetector):
         # 사람 상자 높이/폭이 이보다 작으면 판정 안 함: 창문 너머 상반신(1.0~1.3)·다리만 잡힌 상자(중앙 1.1)를 뺌.
         # 허리 숙인 작업자도 빠짐(12/01 2호기 조끼 입은 사람 68명 중 9명이 1.4 미만). 0이면 끔
         self.min_box_hw_ratio = float(config.get("min_box_hw_ratio", 0.0))
-        # 사람 상자 높이가 판정 화면 높이의 이 비율보다 작으면 판정 안 함(12/15 사용자 결정, 640x360에서 45px). 0이면 끔
-        self.min_person_h_ratio = float(config.get("min_person_h_ratio", 0.125))
+        # 사람 상자 높이가 판정 화면 높이의 이 비율보다 작으면 판정 안 함(12/15 사용자 결정, 640x360에서 55px). 0이면 끔
+        self.min_person_h_ratio = float(config.get("min_person_h_ratio", 0.152))
         # side 7클래스 대피소·샤시 가림(12/14, ppe_side_skip): 그 프레임만 판정 안 함(걸어 나오면 다시 봄), side 관측이 없으면 거르지 않음
         self.shelter_min_ioa = float(config.get("shelter_min_ioa", 0.8))
         self.chassis_min_ioa = float(config.get("chassis_min_ioa", self.CHASSIS_MIN_IOA))
@@ -10866,6 +10866,7 @@ class NoVestDetector(NoHelmetDetector):
     def __init__(self, config, roi_poly=None, roi_lines=None):
         super().__init__(config, roi_poly, roi_lines)
         self.vest_min_ioa = float(config.get("vest_min_ioa", 0.5))
+        self.occluded_head_ratio = float(config.get("occluded_head_ratio", 0.35))   # 머리·어깨만 보인 사람 빼기(12/15, 0이면 끔)
         self.color_min_h = float(config.get("vest_color_min_height_ratio", 0.0))
         self.color_min_ratio = float(config.get("vest_color_min_ratio", 0.15))
         self.color_hsv = [[float(v) for v in r] for r in config.get("vest_color_hsv", [])]
@@ -10925,7 +10926,7 @@ class NoVestDetector(NoHelmetDetector):
         self._vests = [[float(v) for v in b[:5]] for b in (boxes if boxes is not None else []) if int(b[5]) == self.VEST_ID]
         self._windows = [[float(v) for v in w] for w in (kwargs.get('vest_windows') or [])]
         self._vest_fresh = bool(kwargs.get('vest_fresh', True))
-        self._camera_key, self._cross_skips = kwargs.get('camera_key'), 0
+        self._camera_key, self._cross_skips, self._occluded_skips = kwargs.get('camera_key'), 0, 0
         # 안전모 모델이 이번 프레임에 찾은 머리(안전모·맨머리 모두). 이 카메라에 안전모 이벤트가 없으면 None(머리 확인 안 함).
         heads = kwargs.get('head_boxes')
         self._head_boxes = None if heads is None else [[float(v) for v in b[:4]] for b in heads]
@@ -10996,9 +10997,16 @@ class NoVestDetector(NoHelmetDetector):
             return None
         if vconf > 0:
             return self._seen_worn(p_tid)   # 조끼 입음
-        if self._head_boxes is not None and self._head_on_person(self._head_boxes, box)[1] < 0.5:
+        head, head_ioa = self._head_on_person(self._head_boxes, box) if self._head_boxes is not None else (None, 1.0)
+        if head_ioa < 0.5:
             # 안전모 모델이 이 사람 머리를 못 봄: 하반신만 잡힌 상자·머리가 가려진 사람은 판정 안 함
             # (12/04: 샤시 아래 다리만 잡힌 상자가 조끼 미착용으로 나감. 높이/폭이 1.0~2.7이라 min_box_hw_ratio로는 못 거름)
+            return None
+        # 머리 높이가 사람 상자 높이의 occluded_head_ratio 이상이면 머리·어깨만 보이고 몸이 가려진 사람: 그 프레임 판정 안 함
+        # (12/15 3-233 서 있는 트레일러 뒤 사람 오탐, 사용자 결정). 상자가 화면 아래 끝에 닿으면 다리가 잘려 비율이 커지므로 그대로 판정
+        if (head is not None and self.occluded_head_ratio > 0 and head[3] - head[1] >= self.occluded_head_ratio * ph
+                and (self._frame is None or py2 < self._frame.shape[0] - EDGE_PX)):
+            self._occluded_skips += 1
             return None
         if self._remembered_worn(p_tid):
             return None   # 조끼는 못 봤지만 이 번호는 조금 전 입은 것을 봄
@@ -11019,7 +11027,7 @@ class NoVestDetector(NoHelmetDetector):
 
     def _counts(self, persons, found):
         return {"persons": len(persons), "vests": len(self._vests), "crops": len(self._windows), "no_vest": len(found),
-                "cross": self._cross_skips}
+                "cross": self._cross_skips, "occluded_skip": self._occluded_skips}
 
     def _veto(self, session):
         return False
