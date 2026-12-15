@@ -9916,7 +9916,8 @@ class YTZonePersonDetector(_YTDetectorBase):
 
 
 def yt_draw_zones(image, snapshot, shapes, scale=(1.0, 1.0), ui=1.0):
-    """격자(진한 초록 선, 작업 칸 빨강 반투명)와 위험구역(노랑)·운전자 하차 구역(주황)·낙하 예상 구역(자홍)을 반투명으로 칠합니다.
+    """격자(진한 초록 선, 작업 칸 빨강 반투명)와 위험구역(노랑, WORK)·운전자 하차 구역(주황, DRIVER)·차 진행 차로(하늘, LANE)·
+    낙하 예상 구역(자홍)을 반투명으로 칠하고, 구역마다 왼쪽 위 안쪽에 그 색 바탕 검은 글자 이름표를 답니다(12/15 사용자: 노랑 둘이 안 갈림).
     shapes는 YTZonePersonDetector.zone_shapes 결과(없으면 빈 목록). GUI 화면(Camera.draw)과 관제 사진(12/10 사용자)이 같이 씁니다."""
     sx, sy = float(scale[0]), float(scale[1])
 
@@ -9942,26 +9943,36 @@ def yt_draw_zones(image, snapshot, shapes, scale=(1.0, 1.0), ui=1.0):
             cv2.fillPoly(layer, [poly], (40, 40, 235))
             image[:] = cv2.addWeighted(image, 0.6, layer, 0.4, 0)
             cv2.polylines(image, [poly], True, (40, 40, 235), max(1, int(round(2 * ui))))
-    polys = [((0, 140, 255) if where.get("hds_kind") == "driver" else (0, 255, 255),
+    kinds = {"driver": ((0, 140, 255), "DRIVER"), "traffic": ((255, 200, 0), "LANE")}
+    polys = [(*kinds.get("driver" if where.get("hds_kind") == "driver" else where.get("grid"), ((0, 255, 255), "WORK")),
               np.array([pt(x, y) for x, y in zone], np.int32)) for where, zone in shapes]
     drop = snapshot.get("drop")
     if drop and drop.get("open") and drop.get("box") is not None:
         # 낙하 예상 구역(F, 자홍): 창이 열린 동안 반투명으로(12/10 사용자, 테두리 선만으로는 잘 안 보임)
         x1, y1, x2, y2 = drop["box"]
-        polys.append(((255, 0, 255), np.array([pt(x1, y1), pt(x2, y1), pt(x2, y2), pt(x1, y2)], np.int32)))
+        polys.append(((255, 0, 255), None, np.array([pt(x1, y1), pt(x2, y1), pt(x2, y2), pt(x1, y2)], np.int32)))
     if polys:
         layer = image.copy()
-        for color, poly in polys:
+        for color, _, poly in polys:
             cv2.fillPoly(layer, [poly], color)
         image[:] = cv2.addWeighted(image, 0.7, layer, 0.3, 0)
-        for color, poly in polys:
+        for color, _, poly in polys:
             cv2.polylines(image, [poly], True, color, max(1, int(round(2 * ui))))
+        fs, tk, h, w = 0.4 * ui, max(1, int(round(ui))), image.shape[0], image.shape[1]
+        for color, tag, poly in polys:
+            if tag:
+                (tw, tht), base = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, fs, tk)
+                bw, bh = tw + 4 * tk, tht + base + 2 * tk
+                x0 = min(max(0, int(poly[:, 0].min()) + 2 * tk), w - bw)
+                y0 = min(max(0, int(poly[:, 1].min()) + 2 * tk), h - bh)
+                cv2.rectangle(image, (x0, y0), (x0 + bw, y0 + bh), color, -1)
+                cv2.putText(image, tag, (x0 + 2 * tk, y0 + tk + tht), cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 0, 0), tk, cv2.LINE_AA)
     return image
 
 
 def yt_event_overlay(image, snapshot, event_name, trace, ui=1.0):
     """관제 이벤트 사진용 칠하기(12/10 사용자 "드로우에 필요한 것 외에 상자가 너무 많다"): 격자 선과 알람을 낸 구역만.
-    사람 진입은 그 사람이 들어간 구역(decision_trace danger_zone, 하차 구역이면 주황) 하나, 헤드압착은 낙하 예상 구역(자홍)만.
+    사람 진입은 그 사람이 들어간 구역(decision_trace danger_zone, 하차 구역이면 주황, 차 진행 차로면 하늘) 하나, 헤드압착은 낙하 예상 구역(자홍)만.
     다른 YT의 구역·작업 칸 빨강은 단말 화면(yt_draw_zones)에만 그립니다."""
     snap = dict(snapshot or {})
     if snap.get("grid"):
@@ -9971,7 +9982,7 @@ def yt_event_overlay(image, snapshot, event_name, trace, ui=1.0):
         snap.pop("drop", None)
         zone = (trace or {}).get("danger_zone")
         if zone:
-            shapes = [({"hds_kind": "driver"} if trace.get("reason") == "driver_alighting_zone" else {}, zone)]
+            shapes = [({"hds_kind": "driver"} if trace.get("reason") == "driver_alighting_zone" else {"grid": trace.get("grid")}, zone)]
     return yt_draw_zones(image, snap, shapes, ui=ui)
 
 
