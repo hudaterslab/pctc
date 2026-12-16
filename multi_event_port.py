@@ -5149,6 +5149,8 @@ class ConeObserver:
         apply_class_confidences(self.det_cone, "CONE")
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(2, cone_pool), thread_name_prefix="cone-npu")
         side_count = self.det_container.raw_yolo_num_classes()
+        self.has_chassis = side_count == len(SIDE_CLASS_NAMES) and any(
+            str(k).lower() == "chassis" for k in (SYS_CFG["model_confidences"].get("SIDE") or {}))
         if side_count not in (None, 5, len(SIDE_CLASS_NAMES)):
             logger.warning(f"[CONE_NG] side 모델 클래스 수({side_count})가 5나 {len(SIDE_CLASS_NAMES)}가 아니라 클래스 번호가 맞지 않습니다.")
         elif side_count == len(SIDE_CLASS_NAMES):
@@ -5743,7 +5745,7 @@ def report_flat_cone(cams):
 #  - 감시(PLC, EarlyDepartGate): twistLock이 gate_on_sec 넘게 잠겨 있고, hoist_pos가 hoist_min_pos 이상(값이 클수록 낮음,
 #    샤시 높이 근처)이고, trolley_pos가 trolley_range 안(샤시 차선 위)이면 감시합니다. 잠금이 풀리거나 들어 올리거나
 #    트롤리가 차선을 벗어나면 바로 끝냅니다(잠금을 풀고 출발하면 알람 없음, 12/01 사용자). PLC 값이 안 들어오는 것만
-#    gate_off_sec(2초) 이어져야 끝냅니다.
+#    5초(plc_cps.stale_sec) 동안 새 값이 없으면 끝냅니다(gate_off_sec은 그 뒤 더 기다리는 시간, 12/16 사용자: 0).
 #    들어 올림은 두 가지로 봅니다: hoist_pos가 hoist_min_pos보다 위, 또는 이번 잠금에서 차선 위 가장 낮았던 높이보다
 #    lift_off_hoist 넘게 올라옴(컨테이너가 샤시에서 뜸. 뜬 뒤 트럭이 가는 것은 정상 출발, 12/02).
 #    갠트리 이동은 보지 않습니다(12/01 사용자).
@@ -5767,7 +5769,7 @@ EARLY_DEPART_DEFAULTS = dict(
                                  # 떨어질 때까지 hoist 중앙 12, 최대 47)보다 크게 둠
     trolley_range=[2800, 4300],  # 트롤리가 이 안(샤시 차선 위)일 때만 감시. [] 또는 null이면 보지 않음
     gate_on_sec=1.0,             # 잠금이 이만큼 이어져야 감시 시작(잠금 신호 깜빡임 거르기, PLC는 1초 간격)
-    gate_off_sec=2.0,            # PLC 값이 안 들어오는(끊김) 상태가 이만큼 이어져야 감시를 끝냄(한두 번 빠짐에 기준을 잃지 않게).
+    gate_off_sec=0.0,            # PLC가 끊긴 것으로 정해진(새 값이 plc_cps.stale_sec 5초 동안 없음) 뒤 더 기다리는 시간. 2 → 0(12/16 사용자: 합쳐서 5초).
                                  # 잠금 풀림·들어 올림·차선 밖은 정상 상태라 바로 끝냄(풀고 나서 출발하면 알람 없음, 12/01 사용자)
     observe_hz=10.0,             # 감시 중 side 모델 관측 횟수 상한(콘 NG 검출을 같이 쓰는 프레임은 세지 않음)
     container_conf=0.5,          # 기준으로 삼을 컨테이너·탱크 점수
@@ -5795,12 +5797,31 @@ EARLY_DEPART_DEFAULTS = dict(
     line_up_max_frac=0.08,       # ... 이만큼 가면 출발(자리 맞춤 이동 30~90px/1920보다 큼)
     stop_sec=0.5,                # 출발로 정하기 전에 stop_sec 동안 이동이 화면 폭 stop_frac 안으로 멈추면 자리 맞춤
     stop_frac=0.003,
+    # 작업 샤시 확인(PAC-147, side 7클래스일 때만): 앞 차선으로 지나가는 다른 YT를 우리 트럭 출발로 세지 않게, 감시 중 같은 자리에
+    # 서 있던 샤시 상자를 기준으로 두고 그 샤시가 보일 때만 이동을 셈. 상자 끝이 화면 안에 있으면 띠 대신 그 끝의 이동을 씀
+    chassis_conf=0.7,            # 샤시 점수(0.8 → 0.7, 12/16 사용자. 서 있는 작업 샤시 0.87~0.94, 흐리게 지나가는 샤시는 거의 안 잡히거나 0.4~0.75)
+    chassis_min_w_frac=0.1,      # 기준 샤시로 기억할 상자의 최소 가로(화면 폭 비율). 223번 왼쪽 아래 고정물(폭 138px, 점수 0.75~0.8)이 샤시로 잡힘
+    chassis_ref_obs=3,           # 이만큼 이어서 같은 자리(chassis_ref_frac 안)면 기준 샤시
+    chassis_ref_frac=0.02,
+    chassis_step_frac=0.04,      # 0.1초에 화면 폭의 이만큼까지 옮겨 간 상자만 같은 샤시로 이음
+    chassis_gap_max=5.0,         # 가렸다 다시 보일 때 chassis_step_frac의 최대 몇 배까지 옮겨 있어도 이을지
+    chassis_y_frac=0.05,         # 위·아래 끝이 기준에서 화면 높이의 이 비율 안(앞 차선 샤시는 더 크고 높게 보임)
+    chassis_person_frac=0.02,    # 샤시 끝에서 이 안에 사람이 겹치면 그 끝은 안 씀
+    chassis_flow_agree=0.2,      # 샤시가 움직였을 때 띠 흐름이 샤시 이동의 이 비율(또는 화면 폭의 chassis_flow_min) 이상 같은 쪽이거나,
+    chassis_flow_min=0.02,       # 컨테이너가 같은 쪽으로 샤시의 절반 이상 갔어야 셈
+    chassis_still_min=0.4,       # 기준 때 샤시 무늬(세로 윤곽이 있는 블록)가 이 비율 이상 제자리에 남아 있으면 안 움직인 것으로 봄
+                                 # (12/16 2호기 원본 영상: 실제로 떠난 장면 20개 0~0.30, 다른 트럭이 샤시 끝을 가린 장면 0.48)
+    chassis_track_hz=2.0,        # 감시 전에도 샤시를 따라가는 side 관측 횟수(콘 NG가 본 프레임은 그 검출을 그대로 씀)
+    chassis_lost_sec=3.0,        # 기준 샤시가 이만큼 안 보이고 다른 샤시가 서 있으면 그 샤시를 새 기준으로
+    chassis_keep_sec=30.0,       # 감시 전: 기준 샤시가 이만큼 안 보이면 떠난 것으로 보고 버림
+    chassis_edge_px=10,          # 기준·지금 모두 화면 끝에서 이만큼 안이면(계속 잘려 있음) 그 끝은 이동에 안 씀
     max_gap_sec=1.0,             # 유효 관측(헤더·샤시 띠)이 이보다 오래 끊기면 '움직이는 중'을 처음부터 다시 셈(10fps 약 10장)
     stats_sec=10.0,              # 감시 중 카메라마다 이 간격으로 [EARLY_DEPART] stats 한 줄
 )
 
 EARLY_DEPART_RECORDERS = {}      # 카메라 키 -> (VideoRecorder, cam_id): 묶음 사진(save_group_companions)이 씁니다
 
+SIDE_PERSON_CLASS = 3            # side.dxnn person
 SIDE_YT_HEADER_CLASS = 4         # side.dxnn YT_HEADER
 SIDE_SHELTER_CLASS = 5           # side 7클래스 shelter(대피소, 12/14)
 SIDE_CHASSIS_CLASS = 6           # side 7클래스 chassis(샤시, 12/14)
@@ -5898,6 +5919,132 @@ class EarlyDepartGate:
         return on
 
 
+class EarlyDepartChassisTrack:
+    """카메라 한 대의 작업 샤시(같은 자리에 서 있는 샤시). 감시 전부터 따라가서, 감시가 시작되는 순간 다른 차가 앞을 가려도
+    어느 샤시가 우리 것인지 압니다(12/7~12/15 PAC-147 오탐 15건 중 11건이 5초 전부터 봐야 샤시가 잡힘)."""
+
+    TEX_W, TEX_BW, TEX_BH = 640, 32, 20   # 무늬 비교 그림 가로, 블록 크기
+
+    @classmethod
+    def _edges(cls, gray):
+        """세로 윤곽(가로 기울기) 그림, 가로 TEX_W. 샤시 들보의 가로선은 트럭이 움직여도 그대로라 쓰지 않습니다."""
+        h, w = gray.shape[:2]
+        small = cv2.resize(gray, (cls.TEX_W, int(round(h * cls.TEX_W / float(w)))), interpolation=cv2.INTER_AREA)
+        return np.abs(cv2.Sobel(cv2.GaussianBlur(small, (3, 3), 0), cv2.CV_32F, 1, 0))
+
+    @classmethod
+    def _tex_blocks(cls, edges, box, w):
+        k = cls.TEX_W / float(w)
+        x1, y1, x2, y2 = (v * k for v in box)
+        H, W = edges.shape
+        top, bottom = int(y1 + 0.05 * (y2 - y1)), int(y1 + 0.75 * (y2 - y1))
+        return [(x, y) for y in range(max(2, top), min(bottom, H - 2) - cls.TEX_BH, cls.TEX_BH)
+                for x in range(max(2, int(x1) + 2), min(int(x2), W - 2) - cls.TEX_BW, cls.TEX_BW)
+                if edges[y:y + cls.TEX_BH, x:x + cls.TEX_BW].mean() > 12]
+
+    @classmethod
+    def _still_frac(cls, ref, cur, blocks):
+        """ref의 무늬 블록이 cur에서도 제자리(±2px)에 있는 비율. 블록이 적어 모르면 None."""
+        if len(blocks) < 4:
+            return None
+        hit = sum(cv2.matchTemplate(cur[y - 2:y + cls.TEX_BH + 2, x - 2:x + cls.TEX_BW + 2],
+                                    ref[y:y + cls.TEX_BH, x:x + cls.TEX_BW], cv2.TM_CCOEFF_NORMED).max() >= 0.8 for x, y in blocks)
+        return hit / float(len(blocks))
+
+    def __init__(self, logic):
+        self.logic = logic
+        self.run = []                 # 이어서 본 (상자, 윤곽 그림)
+        self.drop()
+        self.chassis, self.shift, self.edge_hidden, self.still, self.state = None, None, False, None, "noref"
+
+    def drop(self):
+        """기준을 버리고 다음에 서 있는 샤시를 다시 잡음."""
+        self.ref = self.last = self.seen_t = self.tex = self.tex_t = None
+
+    def _anchor(self, t, box, edges):
+        self.ref, self.last, self.seen_t = box, box, t
+        self.tex, self.tex_t = (edges, self._tex_blocks(edges, box, self.w)), t
+
+    def _moved(self, box, frac):
+        return any(abs(box[i] - self.ref[i]) > frac * self.w for i in (0, 2))
+
+    def standing(self, t, hold_sec):
+        """기준 샤시가 서 있는 채로 알려져 있는지(가려졌으면 hold_sec 안에 본 것까지)."""
+        return self.ref is not None and t - self.seen_t <= hold_sec and not self._moved(self.last, self.logic["chassis_ref_frac"])
+
+    def begin_watch(self, t):
+        """감시 시작: 이미 움직이던 샤시는 기준으로 쓰지 않음."""
+        if self.ref is not None and not self.standing(t, float(self.logic["chassis_keep_sec"])):
+            self.drop()
+
+    def observe(self, t, wh, others, gray, watching):
+        """관측 하나. 결과: chassis(지금 상자, 가려졌거나 기준이 없으면 None), shift(기준에서 간 px, 끝이 안 보이면 None),
+        edge_hidden(보이는 끝을 사람이 가림), still(제자리에 남은 무늬 비율), state(edge·band·hidden·noref)."""
+        cfg, (w, h) = self.logic, wh
+        self.w = w
+        edges = self._edges(gray)
+        boxes = [o["xyxy"] for o in others if o["cls"] == SIDE_CHASSIS_CLASS and o["conf"] >= cfg["chassis_conf"]]
+        # 서 있는 샤시 찾기: 같은 자리에 chassis_ref_obs번. 화면을 가로질러 지나가는 샤시도 상자는 양 끝이 잘려 그대로이므로 무늬도 서 있어야 함
+        wide = [b for b in boxes if b[2] - b[0] >= float(cfg["chassis_min_w_frac"]) * w]
+        big = max(wide, key=lambda b: (b[2] - b[0]) * (b[3] - b[1])) if wide else None
+        n = int(cfg["chassis_ref_obs"])
+        self.run = (self.run + [(big, edges)])[-n:] if big is not None else []
+        parked = len(self.run) == n and all(abs(b[i] - big[i]) <= cfg["chassis_ref_frac"] * w for b, _ in self.run for i in (0, 2))
+        if parked:
+            still = self._still_frac(self.run[0][1], edges, self._tex_blocks(self.run[0][1], big, w))
+            parked = still is None or still >= 0.6
+        self.chassis, self.shift, self.edge_hidden, self.still = None, None, False, None
+        if self.ref is not None:
+            self.still = self._still_frac(self.tex[0], edges, self.tex[1])
+            # 관측이 뜸할 때(감시 전)도 0.1초마다 chassis_step_frac씩 갈 수 있는 거리까지 같은 샤시로 이음
+            step = cfg["chassis_step_frac"] * w * min(float(cfg["chassis_gap_max"]), max(1.0, (t - self.seen_t) * 10.0))
+            tol_y = cfg["chassis_y_frac"] * h
+            e = float(cfg["chassis_edge_px"])
+            near = lambda b: [abs(b[i] - self.last[i]) <= step for i in (0, 2)]
+            inside = (self.last[0] > e, self.last[2] < w - e)   # 화면 안에 보이던 끝
+            # 두 끝이 다 가깝거나, 화면 안에 보이던 끝 하나가 가까우면 같은 샤시(다른 끝은 가려지거나 화면 밖으로 나가 크게 바뀔 수 있음)
+            same = [b for b in boxes if (all(near(b)) or any(n_ and in_ for n_, in_ in zip(near(b), inside)))
+                    and abs(b[1] - self.ref[1]) <= tol_y and abs(b[3] - self.ref[3]) <= tol_y]
+            if self.still is not None and self.still >= float(cfg["chassis_still_min"]):
+                # 무늬가 제자리: 상자 끝이 어떻게 보이든 트럭은 서 있음(앞을 지나가는 차·사람이 일부만 가린 것)
+                self.chassis, self.shift, self.last, self.seen_t = self.ref, 0.0, self.ref, t
+            elif same:
+                self.last, self.seen_t = min(same, key=lambda b: abs(b[0] - self.last[0]) + abs(b[2] - self.last[2])), t
+                self.chassis = self.last
+                self._measure(others, w)
+        if self.ref is None:
+            if parked:
+                self._anchor(t, big, edges)
+                self.chassis = big
+                self._measure(others, w)
+        elif parked and self._moved(big, cfg["chassis_ref_frac"]) and self.shift != 0.0 and (
+                t - self.seen_t >= float(cfg["chassis_lost_sec"]) or (not watching and self.chassis is not None)):
+            # 자리를 옮겨 섰거나(감시 전), 기준 샤시가 안 보인 지 오래고 다른 샤시가 서 있음: 그 샤시가 작업 샤시
+            self._anchor(t, big, edges)
+            self.chassis, self.shift, self.edge_hidden = big, 0.0, False
+        elif not watching:
+            if t - self.seen_t >= float(cfg["chassis_keep_sec"]) or (
+                    self.shift is not None and abs(self.shift) >= float(cfg["move_frac"]) * w):
+                self.drop()   # 떠남
+                self.chassis = self.shift = None
+            elif parked and not self._moved(big, cfg["chassis_ref_frac"]) and t - self.tex_t >= 5.0:
+                self.tex, self.tex_t = (edges, self._tex_blocks(edges, self.ref, w)), t   # 조명·실린 짐이 바뀐 것 따라가기
+        self.state = "edge" if self.shift is not None else "band" if self.chassis is not None else \
+            "noref" if self.ref is None else "hidden"
+
+    def _measure(self, others, w):
+        """지금 상자가 기준에서 옆으로 간 거리(shift)와 사람이 끝을 가렸는지(edge_hidden)."""
+        cfg, c, r = self.logic, self.chassis, self.ref
+        e, m = float(cfg["chassis_edge_px"]), cfg["chassis_person_frac"] * w
+        # 사람이 가린 끝은 상자가 줄어든 것이라 안 씀(12/09 15:31 223: 걸어가는 작업자를 따라 왼쪽 끝이 530px 감)
+        hid = [any(o["cls"] == SIDE_PERSON_CLASS and o["xyxy"][0] - m <= c[i] <= o["xyxy"][2] + m
+                   and min(o["xyxy"][3], c[3]) > max(o["xyxy"][1], c[1]) for o in others) for i in (0, 2)]
+        cut = (max(c[0], r[0]) <= e, min(c[2], r[2]) >= w - e)   # 기준·지금 모두 화면 끝에서 잘린 끝
+        d = [c[i] - r[i] for i, k, hd in zip((0, 2), cut, hid) if not k and not hd]
+        self.edge_hidden = not d and any(hid)
+        self.shift = (min(d, key=abs) if len(d) < 2 or d[0] * d[1] > 0 else 0.0) if d else None
+
+
 class EarlyDepartCamState:
     """카메라 한 대: 잡은 컨테이너(가장 큰 컨테이너 상자)를 기준으로 두 가지 가로 움직임을 재서 출발을 정합니다.
     - container: 컨테이너 상자 자체가 옆으로 감(샤시에 얹힌 채 트럭이 끌고 감). 크레인(호이스트)이 옮기는 중이거나
@@ -5906,7 +6053,7 @@ class EarlyDepartCamState:
       움직였을 때만 셉니다(띠가 안 보이는 화면에서는 컨테이너만으로 판정).
     - chassis_band: 컨테이너가 내려앉을 자리 바로 아래(샤시 자리) 화면이 옆으로 흘러감(컨테이너는 떠 있고 트럭만 빠짐).
     YT_HEADER는 판정에 쓰지 않고(12/01 사용자), 샤시 띠를 가리는 다른 차를 알아보는 데만 씁니다."""
-    MOVE_KEYS = {"chassis_band": "move_frac", "container": "cont_move_frac"}
+    MOVE_KEYS = {"chassis": "move_frac", "chassis_band": "move_frac", "container": "cont_move_frac"}
 
     def __init__(self, logic):
         self.logic = logic
@@ -5969,8 +6116,9 @@ class EarlyDepartCamState:
                 best = max(best, iw * ih / area)
         return best
 
-    def update(self, t, wh, containers, others, gray, hoist=None, hoist_moving=False, trolley_moving=False):
-        """한 관측(containers·others는 카메라 ROI로 거른 것, hoist·*_moving은 PLC). 반환: 이번에 출발로 정했으면 True."""
+    def update(self, t, wh, containers, others, gray, hoist=None, hoist_moving=False, trolley_moving=False, track=None):
+        """한 관측(containers·others는 카메라 ROI로 거른 것, hoist·*_moving은 PLC). track은 이번 관측까지 본 작업 샤시
+        (EarlyDepartChassisTrack, side 모델이 샤시를 못 찾는 5클래스면 None). 반환: 이번에 출발로 정했으면 True."""
         cfg, (w, h) = self.logic, wh
         if self.departed_t is not None:
             return False
@@ -5994,12 +6142,19 @@ class EarlyDepartCamState:
             self.moving_since = None
             return False
         a, parts, boxes, info = self.anchor, {}, {}, {}
+        has_chassis = track is not None
+        chassis, ch_shift, edge_hidden = (track.chassis, track.shift, track.edge_hidden) if has_chassis else (None, None, False)
+        if has_chassis and track.still is not None:
+            info["chassis_still"] = round(track.still, 2)
+        occluded = has_chassis and track.ref is not None and chassis is None   # 기준 샤시가 가려짐: 지나가는 차만 보임
         # 1) 컨테이너 좌우 이동: 직전에 이은 상자와 가장 많이 겹치는 컨테이너(옆 차선 컨테이너로 바뀌지 않게)
         near = [c for c in containers if c["conf"] >= cfg["container_conf"]
                 and calculate_iou(c["xyxy"], self.cont_last) > 0.3]
         best = max(near, key=lambda c: calculate_iou(c["xyxy"], self.cont_last)) if near else None
         cont, cont_shift = (best["xyxy"] if best else None), None
-        if cont is not None:
+        if occluded:
+            self.cont_ref = None   # 앞 차선 YT의 컨테이너를 잡은 컨테이너로 잇지 않게
+        elif cont is not None:
             self.cont_last = cont
             if hoist_moving or best["conf"] < cfg["cont_move_conf"]:
                 # 크레인이 옮기는 중이거나 상자가 흐림(렌즈 물방울 등, 점수 낮음): 세지 않고 기준을 버립니다.
@@ -6024,7 +6179,8 @@ class EarlyDepartCamState:
             strangers = [b for b in heads if all(calculate_iou(b, ah) <= 0.3 for ah in a["heads"])] + \
                         [c["xyxy"] for c in containers if c["xyxy"] is not cont]
             cur = self._band_at(gray, rect)[0]
-            covered = self._cover(rect, strangers) > cfg["band_cover_max"]
+            covered = self._cover(rect, strangers) > cfg["band_cover_max"] \
+                or (has_chassis and (chassis is None or edge_hidden))
             if self.prev_band is not None and cur.shape == self.prev_band.shape and not covered:
                 flow = cv2.calcOpticalFlowFarneback(self.prev_band, cur, None, 0.5, 3, 15, 3, 5, 1.2, 0)
                 fx = flow[..., 0]
@@ -6037,11 +6193,25 @@ class EarlyDepartCamState:
                 self.band_disp += step / scale
                 info["band_moving_frac"] = round(frac, 2)
             self.prev_band = cur
-            if not covered:
+            if ch_shift is not None:
+                # 샤시 끝이 보임: 샤시 상자가 실제로 간 거리로 잼. 서 있으면 쌓인 흐름(앞을 지나간 사람·차)을 버리고, 움직였으면
+                # 띠 흐름도 같은 쪽이어야 셈(상자만 줄어든 것 거르기)
+                info["band_flow"] = round(self.band_disp, 1)
+                if abs(ch_shift) < float(cfg["move_frac"]) * w:
+                    if abs(ch_shift) < 0.5 * float(cfg["move_frac"]) * w:
+                        self.band_disp = 0.0
+                    parts["chassis"], boxes["chassis"] = ch_shift, chassis
+                elif (self.band_disp * ch_shift > 0 and abs(self.band_disp) >= min(
+                        float(cfg["chassis_flow_agree"]) * abs(ch_shift), float(cfg["chassis_flow_min"]) * w)) \
+                        or (cont_shift is not None and cont_shift * ch_shift > 0 and abs(cont_shift) >= 0.5 * abs(ch_shift)):
+                    parts["chassis"], boxes["chassis"] = ch_shift, chassis
+                else:
+                    info["chassis_alone"] = round(ch_shift, 1)
+            elif not covered:
                 parts["chassis_band"] = self.band_disp
                 boxes["chassis_band"] = rect
         if cont_shift is not None:
-            band = parts.get("chassis_band")
+            band = parts.get("chassis", parts.get("chassis_band"))
             if (band is not None and abs(cont_shift) >= float(cfg["cont_move_frac"]) * w
                     and (band * cont_shift <= 0 or abs(band) < float(cfg["cont_band_agree"]) * abs(cont_shift))):
                 # 트럭이 컨테이너를 끌면 그 아래 샤시도 같이 갑니다. 샤시 띠가 같이 안 움직였으면 컨테이너만 흔들린 것
@@ -6079,6 +6249,8 @@ class EarlyDepartCamState:
             repositions = self.repositions + 1
             self.reset()
             self.repositions = repositions
+            if track is not None:
+                track.drop()
             logger.info(f"[EARLY_DEPART] 자리 맞춤으로 보고 기준을 다시 잡음 by={by} shift={shift:.0f}px "
                         f"(다시 잡은 횟수 {self.repositions})")
         return False
@@ -6104,6 +6276,14 @@ class EarlyDepartGroup(EventGroup):
         self.gate = EarlyDepartGate(self.logic, name)
         self.cams = {}
         self.sent_session = None
+        self.tracks = {}                   # 카메라 키 -> EarlyDepartChassisTrack(감시 전에도 계속)
+
+    def track(self, camera_key, t, wh, others, gray):
+        """작업 샤시 추적에 관측 하나를 넣음. 반환 EarlyDepartChassisTrack."""
+        with self.lock:
+            tr = self.tracks.setdefault(camera_key, EarlyDepartChassisTrack(self.logic))
+            tr.observe(t, wh, others, gray, watching=camera_key in self.cams)
+            return tr
 
     def gate_update(self, plc, now):
         with self.lock:
@@ -6112,7 +6292,7 @@ class EarlyDepartGroup(EventGroup):
                 self.cams.clear()
             return on, self.gate.session
 
-    def update(self, camera_key, session, t, wh, containers, others, gray):
+    def update(self, camera_key, session, t, wh, containers, others, gray, track=None):
         """감시 중 한 카메라 관측(session = 관측 전에 gate_update로 받은 세션). 반환 (이벤트 dict 또는 None, 그 카메라 상태).
         관측(추론)하는 사이 다른 카메라가 감시를 끝냈거나 새 세션이 열렸으면 이 관측은 버립니다."""
         with self.lock:
@@ -6122,9 +6302,11 @@ class EarlyDepartGroup(EventGroup):
             if st is None or st.session != session:
                 st = self.cams[camera_key] = EarlyDepartCamState(self.logic)
                 st.session = session
+                if track is not None:
+                    track.begin_watch(t)
             g = self.gate
             departed = st.update(t, wh, containers, others, gray, hoist=g.hoist,
-                                 hoist_moving=g.moving("hoist", t), trolley_moving=g.moving("trolley", t))
+                                 hoist_moving=g.moving("hoist", t), trolley_moving=g.moving("trolley", t), track=track)
             if not departed or self.sent_session == session:
                 return None, st
             self.sent_session = session
@@ -6195,8 +6377,12 @@ class EarlyDepartDetector(SourceFrameDetector):
         t = kwargs.get("camera_time")
         t = float(t) if t is not None else time.monotonic()
         # 감시 구간 시간(잠금 확인·갠트리)도 카메라 시각으로 잽니다(콘 카메라 수신 시각 = PC monotonic, 묶음 카메라끼리 같은 기준).
-        on, session = self.group.gate_update(plc_cps_now()["plc"], t)
-        if not on:
+        plc = plc_cps_now()["plc"]
+        on, session = self.group.gate_update(plc, t)
+        # PLC 값이 들어오는 동안은 감시 전에도 작업 샤시를 따라감(값이 없으면 감시가 열리지 않으니 관측도 안 함)
+        observer = get_cone_observer() if on or plc is not None else None
+        has_chassis = bool(getattr(observer, "has_chassis", False))
+        if not on and not has_chassis:
             self.overlay = {"state": "OFF", "why": self.group.gate.code, "session": session}
             self._stats = None
             return []
@@ -6218,10 +6404,9 @@ class EarlyDepartDetector(SourceFrameDetector):
                 others = [o for o in others
                           if cv2.pointPolygonTest(roi, ((o["xyxy"][0] + o["xyxy"][2]) / 2 * sx, o["xyxy"][3] * sy), False) >= 0]
         else:
-            hz = float(self.group.logic["observe_hz"])
+            hz = float(self.group.logic["observe_hz" if on else "chassis_track_hz"])
             if hz > 0 and self._last_obs_t is not None and 0 <= t - self._last_obs_t < 1.0 / hz:
                 return []
-            observer = get_cone_observer()
             if observer is None:
                 return []
             roi = self.roi_poly
@@ -6233,7 +6418,12 @@ class EarlyDepartDetector(SourceFrameDetector):
             own_infer = 1
         self._last_obs_t = t
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        event, st = self.group.update(camera_key, session, t, (iw, ih), containers, others, gray)
+        track = self.group.track(camera_key, t, (iw, ih), others, gray) if has_chassis else None
+        if not on:
+            self.overlay = {"state": "OFF", "why": self.group.gate.code, "session": session}
+            self._stats = None
+            return []
+        event, st = self.group.update(camera_key, session, t, (iw, ih), containers, others, gray, track=track)
         self._log_stats(camera_key, t, st, own_infer)
         a = st.anchor or {}
         self.overlay = {"state": st.stage, "why": self.group.gate.code, "session": session, "wh": (iw, ih),
