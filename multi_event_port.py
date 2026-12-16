@@ -5810,20 +5810,9 @@ EARLY_DEPART_DEFAULTS = dict(
     chassis_flow_min=0.02,       # 컨테이너가 같은 쪽으로 샤시의 절반 이상 갔어야 셈
     chassis_still_min=0.4,       # 기준 때 샤시 무늬(세로 윤곽이 있는 블록)가 이 비율 이상 제자리에 남아 있으면 안 움직인 것으로 봄
                                  # (12/16 2호기 원본 영상: 실제로 떠난 장면 20개 0~0.30, 다른 트럭이 샤시 끝을 가린 장면 0.48)
-    # 비전 모드: PLC 값이 gate_off_sec 넘게 안 들어오거나 꺼져 있으면 영상으로 감시 구간을 정함(side 7클래스일 때만). 값이 돌아오면 PLC로.
-    # 스프레더가 컨테이너 윗면에 붙어 있거나, 컨테이너가 샤시 바로 위에 떠 있으면(매달린 것 = 잡힌 것) 감시
-    vision_fallback=True,
-    vision_spreader_conf=0.4,
-    vision_spreader_gap=0.35,    # 스프레더 아래 끝과 컨테이너 윗면 차이가 컨테이너 높이의 이 비율 안이면 붙은 것
     chassis_track_hz=2.0,        # 감시 전에도 샤시를 따라가는 side 관측 횟수(콘 NG가 본 프레임은 그 검출을 그대로 씀)
     chassis_lost_sec=3.0,        # 기준 샤시가 이만큼 안 보이고 다른 샤시가 서 있으면 그 샤시를 새 기준으로
     chassis_keep_sec=30.0,       # 감시 전: 기준 샤시가 이만큼 안 보이면 떠난 것으로 보고 버림
-    vision_gap=[-0.05, 0.25],    # (샤시 윗면 - 컨테이너 바닥) / 컨테이너 높이. 얹혀 있으면 -0.13~-0.23, 0.25는 약 65cm 뜸
-    vision_on_sec=1.0,           # 위 상태가 이만큼 이어져야 감시 시작
-    vision_lift_sec=0.5,         # 컨테이너가 vision_gap 위로 올라가거나 사라진 상태가 이만큼 이어지면 감시 끝
-    vision_land_sec=3.0,         # 내려놓은 뒤 이만큼 더 감시(12/7~12/15 2호기 PLC: 착지 뒤 1~2초면 잠금이 풀림 37건)
-    vision_hidden_sec=5.0,       # 샤시가 가려진 동안은 판단을 미루고 이만큼 기다림
-    vision_idle_hz=3.0,          # 비전 모드에서 감시 전 side 관측 횟수(NPU 아끼기)
     chassis_edge_px=10,          # 기준·지금 모두 화면 끝에서 이만큼 안이면(계속 잘려 있음) 그 끝은 이동에 안 씀
     max_gap_sec=1.0,             # 유효 관측(헤더·샤시 띠)이 이보다 오래 끊기면 '움직이는 중'을 처음부터 다시 셈(10fps 약 10장)
     stats_sec=10.0,              # 감시 중 카메라마다 이 간격으로 [EARLY_DEPART] stats 한 줄
@@ -5831,7 +5820,6 @@ EARLY_DEPART_DEFAULTS = dict(
 
 EARLY_DEPART_RECORDERS = {}      # 카메라 키 -> (VideoRecorder, cam_id): 묶음 사진(save_group_companions)이 씁니다
 
-SIDE_SPREADER_CLASS = 2          # side.dxnn spreader
 SIDE_PERSON_CLASS = 3            # side.dxnn person
 SIDE_YT_HEADER_CLASS = 4         # side.dxnn YT_HEADER
 SIDE_SHELTER_CLASS = 5           # side 7클래스 shelter(대피소, 12/14)
@@ -6055,68 +6043,6 @@ class EarlyDepartChassisTrack:
         self.shift = (min(d, key=abs) if len(d) < 2 or d[0] * d[1] > 0 else 0.0) if d else None
 
 
-class EarlyDepartVisionGate:
-    """PLC를 못 쓸 때 카메라 한 대 영상으로 정하는 감시 구간: 서 있는 작업 샤시(EarlyDepartChassisTrack) 바로 위에 컨테이너가
-    떠 있거나 스프레더가 컨테이너에 붙어 보이면 시작, 컨테이너가 충분히 올라가거나 내려놓고 vision_land_sec이 지나면 끝.
-    샤시가 가려지면 판단을 미룹니다. 트위스트락은 영상으로 알 수 없어 '위험 출발 후보'를 찾는 방식입니다."""
-
-    def __init__(self, logic):
-        self.logic = logic
-        self.on, self.since, self.off_since, self.why = False, None, None, "VISION_WAIT"
-        self.cont = self.cont0 = None   # 지금 컨테이너, 감시 조건이 시작될 때 컨테이너
-
-    def _look(self, t, containers, others, w, track):
-        """HANG(샤시 위에 떠 있음)·SPREADER(붙어 있음)·LAND(얹혀 있고 스프레더 안 보임)·LIFT(위로 올라감·없음)·HIDDEN(가려짐)."""
-        cfg = self.logic
-        if track.ref is None:
-            return "LIFT"
-        if track.state == "hidden":
-            return "HIDDEN"
-        cont = self.cont = EarlyDepartCamState._pick_container(containers, cfg, w)
-        if cont is None or min(track.ref[2], cont[2]) - max(track.ref[0], cont[0]) <= 0.5 * (cont[2] - cont[0]):
-            return "LIFT"
-        height = max(1.0, cont[3] - cont[1])
-        gap = (track.ref[1] - cont[3]) / height
-        lo, hi = cfg["vision_gap"]
-        if gap > hi:
-            return "LIFT"
-        if gap >= lo:
-            return "HANG"
-        for o in others:
-            b = o["xyxy"]
-            if (o["cls"] == SIDE_SPREADER_CLASS and o["conf"] >= cfg["vision_spreader_conf"]
-                    and b[2] - b[0] >= 0.7 * (cont[2] - cont[0])   # 뒤쪽 멀리 있는 스프레더는 작게 보임
-                    and min(b[2], cont[2]) - max(b[0], cont[0]) > 0.7 * (cont[2] - cont[0])
-                    and abs(b[3] - cont[1]) < cfg["vision_spreader_gap"] * height):
-                return "SPREADER"
-        return "LAND"
-
-    def update(self, t, containers, others, w, track):
-        look = self._look(t, containers, others, w, track)
-        self.why = "VISION_" + look
-        if look in ("HANG", "SPREADER"):
-            self.off_since = None
-            if not self.on:
-                if not track.standing(t, float(self.logic["vision_hidden_sec"])):
-                    self.since = None   # 샤시가 움직이는 중(실은 채 지나가거나 들어오는 트럭)이면 시작하지 않음
-                    return False
-                if self.since is not None and any(abs(self.cont[i] - self.cont0[i]) > self.logic["chassis_ref_frac"] * w for i in (0, 2)):
-                    self.since = None   # 컨테이너가 옆으로 가는 중: 이미 떠나거나 들어오는 트럭
-                if self.since is None:
-                    self.since, self.cont0 = t, self.cont
-                self.on = t - self.since >= float(self.logic["vision_on_sec"])
-            return self.on
-        if not self.on:
-            if look != "HIDDEN":
-                self.since = None
-            return False
-        self.off_since = (look, t) if self.off_since is None or self.off_since[0] != look else self.off_since
-        wait = {"LAND": "vision_land_sec", "LIFT": "vision_lift_sec", "HIDDEN": "vision_hidden_sec"}[look]
-        if t - self.off_since[1] >= float(self.logic[wait]):
-            self.on, self.since, self.off_since = False, None, None
-        return self.on
-
-
 class EarlyDepartCamState:
     """카메라 한 대: 잡은 컨테이너(가장 큰 컨테이너 상자)를 기준으로 두 가지 가로 움직임을 재서 출발을 정합니다.
     - container: 컨테이너 상자 자체가 옆으로 감(샤시에 얹힌 채 트럭이 끌고 감). 크레인(호이스트)이 옮기는 중이거나
@@ -6145,7 +6071,7 @@ class EarlyDepartCamState:
         self.repositions = 0
         self.last = None              # 마지막 측정 {'shift', 'by', 'parts', 'box'}
 
-    def _band(self, gray, box, w, h, hoist, land_y=None):
+    def _band(self, gray, box, w, h, hoist):
         """샤시 띠 자리: 컨테이너가 내려앉았을 때의 바닥(지금 바닥 + 남은 내려갈 거리)부터 컨테이너 높이의
         band_height_frac만큼 아래. 남은 거리는 PLC 높이(land_hoist_pos - hoist, cm)를 컨테이너 상자 높이
         (container_height_cm)로 화면 px로 바꿉니다. 떠 있을 때 띠를 바닥 바로 아래로 잡으면 샤시가 아니라 빈 틈을 봅니다."""
@@ -6154,8 +6080,6 @@ class EarlyDepartCamState:
         drop = 0.0
         if hoist is not None and float(cfg["land_hoist_pos"]) > 0:
             drop = max(0.0, float(cfg["land_hoist_pos"]) - hoist) * (y2 - y1) / float(cfg["container_height_cm"])
-        elif land_y is not None:
-            drop = max(0.0, land_y - y2)   # 비전 모드: 떠 있으면 보이는 샤시 윗면부터
         top = y2 + drop
         rect = [int(max(0, x1)), int(max(0, top)), int(min(w, x2)), int(min(h, top + (y2 - y1) * float(cfg["band_height_frac"])))]
         if rect[2] - rect[0] < 32 or rect[3] - rect[1] < 16:
@@ -6190,9 +6114,9 @@ class EarlyDepartCamState:
                 best = max(best, iw * ih / area)
         return best
 
-    def update(self, t, wh, containers, others, gray, hoist=None, hoist_moving=False, trolley_moving=False, track=None, land_y=None):
+    def update(self, t, wh, containers, others, gray, hoist=None, hoist_moving=False, trolley_moving=False, track=None):
         """한 관측(containers·others는 카메라 ROI로 거른 것, hoist·*_moving은 PLC). track은 이번 관측까지 본 작업 샤시
-        (EarlyDepartChassisTrack, side 모델이 샤시를 못 찾는 5클래스면 None), land_y는 비전 모드에서 본 샤시 윗면. 반환: 이번에 출발로 정했으면 True."""
+        (EarlyDepartChassisTrack, side 모델이 샤시를 못 찾는 5클래스면 None). 반환: 이번에 출발로 정했으면 True."""
         cfg, (w, h) = self.logic, wh
         if self.departed_t is not None:
             return False
@@ -6206,7 +6130,7 @@ class EarlyDepartCamState:
             cont = self._pick_container(containers, cfg, w)
             if cont is None:
                 return False
-            self.anchor = {"t": t, "wh": tuple(wh), "cont": cont, "heads": heads, "band": self._band(gray, cont, w, h, hoist, land_y)}
+            self.anchor = {"t": t, "wh": tuple(wh), "cont": cont, "heads": heads, "band": self._band(gray, cont, w, h, hoist)}
             self.prev_band = self.anchor["band"][0] if self.anchor["band"] else None
             self.band_disp = 0.0
             self.cont_last = cont
@@ -6350,8 +6274,6 @@ class EarlyDepartGroup(EventGroup):
         self.gate = EarlyDepartGate(self.logic, name)
         self.cams = {}
         self.sent_session = None
-        self.mode = "plc"                  # 감시 구간을 정하는 방식: plc, 또는 PLC를 못 쓸 때 vision
-        self.vision = {}                   # 비전 모드: 카메라 키 -> EarlyDepartVisionGate
         self.tracks = {}                   # 카메라 키 -> EarlyDepartChassisTrack(감시 전에도 계속)
 
     def track(self, camera_key, t, wh, others, gray):
@@ -6361,46 +6283,18 @@ class EarlyDepartGroup(EventGroup):
             tr.observe(t, wh, others, gray, watching=camera_key in self.cams)
             return tr
 
-    def gate_update(self, plc, now, has_chassis=False):
+    def gate_update(self, plc, now):
         with self.lock:
             on = self.gate.update(plc, now)
-            # 감시 중 끊기면 gate_off_sec 동안은 PLC 감시를 이어 가고(HOLD), 그 뒤에도 값이 없으면 비전으로
-            mode = "vision" if plc is None and not on and self.logic["vision_fallback"] and has_chassis else "plc"
-            if mode != self.mode:
-                logger.warning(f"[EARLY_DEPART] group={self.name} 감시 방식 {self.mode} → {mode}"
-                               f"({'PLC 값 없음' if plc is None else 'PLC 값 들어옴'})")
-                self.mode = mode
-                self.vision.clear()
-                self.cams.clear()
-            if mode == "vision":
-                return False, self.gate.session
             if not on and self.cams:
                 self.cams.clear()
             return on, self.gate.session
 
-    def vision_update(self, camera_key, t, containers, others, w):
-        """비전 모드 감시 구간. 묶음에서 첫 카메라가 켜질 때 새 세션(세션당 이벤트 한 번은 PLC와 같음). 반환 (켬, 세션, 까닭, 샤시 윗면 y)."""
-        with self.lock:
-            if self.mode != "vision":
-                return False, self.gate.session, "PLC", None
-            g = self.vision.setdefault(camera_key, EarlyDepartVisionGate(self.logic))
-            was, others_on = g.on, any(v.on for k, v in self.vision.items() if k != camera_key)
-            tr = self.tracks[camera_key]
-            on = g.update(t, containers, others, w, tr)
-            if on and not was and not others_on:
-                self.gate.session += 1
-                self.gate.on_t = t
-                logger.info(f"[EARLY_DEPART] group={self.name} 비전 감시 시작 session={self.gate.session} cam={camera_key} {g.why}")
-            elif was and not on:
-                self.cams.pop(camera_key, None)
-            return on, self.gate.session, g.why, tr.ref[1] if tr.ref is not None else None
-
-    def update(self, camera_key, session, t, wh, containers, others, gray, track=None, land_y=None):
+    def update(self, camera_key, session, t, wh, containers, others, gray, track=None):
         """감시 중 한 카메라 관측(session = 관측 전에 gate_update로 받은 세션). 반환 (이벤트 dict 또는 None, 그 카메라 상태).
         관측(추론)하는 사이 다른 카메라가 감시를 끝냈거나 새 세션이 열렸으면 이 관측은 버립니다."""
         with self.lock:
-            on = self.vision[camera_key].on if self.mode == "vision" and camera_key in self.vision else self.gate.on
-            if not on or self.gate.session != session:
+            if not self.gate.on or self.gate.session != session:
                 return None, self.cams.get(camera_key) or EarlyDepartCamState(self.logic)
             st = self.cams.get(camera_key)
             if st is None or st.session != session:
@@ -6409,19 +6303,16 @@ class EarlyDepartGroup(EventGroup):
                 if track is not None:
                     track.begin_watch(t)
             g = self.gate
-            vision = self.mode == "vision"   # 끊기기 전 높이는 낡은 값이라 안 씀
-            departed = st.update(t, wh, containers, others, gray, hoist=None if vision else g.hoist,
-                                 hoist_moving=g.moving("hoist", t), trolley_moving=g.moving("trolley", t),
-                                 track=track, land_y=land_y)
+            departed = st.update(t, wh, containers, others, gray, hoist=g.hoist,
+                                 hoist_moving=g.moving("hoist", t), trolley_moving=g.moving("trolley", t), track=track)
             if not departed or self.sent_session == session:
                 return None, st
             self.sent_session = session
-            plc = (self.gate.plc_at_on or {}) if self.mode == "plc" else {}
+            plc = self.gate.plc_at_on or {}
             moving = sorted(k for k, s in self.cams.items() if s.moving_since is not None or s.departed_t is not None)
             event = {"session": session, "t": round(t, 3), "move_start": round(st.moving_since, 3),
                      "by": st.last["by"], "shift_px": round(st.last["shift"], 1),
                      "shift_frac": round(st.last["shift"] / float(wh[0]), 4), "parts": st.last["parts"],
-                     "gate_mode": self.mode,
                      "box": st.last["box"], "repositions": st.repositions, "move_cams": moving,
                      "watch_for_sec": round(t - self.gate.on_t, 1) if self.gate.on_t is not None else None,
                      "plc_at_watch_start": {k: plc.get(k) for k in ("hoist_pos", "trolley_pos", "spreader_landPin",
@@ -6484,10 +6375,11 @@ class EarlyDepartDetector(SourceFrameDetector):
         t = kwargs.get("camera_time")
         t = float(t) if t is not None else time.monotonic()
         # 감시 구간 시간(잠금 확인·갠트리)도 카메라 시각으로 잽니다(콘 카메라 수신 시각 = PC monotonic, 묶음 카메라끼리 같은 기준).
-        observer = get_cone_observer()
+        plc = plc_cps_now()["plc"]
+        on, session = self.group.gate_update(plc, t)
+        # PLC 값이 들어오는 동안은 감시 전에도 작업 샤시를 따라감(값이 없으면 감시가 열리지 않으니 관측도 안 함)
+        observer = get_cone_observer() if on or plc is not None else None
         has_chassis = bool(getattr(observer, "has_chassis", False))
-        on, session = self.group.gate_update(plc_cps_now()["plc"], t, has_chassis)
-        vision = self.group.mode == "vision"
         if not on and not has_chassis:
             self.overlay = {"state": "OFF", "why": self.group.gate.code, "session": session}
             self._stats = None
@@ -6510,9 +6402,7 @@ class EarlyDepartDetector(SourceFrameDetector):
                 others = [o for o in others
                           if cv2.pointPolygonTest(roi, ((o["xyxy"][0] + o["xyxy"][2]) / 2 * sx, o["xyxy"][3] * sy), False) >= 0]
         else:
-            vg = self.group.vision.get(camera_key) if vision else None
-            watching = on or (vg is not None and (vg.on or vg.since is not None))
-            hz = float(self.group.logic["observe_hz" if watching else "vision_idle_hz" if vision else "chassis_track_hz"])
+            hz = float(self.group.logic["observe_hz" if on else "chassis_track_hz"])
             if hz > 0 and self._last_obs_t is not None and 0 <= t - self._last_obs_t < 1.0 / hz:
                 return []
             if observer is None:
@@ -6526,19 +6416,15 @@ class EarlyDepartDetector(SourceFrameDetector):
             own_infer = 1
         self._last_obs_t = t
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        track, land_y, why = None, None, self.group.gate.code
-        if has_chassis:
-            track = self.group.track(camera_key, t, (iw, ih), others, gray)
-        if vision:
-            on, session, why, land_y = self.group.vision_update(camera_key, t, containers, others, iw)
+        track = self.group.track(camera_key, t, (iw, ih), others, gray) if has_chassis else None
         if not on:
-            self.overlay = {"state": "OFF", "why": why, "session": session}
+            self.overlay = {"state": "OFF", "why": self.group.gate.code, "session": session}
             self._stats = None
             return []
-        event, st = self.group.update(camera_key, session, t, (iw, ih), containers, others, gray, track=track, land_y=land_y)
+        event, st = self.group.update(camera_key, session, t, (iw, ih), containers, others, gray, track=track)
         self._log_stats(camera_key, t, st, own_infer)
         a = st.anchor or {}
-        self.overlay = {"state": st.stage, "why": why, "session": session, "wh": (iw, ih),
+        self.overlay = {"state": st.stage, "why": self.group.gate.code, "session": session, "wh": (iw, ih),
                         "anchor_cont": st.cont_ref if st.cont_ref is not None else a.get("cont"),
                         "band": a["band"][1] if a.get("band") else None,
                         "last": st.last, "move_frac": self.group.logic["move_frac"]}
