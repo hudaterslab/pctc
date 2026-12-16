@@ -7677,6 +7677,16 @@ class YTGridZones:
         v = sum(self.votes)
         return (1 if v > 0 else -1) if abs(v) >= 2 else (int(self.cfg.get("lane_dir") or 0) or None)
 
+    def work_dir(self):
+        """하차 구역이 쓸 진행 방향(+1 화면 아래가 앞, -1 위): 작업 차선(양하작업 차선, 없으면 마지막 작업 차선)에 차량진입이 켜져 방향이
+        정해졌으면 그 방향(grid_entry_state, 그 YT가 들어온 화면 끝의 반대쪽이 앞), 아니면 lane_dir()(달린 YT 투표·설정값).
+        투표·설정값만 쓰면 재시작 직후나 차선을 평소와 반대로 쓰는 작업에서 반대쪽 끝 헤드를 기억함(12/10 236 21:34, 12/16 사용자)."""
+        if self.cfg.get("grid_op_from_yt") and self.cfg.get("grid_entry_state"):
+            e = self.entry.get(self.flow[0] if self.flow is not None else self.wl) or {}
+            if e.get("on") and e.get("dir"):
+                return e["dir"]
+        return self.lane_dir()
+
     def _lane_land(self, lane_id=None):
         if isinstance(lane_id, str):
             # PLC 방식 차선 키 = 격자 차선 열 "c0-c1"(영상 지도 차선과 무관, 12/13 밤 사용자): 그 차선을 PLC F 행 높이로 덮는 상자
@@ -8361,7 +8371,7 @@ class YTGridZones:
                 continue   # 작업 칸에 안 걸린 YT(옆 차선에 선 것)
             top, bottom = cb[1] <= hl, cb[3] >= self.H - hl
             if top and bottom:
-                d = self.lane_dir()
+                d = self.work_dir()
                 if d is None:
                     continue
                 top, bottom = d < 0, d > 0
@@ -8573,7 +8583,7 @@ class YTGridZones:
         """운전자 하차 구역 헤드: 작업 열 ±1칸, 착지 자리 앞쪽 끝 근처(뒤로 1.5헤드 ~ 앞으로 2.5헤드)에서 멈춘 채(사라지기 전 0.5초 속도
         20px/초 이하) 마지막으로 잡힌 헤드를 3분 기억(화면 끝에 걸려 선 것 포함, 그 뒤 가려져도). 20px/초 넘게 움직이던 채 앞쪽 화면 끝에서
         사라진 헤드는 화면 밖으로 나간 것이라 안 씀(사용자 12/09), 기억한 자리에서 출발해 나갔으면 기억도 지움(작업 YT가 떠남)."""
-        d, land = self.lane_dir(), (self._lane_land() if self.vision.lanes else None)
+        d, land = self.work_dir(), (self._lane_land() if self.vision.lanes else None)
         if d is None or land is None:
             return
         if self.head_mem is not None and self.head_mem[2] != d:
