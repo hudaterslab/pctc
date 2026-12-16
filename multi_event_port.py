@@ -6689,6 +6689,16 @@ YT_DEFAULT_CONFIG = {
     # 유닛이 32~308초 기억해 위쪽에 하차 구역이 생겨 오탐 6건(10:19~15:33). 10초면 그 6건이 빠지고 실제 헤드 옆 2건은 남음,
     # 대신 위험구역 켬 동안 14%는 하차 구역이 꺼짐(후보 유닛 모두 헤드를 본 지 10초 넘음). 0이면 끔(예전처럼 기억한 헤드 모두)
     "plc_driver_head_sec": 10.0,
+    # 정상 진입한 YT의 헤드가 출구 쪽 화면 끝으로 나가 샤시·컨테이너만 보일 때(12/16 사용자): 위 초 제한이 지나도 차량진입이 꺼질 때까지
+    # 나간 헤드 자리에 하차 칸(grid_driver_cells)을 둠. grid_entry_state를 켠 카메라만
+    "grid_driver_keep_exit": True,
+    # 위 하차 칸 크기 [열, 행](12/16 사용자 "차선 중심으로 4*2"): 작업 차선(작업 칸 열) 가운데, 헤드가 나간 화면 끝에 붙임. 적으면 헤드가
+    # 나간 순간부터 이 크기(기억한 헤드 자리 5×5 대신). 5×5보다 좁아 샤시 앞쪽 옆 작업자는 덜 잡음(216 12/14~16 클립으로 재고 정함).
+    # 비우면 grid_driver_cells 크기로, 기억한 헤드 칸이 없어진 뒤에만
+    "grid_driver_exit_cells": [4, 2],
+    # 하차 칸과 HDS 작업 구역이 겹친 곳은 HDS로만 봄(12/16 사용자): 작업 구역에 다 들어온 사람은 HDS로 기록하고 화면도 겹친 곳은 노랑만.
+    # 경계에 걸친 사람은 하차 칸 안이면 그대로 하차. 거짓이면 예전처럼 하차 먼저
+    "grid_driver_hds_first": True,
     # 격자 구역(작업+옆 위험구역·운전자 하차·차 진행 차로)은 사람 상자 전체가 들어와야 안으로 봄(12/10 사용자 "사람 객체가
     # 다 들어왔을 때", 이어서 "전부 완전 진입"). False면 예전처럼 조금만 겹쳐도 안. 격자가 아닌 구역(PLC·스프레더 방식)은 늘 조금만 겹쳐도 안.
     "grid_person_full_inside": True,
@@ -8123,6 +8133,8 @@ class YTGridZones:
                 end = 1 if s > 0 else 3
                 if ((b[3] >= H - 6) if s > 0 else (b[1] <= 6)) and (b[end] - q0[3][end]) * s >= rh / 2:
                     e[store][k["kind"]] = t
+                    if store == "exit" and k["kind"] == "head":
+                        e["exit_head"] = b
                     logger.info(f"[YT GRID] {self.name} 차선 {k['lane']} {k['kind']} {tid} {where}")
                     if len(e["exit"]) == 2:
                         self._entry_set(k["lane"], False, t, "헤드·뒷부분(샤시·YT 위 컨테이너) 둘 다 출구 쪽 화면 끝으로 나감")
@@ -8541,6 +8553,36 @@ class YTGridZones:
         if heads:
             v["DRV"], v["DRV_SRC"] = self._driver_cells(heads), "unit"
 
+    def keep_exit_head(self):
+        """(grid_driver_keep_exit) HDS 켬 동안: 작업 차선 차량진입의 헤드가 출구로 나갔고 그 YT가 선 적 있으면 나간 쪽 화면 끝에 하차 칸.
+        차량진입이 꺼지거나 다음 YT로 바뀌면 exit가 비어 같이 꺼짐. 다른 하차 칸이 있으면 그대로 두되, grid_driver_exit_cells를 적었으면
+        기억한 헤드 칸(unit·head_seen)을 이 칸으로 바꿈(나갔다 다시 들어와 보이는 헤드는 그대로)."""
+        v = self.view
+        if not (self.cfg.get("grid_driver_keep_exit") and v and v.get("hds_on") and v.get("D")):
+            return
+        size = self.cfg.get("grid_driver_exit_cells") or None
+        if v["DRV"] and not (size and v.get("DRV_SRC") in ("unit", "head_seen")):
+            return
+        lid = self.flow[0] if self.flow is not None else self.wl
+        e = self.entry.get(lid) or {}
+        if not (e.get("on") and e["stood"] and "head" in e["exit"]):
+            return
+        if v["DRV"] and any(k["lane"] == lid and k["kind"] == "head" for k in self.etrk.values()):
+            return   # 지금 그 차선에 헤드가 보임: 기억한 헤드 칸을 안 바꿈
+        # 작업 칸 열 ±1 밖이면 다른 차선(마지막 작업 차선이 낡음)
+        hb = e["exit_head"]
+        cc = self.cols_of(hb)
+        if not cc or cc[1] < v["D"][0] - 1 or cc[0] > v["D"][1] + 1:
+            return
+        if size:
+            nc, nr = min(int(size[0]), self.ncols), min(int(size[1]), self.rows)
+            c0 = min(max(0, (v["D"][0] + v["D"][1] + 1 - nc) // 2), self.ncols - nc)
+            r0 = 0 if e["dir"] < 0 else self.rows - nr
+            v["DRV"] = [(c0, c0 + nc - 1, r0, r0 + nr - 1)]
+        else:
+            v["DRV"] = self._driver_cells([hb])
+        v["DRV_SRC"] = "exit"
+
     def add_edge_drivers(self, units):
         """헤드가 화면 밖에 있는 정차 YT(12/10 사용자 "안 보일 때는 폭 5 길이 3으로 헤드가 화면 밖으로 나간 위치로"): 감시 중이고 헤드를
         본 적 없으며(chassis_only) 샤시 한쪽 끝이 화면 위·아래 끝에서 헤드 길이 안이면, 그 화면 끝에 grid_driver_edge_cells [열, 행] 칸.
@@ -8549,6 +8591,8 @@ class YTGridZones:
         size = self.cfg.get("grid_driver_edge_cells") or None
         if not self.view or not size or self.W is None or not (self.view.get("hds_on") and self.view.get("D")):
             return
+        if self.view.get("DRV_SRC") == "exit":
+            return   # 같은 YT의 나간 헤드 자리 칸이 이미 있음
         work = self._work_box()
         nc, nr = min(int(size[0]), self.ncols), min(int(size[1]), self.rows)
         hl = float(self.cfg.get("head_len_px", 75.0)) * self.sy
@@ -8823,11 +8867,12 @@ class YTGridZones:
             return out
         box = drop.get("box") or v.get("F")
         if v["hds_on"] and v["D"]:
-            out.append(({"uid": None, "cycle": drop.get("carry", 0), "chassis_box": box, "plc": None, "grid": "work"},
-                        self.quad(*v["D"])))
+            work = self.quad(*v["D"])
+            first = bool(self.cfg.get("grid_driver_hds_first"))
+            out.append(({"uid": None, "cycle": drop.get("carry", 0), "chassis_box": box, "plc": None, "grid": "work", "first": first}, work))
             for rng in v["DRV"]:   # 운전자 하차 칸도 HDS 켬 동안만(12/10 21시 사용자, 19:59 "정차하면 바로"를 되돌림)
                 out.append(({"uid": None, "cycle": drop.get("carry", 0), "chassis_box": box, "plc": None, "hds_kind": "driver",
-                             "grid": "driver"}, self.quad(*rng)))
+                             "grid": "driver", "cut": work if first else None}, self.quad(*rng)))
         for tid, rng in v["T"].items():
             q = self.quad(*rng)
             out.append(({"uid": f"T{tid}", "cycle": 0, "chassis_box": [q[0][0], q[0][1], q[2][0], q[2][1]], "plc": None,
@@ -9163,6 +9208,7 @@ class YTDischargeMonitor:
                         self.grid.update_plc(t, drop, heads, frame_size, objects)
                 else:
                     self.grid.use_unit_heads(self.snapshot["units"])
+                self.grid.keep_exit_head()
                 self.grid.add_edge_drivers(self.snapshot["units"])
                 self.snapshot["grid"] = dict(self.grid.view or {}, lines=self._grid_lines())
                 self.snapshot["grid_zones"] = self.grid.zones(drop)
@@ -10065,7 +10111,8 @@ class YTZonePersonDetector(_YTDetectorBase):
                 continue
             # 구역이 겹친 YT가 여럿이면 사람과 가장 가까운 YT로 기록합니다. 위험구역과 운전자 하차 구역에 함께 걸리면 하차 구역입니다
             # (226은 위험구역이 옆 차선까지 넓어 헤드 옆 대부분이 위험구역 안이라, 위험구역을 먼저 보면 하차가 거의 안 남음).
-            unit, zone = min(hits, key=lambda hit: (hit[0].get("hds_kind") != "driver",
+            # grid_driver_hds_first면 작업 구역(first)이 하차보다 먼저
+            unit, zone = min(hits, key=lambda hit: (not hit[0].get("first"), hit[0].get("hds_kind") != "driver",
                                                     math.dist(_yt_center(person.box), _yt_center(hit[0]["chassis_box"]))))
             inside.add(person.tid)
             since = self.inside_since.setdefault(person.tid, t)
@@ -10153,12 +10200,23 @@ def yt_draw_zones(image, snapshot, shapes, scale=(1.0, 1.0), ui=1.0):
         x1, y1, x2, y2 = drop["box"]
         polys.append(((255, 0, 255), None, np.array([pt(x1, y1), pt(x2, y1), pt(x2, y2), pt(x1, y2)], np.int32)))
     if polys:
+        # grid_driver_hds_first: 하차 칸에서 작업 구역과 겹친 곳은 안 칠함
+        cuts = [np.array([pt(x, y) for x, y in where["cut"]], np.int32) if where.get("cut") else None for where, _ in shapes]
+        cuts += [None] * (len(polys) - len(cuts))
+
+        def paint(img, poly, cut, draw):
+            keep = img.copy() if cut is not None else None
+            draw(img, [poly])
+            if cut is not None:
+                mask = cv2.fillPoly(np.zeros(img.shape[:2], np.uint8), [cut], 1) > 0
+                img[mask] = keep[mask]
+
         layer = image.copy()
-        for color, _, poly in polys:
-            cv2.fillPoly(layer, [poly], color)
+        for (color, _, poly), cut in zip(polys, cuts):
+            paint(layer, poly, cut, lambda im, p: cv2.fillPoly(im, p, color))
         image[:] = cv2.addWeighted(image, 0.7, layer, 0.3, 0)
-        for color, _, poly in polys:
-            cv2.polylines(image, [poly], True, color, max(1, int(round(2 * ui))))
+        for (color, _, poly), cut in zip(polys, cuts):
+            paint(image, poly, cut, lambda im, p: cv2.polylines(im, p, True, color, max(1, int(round(2 * ui)))))
         fs, tk, h, w = 0.4 * ui, max(1, int(round(ui))), image.shape[0], image.shape[1]
         for color, tag, poly in polys:
             if tag:
