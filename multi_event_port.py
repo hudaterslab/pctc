@@ -5745,7 +5745,7 @@ def report_flat_cone(cams):
 #  - 감시(PLC, EarlyDepartGate): twistLock이 gate_on_sec 넘게 잠겨 있고, hoist_pos가 hoist_min_pos 이상(값이 클수록 낮음,
 #    샤시 높이 근처)이고, trolley_pos가 trolley_range 안(샤시 차선 위)이면 감시합니다. 잠금이 풀리거나 들어 올리거나
 #    트롤리가 차선을 벗어나면 바로 끝냅니다(잠금을 풀고 출발하면 알람 없음, 12/01 사용자). PLC 값이 안 들어오는 것만
-#    gate_off_sec(2초) 이어져야 끝냅니다.
+#    5초(plc_cps.stale_sec) 동안 새 값이 없으면 끝냅니다(gate_off_sec은 그 뒤 더 기다리는 시간, 12/16 사용자: 0).
 #    들어 올림은 두 가지로 봅니다: hoist_pos가 hoist_min_pos보다 위, 또는 이번 잠금에서 차선 위 가장 낮았던 높이보다
 #    lift_off_hoist 넘게 올라옴(컨테이너가 샤시에서 뜸. 뜬 뒤 트럭이 가는 것은 정상 출발, 12/02).
 #    갠트리 이동은 보지 않습니다(12/01 사용자).
@@ -5769,7 +5769,7 @@ EARLY_DEPART_DEFAULTS = dict(
                                  # 떨어질 때까지 hoist 중앙 12, 최대 47)보다 크게 둠
     trolley_range=[2800, 4300],  # 트롤리가 이 안(샤시 차선 위)일 때만 감시. [] 또는 null이면 보지 않음
     gate_on_sec=1.0,             # 잠금이 이만큼 이어져야 감시 시작(잠금 신호 깜빡임 거르기, PLC는 1초 간격)
-    gate_off_sec=2.0,            # PLC 값이 안 들어오는(끊김) 상태가 이만큼 이어져야 감시를 끝냄(한두 번 빠짐에 기준을 잃지 않게).
+    gate_off_sec=0.0,            # PLC가 끊긴 것으로 정해진(새 값이 plc_cps.stale_sec 5초 동안 없음) 뒤 더 기다리는 시간. 2 → 0(12/16 사용자: 합쳐서 5초).
                                  # 잠금 풀림·들어 올림·차선 밖은 정상 상태라 바로 끝냄(풀고 나서 출발하면 알람 없음, 12/01 사용자)
     observe_hz=10.0,             # 감시 중 side 모델 관측 횟수 상한(콘 NG 검출을 같이 쓰는 프레임은 세지 않음)
     container_conf=0.5,          # 기준으로 삼을 컨테이너·탱크 점수
@@ -5799,7 +5799,8 @@ EARLY_DEPART_DEFAULTS = dict(
     stop_frac=0.003,
     # 작업 샤시 확인(PAC-147, side 7클래스일 때만): 앞 차선으로 지나가는 다른 YT를 우리 트럭 출발로 세지 않게, 감시 중 같은 자리에
     # 서 있던 샤시 상자를 기준으로 두고 그 샤시가 보일 때만 이동을 셈. 상자 끝이 화면 안에 있으면 띠 대신 그 끝의 이동을 씀
-    chassis_conf=0.8,            # 샤시 점수(서 있는 작업 샤시 0.87~0.94, 흐리게 지나가는 샤시는 거의 안 잡히거나 0.4~0.75)
+    chassis_conf=0.7,            # 샤시 점수(0.8 → 0.7, 12/16 사용자. 서 있는 작업 샤시 0.87~0.94, 흐리게 지나가는 샤시는 거의 안 잡히거나 0.4~0.75)
+    chassis_min_w_frac=0.1,      # 기준 샤시로 기억할 상자의 최소 가로(화면 폭 비율). 223번 왼쪽 아래 고정물(폭 138px, 점수 0.75~0.8)이 샤시로 잡힘
     chassis_ref_obs=3,           # 이만큼 이어서 같은 자리(chassis_ref_frac 안)면 기준 샤시
     chassis_ref_frac=0.02,
     chassis_step_frac=0.04,      # 0.1초에 화면 폭의 이만큼까지 옮겨 간 상자만 같은 샤시로 이음
@@ -5984,7 +5985,8 @@ class EarlyDepartChassisTrack:
         edges = self._edges(gray)
         boxes = [o["xyxy"] for o in others if o["cls"] == SIDE_CHASSIS_CLASS and o["conf"] >= cfg["chassis_conf"]]
         # 서 있는 샤시 찾기: 같은 자리에 chassis_ref_obs번. 화면을 가로질러 지나가는 샤시도 상자는 양 끝이 잘려 그대로이므로 무늬도 서 있어야 함
-        big = max(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1])) if boxes else None
+        wide = [b for b in boxes if b[2] - b[0] >= float(cfg["chassis_min_w_frac"]) * w]
+        big = max(wide, key=lambda b: (b[2] - b[0]) * (b[3] - b[1])) if wide else None
         n = int(cfg["chassis_ref_obs"])
         self.run = (self.run + [(big, edges)])[-n:] if big is not None else []
         parked = len(self.run) == n and all(abs(b[i] - big[i]) <= cfg["chassis_ref_frac"] * w for b, _ in self.run for i in (0, 2))
