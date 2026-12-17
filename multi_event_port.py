@@ -512,7 +512,7 @@ def load_system_config():
             "PLATE": "plate.dxnn",
             "TOPDOWN": "topdown.dxnn",
             "HANJIN_V2": "hanjin_cctv_v2.dxnn",
-            "SEASIDE": "seaside_person_20261217.dxnn",
+            "SEASIDE": "seaside.dxnn",
             "HELMET": "helmet_260622.dxnn",
             "VEST": "vest.dxnn",
             "SIDE": "side.dxnn",
