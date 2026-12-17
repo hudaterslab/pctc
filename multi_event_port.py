@@ -10774,7 +10774,7 @@ class NoHelmetDetector(TopdownDetector):
     사람 위 40% 안·좌우 15% 여유 안의 미착용 머리 중 머리 면적 대비 겹침(IoA)이 0.5 이상인 것을 그 사람 머리로 봅니다.
     사람마다 세션(같은 추적 번호 또는 IoU 0.3)을 두고, min_streak_sec 넘게 이어진 구간을 window_sec 안에서 합쳐
     trigger_total_sec가 되면 한 번 냅니다. 그때 머리 크롭 색이 주황·노랑 안전모 색이면 내지 않고 그 사람을 더 보지 않습니다
-    (hai 현장에서 그런 안전모를 미착용으로 잘못 봄). ROI가 있으면 발과 머리가 ROI 안일 때만 봅니다."""
+    (hai 현장에서 그런 안전모를 미착용으로 잘못 봄). ROI가 있으면 발이 ROI 위쪽 선 아래일 때만 봅니다(_foot_on_road)."""
     gui_name = "NO-HELMET"
     event_name = NO_HELMET_EVENT   # PPE 묶음은 이벤트마다 따로(PpeGroup.for_event)
     # 크레인 측면 카메라는 사람이 멀어 640 추론 프레임에서 머리가 약 9px라 안전모 모델이 못 찾습니다(11/28 시험).
@@ -10783,16 +10783,6 @@ class NoHelmetDetector(TopdownDetector):
     PERSON_ID = TOPDOWN_CLASS_NAMES.index("PERSON")
     NO_HELMET_ID = HELMET_CLASS_NAMES.index("no_helmet")
     CHASSIS_MIN_IOA = 0.0   # 안전모는 샤시로 거르지 않음(12/14 사용자 결정, 조끼만 0.5)
-
-    # 안전모·조끼는 카메라 ROI(관제가 내려주는 roiSettings, cameras.json roi_poly_norm)를 쓰지 않고 화면 전체에서 판정합니다
-    # (12/14 사용자 "ppe 이벤트 roi는 서버 설정 무시"). 콘 NG·트럭출발 등 다른 이벤트는 그대로 ROI를 씁니다.
-    @property
-    def roi_poly(self):
-        return np.empty((0, 2), dtype=np.int32)
-
-    @roi_poly.setter
-    def roi_poly(self, value):
-        pass   # 처음 만들 때와 관제 ROI가 바뀔 때(_inject_roi_to_handlers) 넣는 값을 버림
 
     def _ppe_inputs(self, cam, ctx):
         """안전모·조끼 공통 입력: topdown 자리의 한진 사람 추적, 차량 상자(운전석 안 사람 빼기), side 대피소·샤시 상자
@@ -10914,8 +10904,18 @@ class NoHelmetDetector(TopdownDetector):
         for k, v in counts.items():
             s[k] += v
 
-    def _in_roi(self, point):
-        return self.roi_poly.size == 0 or cv2.pointPolygonTest(self.roi_poly, (float(point[0]), float(point[1])), False) >= 0
+    def _foot_on_road(self, x, y):
+        """발(사람 상자 아래 가운데)이 카메라 ROI(도로) 위쪽 선보다 아래인지. 배 위 사람을 빼려는 것이라 위쪽 선만 봅니다(12/17 사용자 결정).
+        ROI 아래·옆 변은 화면 끝까지로 칩니다: 아래 변이 화면 끝보다 몇 px 위라 카메라 가까이 있는 사람의 발이 그 틈에 떨어졌습니다
+        (알람 1,005건에서 작업자 129건이 빠짐, 위쪽 선만 보면 3건). ROI가 없으면 화면 전체."""
+        if self.roi_poly.size == 0:
+            return True
+        pts = self.roi_poly.astype(float)
+        upper = pts[pts[:, 1] <= (pts[:, 1].min() + pts[:, 1].max()) / 2]
+        x = min(max(x, upper[:, 0].min()), upper[:, 0].max())   # 기운 옆 변을 위쪽 선으로 보지 않게
+        tops = [y1 if x1 == x2 else y1 + (y2 - y1) * (x - x1) / (x2 - x1)
+                for (x1, y1), (x2, y2) in zip(pts, np.roll(pts, -1, axis=0)) if min(x1, x2) <= x <= max(x1, x2)]
+        return y >= min(tops)
 
     @staticmethod
     def _head_crop(frame, box):
@@ -10989,8 +10989,6 @@ class NoHelmetDetector(TopdownDetector):
         if px1 <= EDGE_PX or px2 >= self._frame.shape[1] - EDGE_PX:
             return None   # 화면 좌우 끝에 잘린 사람: 상자 맨 위 가운데가 머리가 아닐 수 있음(12/01 PTZ 색 알람 25건 중 13건)
         head = [px1 + 0.3 * pw, py1, px2 - 0.3 * pw, py1 + 0.12 * ph]
-        if not self._in_roi(((head[0] + head[2]) / 2, (head[1] + head[3]) / 2)):
-            return None
         ratio = self.helmet_color_ratio(*self._color_view(head), self.hcolor_hsv)
         if ratio is None:
             return None
@@ -11013,8 +11011,6 @@ class NoHelmetDetector(TopdownDetector):
         best, best_ioa = self._head_on_person(self._heads, box)
         if best is None or best_ioa < 0.5:
             return self._match_color(p_tid, box)
-        if not self._in_roi(((best[0] + best[2]) / 2, (best[1] + best[3]) / 2)):
-            return None
         return {
             'tid': p_tid, 'bbox': [float(v) for v in best[:4]], 'person_bbox': [px1, py1, px2, py2],
             'objects': [{'label': 'no_helmet', 'box': [int(v) for v in best[:4]], 'score': float(best[5]),
@@ -11047,7 +11043,7 @@ class NoHelmetDetector(TopdownDetector):
         vehicles = kwargs.get('vehicle_boxes')
         vehicles = [[float(v) for v in b[:4]] for b in (vehicles if vehicles is not None else [])]
         shelters, chassis = kwargs.get('shelter_boxes') or [], kwargs.get('chassis_boxes') or []
-        side_skips = {"shelter_skip": 0, "chassis_skip": 0, "small_skip": 0}
+        side_skips = {"shelter_skip": 0, "chassis_skip": 0, "small_skip": 0, "roi_skip": 0}
 
         found = []
         for p in persons:
@@ -11062,11 +11058,13 @@ class NoHelmetDetector(TopdownDetector):
             # 1호기 213 왼쪽 끝 x 0~1·폭 14~47px 사람이 잘려서 높이/폭이 2.3~12.5로 오히려 커져 비율 필터를 지나 한 사람이 12건을 냄
             if (p_tid in self.red_helmet_tids or p_tid in self.in_vehicle_tids or py1 <= ignore_y
                     or (w_img is not None and (px1 <= EDGE_PX or px2 >= w_img - EDGE_PX))
-                    or py2 - py1 < self.min_box_hw_ratio * (px2 - px1)
-                    or not self._in_roi(((px1 + px2) / 2, py2))):
+                    or py2 - py1 < self.min_box_hw_ratio * (px2 - px1)):
                 continue
             if py2 - py1 < min_h:   # 작은(먼) 사람은 판정 안 함(12/15 사용자 결정, min_person_h_ratio)
                 side_skips["small_skip"] += 1
+                continue
+            if not self._foot_on_road((px1 + px2) / 2, py2):
+                side_skips["roi_skip"] += 1
                 continue
             skip = ppe_side_skip((px1, py1, px2, py2), shelters, chassis, self.shelter_min_ioa, self.chassis_min_ioa)
             if skip is not None:
@@ -11298,8 +11296,6 @@ class NoVestDetector(NoHelmetDetector):
                                                   self.cross_radius, self.cross_max_age):
             self._cross_skips += 1
             return None   # 마주 보는 카메라가 같은 자리 사람의 조끼를 방금 봄
-        if not self._in_roi(((px1 + px2) / 2, (py1 + py2) / 2)):
-            return None
         return {
             'tid': p_tid, 'bbox': [px1, py1, px2, py2], 'person_bbox': [px1, py1, px2, py2],
             'objects': [{'label': 'no_vest', 'box': [int(px1), int(py1), int(px2), int(py2)], 'score': 1.0,
