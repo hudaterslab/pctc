@@ -5,8 +5,8 @@
 # 이미 같은 파일(sha256 같음)이 있으면 건너뜁니다. 내용이 다르면 옛 파일을 <이름>_bak_<YYYYMMDD>.<확장자>로 남기고 허깅페이스
 # 것으로 바꿉니다(예: plate.dxnn → plate_bak_20261213.dxnn). 같은 날 백업이 이미 있으면 그 백업은 덮지 않습니다.
 # 끝날 때(받기가 실패해도) 설정이 가리키는데 이 폴더에 없는 모델을 경고로 찍습니다. 설정은 system_config.json의 models이고,
-# 거기 없는 키는 multi_event_port.py의 기본값입니다. 허깅페이스에 없는 현장 모델(12/13 기준 hanjin_cctv_v2.dxnn,
-# helmet_260622.dxnn, vest.dxnn, ppe3_crop_v8s_320.dxnn)은 이 스크립트로 못 받으니 다른 단말에서 옮겨 넣으세요.
+# 거기 없는 키는 multi_event_port.py의 기본값입니다. 허깅페이스에 없는 현장 모델(12/17 기준 helmet_260622.dxnn, vest.dxnn)은
+# 이 스크립트로 못 받으니 다른 단말에서 옮겨 넣으세요. 해측 전용 모델은 seaside.dxnn입니다(12/17 올림).
 # 이 저장소는 PCTC 전용입니다(12/03). HJIT 과속·번호판 읽기 모델(SKIP_MODELS)은 받지 않습니다.
 #   HF_REPO=다른/저장소 HF_REVISION=브랜치 bash download.sh : 다른 저장소·브랜치에서 받습니다.
 
