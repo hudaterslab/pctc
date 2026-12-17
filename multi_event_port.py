@@ -6629,10 +6629,10 @@ YT_DEFAULT_CONFIG = {
     # 영상 방식 YT 통과는 스프레더가 실제로 내려오는 중(최근 4초 중 가장 높던 s보다 이만큼 넘게 낮음)일 때만 셈(12/12 사용자 "둘 다 고침":
     # 3-2 14:22~14:24 스프레더가 s 1.22 안팎에 떠 있는 동안 지나가는 YT마다 울림, 떠 있을 때 s는 ±0.03 흔들림). 0이면 예전처럼(HIGH만 뺌)
     "pass_chassis_desc_drop": 0.08,
-    # 영상 방식: 스프레더가 화면 끝에 잘려 길이/폭이 지도 값(vision_map aspect)의 이 배수를 넘는 조각으로만 보이는 동안 헤드압착을 안 셈
-    # (12/16 1-2 216 17:13: 배 위 스프레더 조각 48px의 길이가 흔들려 s 2.06 → 1.11, 내려오는 중으로 보고 진입하는 빈 YT에 울림).
-    # 차선으로 오는 스프레더도 잘려 보이므로(착지 446건 앞 20초의 57%) 스프레더로는 그대로 봄: 차선·상태·HDS 구역은 안 바뀜. 0이면 끔
-    "vision_cut_ratio": 2.0,
+    # ... 그리고 그동안 스프레더의 차선 쪽 끝(화면 끝에 안 잘리는 쪽)이 원근만큼 차선 쪽으로 같이 움직였을 때만(지도 값으로 셈한 이동량의 이 비율,
+    # s 감소는 0.4까지만 침). 12/16 1-2 216 17:13: 배 위에 멈춘 스프레더가 화면 끝에 잘려 길이가 흔들리며 s만 2.06 → 1.11로 떨어지고 끝은
+    # 제자리였는데, 들어오는 빈 YT에 울림. 잘린 상자·20ft↔40ft 바뀜은 정상 작업에도 흔해(12/17 사용자) 그것으로는 안 가름. 0이면 끔
+    "pass_chassis_desc_move": 0.25,
     # 영상 크레인 상태의 HDS 위험구역 폭(사람 진입 설정): 작업 차선(YT가 선 차선) 전체 + 좌우로 이 차선 수만큼(12/09 사용자: 작업 차선과
     # 좌우 차선 절반씩). 차선 폭은 vision_map 차선의 lane_px(녹화에서 옆 차선 YT 간격으로 잼, 착지 높이 px). lane_px가 없으면
     # danger_zone_width_ratio(40ft 길이 비율)를 씁니다. 바닥 흰 점선은 차선이 아니라 약 2.5m 눈금입니다(12/05).
@@ -7464,7 +7464,7 @@ class VisionCraneState:
         self.lanes = [ln for ln in vmap.get("lanes") or [] if ln.get("L0") and ln.get("descent")]
         self.fixed, self.parking = vmap.get("fixed") or [], vmap.get("parking") or []
         self.hist = deque()   # (t, cx, cy, 길이, 길이/폭, 상자), 3초
-        self.s_hist = deque() # (t, s) 4초: 실제로 내려오는 중인지(pass_chassis_desc_drop)
+        self.s_hist = deque() # (t, s, 상자 양 끝 자리) 4초: 실제로 내려오는 중인지(_descending)
         self.state, self.since, self.lane, self.size, self.s = self.UNKNOWN, None, None, None, None
         self.last_sp = self.loaded_at = self.land_since = self.hit_since = None
         self.chain = None     # 헤드압착 이어 세기 [처음 시작, 마지막으로 맞은 시각](chain_hit)
@@ -7701,20 +7701,34 @@ class VisionCraneState:
             return None
         return g is not None and (e is None or g >= e)
 
-    def _cut_piece(self, ln, frame_size):
-        """지금 스프레더 상자가 차선 가로 방향 화면 끝에 잘린 가는 조각인지(길이로 잰 s를 믿을 수 없음, vision_cut_ratio)."""
-        ratio, aspect = float(self.cfg.get("vision_cut_ratio") or 0), (ln or {}).get("aspect")
-        if ratio <= 0 or not aspect or not frame_size or not self.hist:
+    def _descending(self, t, ln):
+        """스프레더가 실제로 내려오는 중인지: 최근 4초 중 가장 높던 s보다 pass_chassis_desc_drop 넘게 낮고, 그때부터 차선 쪽 끝이
+        차선 쪽으로 같이 움직였음(pass_chassis_desc_move). 지도 값이 없거나 원근 이동이 없는 차선은 s만 봅니다."""
+        cfg = self.cfg
+        while self.s_hist and t - self.s_hist[0][0] > 4.0:
+            self.s_hist.popleft()
+        if self.s is None or ln is None:
             return False
-        land, b = next(iter(ln["landing"].values())), self.hist[-1][5]
-        o = 0 if land[3] - land[1] >= land[2] - land[0] else 1   # 차선을 가로지르는 축
-        return ((b[o] <= 4 or b[o + 2] >= frame_size[o] - 4)
-                and b[3 - o] - b[1 - o] > ratio * max(aspect.values()) * (b[o + 2] - b[o]))
+        land = next(iter(ln["landing"].values()))
+        o, b = (0, "bx") if land[3] - land[1] >= land[2] - land[0] else (1, "by")   # 차선을 가로지르는 축
+        boxes = [x[5] for x in self.hist if t - x[0] <= 1.0] or [self.hist[-1][5]]
+        ends = [float(np.median([q[k] for q in boxes])) for k in (o, o + 2)]
+        self.s_hist.append((t, self.s, ends))
+        _, s0, ends0 = max(self.s_hist, key=lambda x: x[1])
+        fall, need = s0 - self.s, float(cfg.get("pass_chassis_desc_move") or 0)
+        if fall <= float(cfg.get("pass_chassis_desc_drop") or 0):
+            return False
+        slope, aspect = float(ln["descent"].get(b) or 0.0), (ln.get("aspect") or {}).get(self.size)
+        per_s = abs(slope) - float(ln["L0"][self.size]) / float(aspect) / 2.0 if aspect else 0.0   # s 1당 차선 쪽 끝 이동
+        if need <= 0 or per_s <= 0:
+            return True
+        # slope > 0: 높을수록 오른쪽(아래)으로 밀려 보임 → 내려오면 왼쪽(위) 끝이 왼쪽(위)으로
+        moved = ends0[0] - ends[0] if slope > 0 else ends[1] - ends0[1]
+        return moved >= need * per_s * min(fall, 0.4)
 
     def _drop(self, t, frame_size):
         cfg = self.cfg
         ln = next((x for x in self.lanes if x["id"] == self.lane), None)
-        cut = self._cut_piece(ln, frame_size)
         f = self.f_box if ln is not None else None
         hds_open = ln is not None and self.state in self.HDS_ZONE
         zone, hit, driver, chassis, axis = None, None, [], None, None
@@ -7750,7 +7764,7 @@ class VisionCraneState:
                 if head_ok:
                     shift = (standing[a] - f[a]) if side < 0 else (f[a + 2] - standing[a + 2])
             counting = self.state in self.HIT_COUNT or (self.state == self.CARRY_HIGH and cfg.get("vision_hit_carry_high"))
-            if (counting and head_ok and not cut
+            if (counting and head_ok
                     and shift >= float(cfg["vision_min_shift"]) * L0):
                 self.hit_since = self.hit_since if self.hit_since is not None else t
                 hit = {"sec": t - self.hit_since, "box": list(f), "head_box": head, "ioa": round(ioa, 3),
@@ -7760,11 +7774,7 @@ class VisionCraneState:
                 self.hit_since = None
         else:
             self.hit_since = None
-        if self.s is not None and not cut:
-            self.s_hist.append((t, self.s))
-        while self.s_hist and t - self.s_hist[0][0] > 4.0:
-            self.s_hist.popleft()
-        desc = self.s is not None and not cut and max(v for _, v in self.s_hist) - self.s > float(cfg.get("pass_chassis_desc_drop") or 0)
+        desc = self._descending(t, ln)
         return {"open": ln is not None and self.state in self.HEAD_CRUSH,
                 "kind": "carry" if self.state in (self.DISCHARGE_DOWN, self.LOAD_LIFT, self.CARRY_HIGH) else "loading",
                 "box": f, "hds_zone": zone, "hds_open": hds_open, "carry": self.carry,
