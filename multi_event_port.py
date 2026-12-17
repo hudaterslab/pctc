@@ -6690,6 +6690,10 @@ YT_DEFAULT_CONFIG = {
     # 영상 방식(PLC 아님): 양하작업 중 착지 뒤 빈 스프레더가 flow_end_empty_sec 이어지면 차선을 못 골라도 양하작업 해제(12/15, 1호기 탑 216은
     # 빈 스프레더가 올라가며 화면 끝에 걸려 차선을 못 골라 CARRY_HIGH로 가 위 두 해제를 못 타고 구역이 남음). 거짓이면 예전대로
     "vision_release_on_empty": True,
+    # 양하작업 시작·다시 시작: 짐이 높이 s가 이 값 이상이거나 차선 밖일 때부터 들려 있어야 함(집으러 빈 채 내려와 닿기 직전에 들기로
+    # 바뀐 것을 안 셈, 12/09 3호기 탑 13:09·13:32). 나타날 때부터 들고 있으면 낮아도 셈. 반 샤시에 더 내림·해제 뒤 다시 시작에만 봄
+    # (빈 샤시를 본 첫 시작은 예전대로: 든 짐을 모델이 빈 스프레더로 내도 켜져야 함). 0이면 안 봄
+    "flow_start_high_s": 0.0,
     # (vision_release_on_empty) 착지 뒤 스프레더가 안 보이는(UNKNOWN, vision_lost_sec 지난 뒤) 채 이만큼 이어져도 해제. 0이면 안 봄.
     # 기본 0(끔): 12/15 재생에서 한 번도 안 돌아 검증 안 됨. 카메라별로 켤 때 예: 3.0
     "vision_release_gone_sec": 0.0,
@@ -7880,6 +7884,7 @@ class YTGridZones:
         # (grid_entry_state) 이 차선 작업에서 들기 상자를 봄 / 착지를 봄 / 착지 뒤 빈 스프레더를 처음 본 시각 / 내려놓은 차선(떠날 때까지 구역 끔)
         self.grab_seen, self.flow_land, self.empty_since, self.put_lane, self.put_prev = False, False, None, None, None
         self.job_done = False                  # (grid_entry_state) 내려놓아 작업이 끝남: 다음 들기 상자·차량진입이 바뀔 때까지 선 YT 차로 안 그림
+        self.grab_high, self.low_empty = None, None   # (flow_start_high_s) 지금 든 짐을 높은 곳·차선 밖·나타날 때부터 들고 있었음 / 빈 스프레더를 마지막으로 본 시각
         # (vision_release_on_empty) 이번 양하작업에 착지를 봄 / 그 뒤 빈 스프레더를 처음 본 시각 / 스프레더가 안 보이기 시작한 시각 / 그 해제 뒤 새 들기 상자를 기다리는 (차선, 차량진입 켠 시각)
         self.rel_land, self.rel_empty, self.rel_gone, self.rel_block = False, None, None, None
         self.plc_F = None                      # PLC 방식 이번 프레임 F(격자 차선 키의 _lane_land 높이)
@@ -8023,6 +8028,18 @@ class YTGridZones:
         self.vision.bases.pop(lid, None)
         self.vision.hit_since = None
 
+    def _carried(self, t, lane, s, grab):
+        """(flow_start_high_s) 지금 든 짐을 높은 곳(s가 기준 이상)·차선 밖에서부터, 또는 나타날 때부터 들고 있었는지."""
+        if grab is False:
+            self.low_empty = t
+        if grab is not True:
+            self.grab_high = None
+        elif self.grab_high is None:
+            self.grab_high = self.low_empty is None or t - self.low_empty > 2.0
+        if grab is True and (lane is None or s is None or s >= float(self.cfg["flow_start_high_s"])):
+            self.grab_high = True
+        return bool(self.grab_high)
+
     def _put_down(self, t, lane, state, grab):
         """(grid_entry_state) 내려놓음: 작업 차선에서 들기 상자(grab True)를 보고 착지(LANDED)한 뒤 빈 스프레더(grab False)가
         flow_end_empty_sec 이어짐. 들기 상자를 다시 보거나 짐 상태를 모르면(9클래스) 처음부터 셈. 착지 전 SPREADER 깜빡임은 안 셈.
@@ -8071,6 +8088,7 @@ class YTGridZones:
         self.flow, self.fwd, self.head_mem, self.head_gone = None, {}, None, t
         self.grab_seen, self.flow_land, self.empty_since, self.put_lane, self.put_prev = False, False, None, None, None
         self.job_done = False
+        self.grab_high, self.low_empty = None, None
         self.phase, self.op, self.op_src = "idle", None, None
         self.lane_since = self.lost = self.approach_t = self.wl = None
         self.fh.clear()
@@ -8337,6 +8355,7 @@ class YTGridZones:
                 # 스프레더가 그 차선 위(떠 있을 때부터, DISCHARGE_DOWN만 기다리면 시험 3장면·216 양하 HDS 6건을 놓침)
                 # 컨테이너를 든 스프레더 = 상태 이름이 아니라 loaded(들기 상자이거나 3초 안 상자 안 컨테이너): 상태 머신은 s 1.08~1.3에 떠 있으면
                 # 들고 있어도 EMPTY_HOVER라(든 채 떠 있는 상태 이름이 없음) 12/11 3-2 16:49 20ft 시험에서 양하작업이 한 번도 안 켜졌음
+                carried = plc_cargo is not False or not float(cfg.get("flow_start_high_s") or 0) or self._carried(t, lane, vs.get("s"), vs.get("grab"))
                 va = self.vision
                 held = va.loaded_at is not None and t - va.loaded_at <= 3.0
                 # 20ft 하나 실은 YT의 빈 반 샤시에 두 번째 20ft를 내림(16:49: TANK_20FT + YT_CHASSIS_HALF라 작업 구분이 LOAD로 고정돼 안 켜졌음).
@@ -8347,7 +8366,7 @@ class YTGridZones:
                 # rel_block: 아래 vision_release_on_empty 해제 뒤 같은 차량에는 lane None("차선을 떠남")과 착지 때 남은 held로 다시 켜지 않음(재생 32/35번 바로 다시 옴)
                 if self.flow is None and e is not None and e["on"] and e["stopped"] and held and self.rel_block != (lane, e["t_on"]) \
                         and state in ("CARRY_HIGH", "DISCHARGE_DOWN", "EMPTY_HOVER", "EMPTY_DOWN") and vs.get("approach", True) \
-                        and (e["again"] == "left" or (e["again"] is None and (cargo == "DISCHARGE" or half))):
+                        and (e["again"] == "left" and carried or (e["again"] is None and (cargo == "DISCHARGE" or half and carried))):
                     self.flow = [lane, t]
                     logger.info(f"[YT GRID] {self.name} 양하작업 시작: 차선 {lane}, 근거(차량진입 {t - e['t_on']:.1f}초, YT 섬, "
                                 f"{'빈 스프레더 해제 뒤 다시 옴' if e['again'] else ('작업 구분 양하(빈 샤시)' if cargo == 'DISCHARGE' else '반 샤시에 20ft 더 내림')}, 컨테이너 든 스프레더 {state})")
