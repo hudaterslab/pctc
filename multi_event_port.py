@@ -10,6 +10,7 @@ import gc
 import json
 import csv
 import copy
+import functools
 import shutil
 import subprocess
 import cv2
@@ -107,7 +108,7 @@ NO_VEST_EVENT = "no_vest"
 # YT가 출발하면 냅니다(양하·적하 모두). PLC로 그 상태인지 보고, 콘(side)·실빔 카메라로 트럭이 움직이는지 봅니다.
 EARLY_DEPART_EVENT = "early_depart"
 
-# 한진 모델 사람만 쓰는 이벤트(topdown 자리에서 한진 모델을 돌림). 해측은 person_model로 topdown도 고를 수 있습니다.
+# 한진 모델 사람만 쓰는 이벤트(topdown 자리에서 한진 모델을 돌림). 해측은 person_model로 topdown이나 해측 전용 모델(SEASIDE)도 고를 수 있습니다.
 HANJIN_PERSON_EVENTS = (SEASIDE_PERSON_EVENT, NO_HELMET_EVENT, NO_VEST_EVENT)
 
 # 사람 자리(엔진 결과 last_topdown_res·추적기 trk_topdown)를 쓰는 이벤트입니다.
@@ -144,6 +145,15 @@ HANJIN_PERSON_IDS = tuple(HANJIN_CLASS_NAMES.index(name) for name in ("person", 
 
 HANJIN_VEHICLE_IDS = tuple(HANJIN_CLASS_NAMES.index(name) for name in ("normalvehicle", "trunklinetruck"))
 
+# 해측 전용 사람 모델(12/17, 2클래스 사람·볼라드) 모델 키. event_config.seaside_person.person_model을 "SEASIDE"로 적은 단말에서만
+# 해측에 씁니다(파일이 없으면 HANJIN_V2, seaside_person_model). 안전모·조끼는 늘 HANJIN_V2입니다.
+SEASIDE_MODEL = "SEASIDE"
+
+# bollard는 볼라드를 사람과 가르려고 배운 클래스라 판정·화면에 쓰지 않습니다(사람 번호만 topdown PERSON으로 바꿈).
+SEASIDE_CLASS_NAMES = ("person", "bollard")
+
+SEASIDE_PERSON_IDS = (SEASIDE_CLASS_NAMES.index("person"),)
+
 # helmet_260622.dxnn(안전모 전용, PPU, 2클래스) 모델 키. 안전모 미착용 이벤트가 사람 머리의 착용 여부를 봅니다.
 HELMET_MODEL = "HELMET"
 
@@ -179,7 +189,7 @@ CONTAINER_OCR_DET_CLASS_NAMES = ("BIC", "TYPE")
 
 # 모델의 클래스 이름(model_confidences에 이름으로 적음). 이름이 빈 칸은 아직 없는 클래스입니다(번호로는 적을 수 있음).
 MODEL_CLASS_NAMES = {TOPDOWN_MODEL: TOPDOWN_CLASS_NAMES,
-                     HANJIN_MODEL: HANJIN_CLASS_NAMES, HELMET_MODEL: HELMET_CLASS_NAMES, VEST_MODEL: VEST_CLASS_NAMES,
+                     HANJIN_MODEL: HANJIN_CLASS_NAMES, SEASIDE_MODEL: SEASIDE_CLASS_NAMES, HELMET_MODEL: HELMET_CLASS_NAMES, VEST_MODEL: VEST_CLASS_NAMES,
                      PPE_CROP_MODEL: PPE_CROP_CLASS_NAMES,
                      "FACE": ("face",),
                      "PLATE": ("plate",), "SIDE": SIDE_CLASS_NAMES, "CONE": ("cone",),
@@ -271,9 +281,10 @@ INTERNAL_CONFIG_KEYS = (
     "event_config.no_helmet.api_event_type", "event_config.early_depart.logic",
     "event_config.early_depart.source_max_width", "event_config.early_depart.source_max_fps",
     "model_output_formats.FACE", "model_output_formats.PLATE", "model_output_formats.TOPDOWN",
-    "model_output_formats.HANJIN_V2", "model_output_formats.PPE_CROP", "model_output_formats.SIDE",
+    "model_output_formats.HANJIN_V2", "model_output_formats.SEASIDE", "model_output_formats.PPE_CROP", "model_output_formats.SIDE",
     "model_output_formats.CONE", "model_output_formats.CONTAINER_OCR_DET", "model_engine_pool_sizes.FACE",
     "model_engine_pool_sizes.PLATE", "model_engine_pool_sizes.TOPDOWN", "model_engine_pool_sizes.HANJIN_V2",
+    "model_engine_pool_sizes.SEASIDE",
     "model_engine_pool_sizes.PPE_CROP", "model_engine_pool_sizes.SIDE", "model_engine_pool_sizes.CONE",
     "model_engine_pool_sizes.CONTAINER_OCR_DET", "model_use_ort.TOPDOWN", "video_decode.backend",
     "video_decode.fps_limit", "video_decode.gstreamer_latency_ms", "video_decode.gstreamer_protocols",
@@ -417,7 +428,8 @@ def load_system_config():
             # 해측 추락 방지(관제 14 SEASIDE_DETECT). 판정 기준값은 SEASIDE_DEFAULT_CONFIG이고 바꿀 값만 여기에 적습니다.
             # groups: 같은 크레인 카메라 묶음 {"묶음 이름": ["ip", ...]}(마법사가 정함). 카메라별 끝선·위험 구역·색과
             # 제외 구역은 cameras.json 카메라의 event_config.seaside_person에 마법사가 적습니다.
-            # person_model: 사람 검출 모델 "HANJIN_V2"(hanjin_cctv_v2, 옆·비스듬한 시점) 또는 "TOPDOWN"(topdown PERSON).
+            # person_model: 사람 검출 모델 "HANJIN_V2"(hanjin_cctv_v2, 옆·비스듬한 시점) 또는 "TOPDOWN"(topdown PERSON),
+            # "SEASIDE"(해측 전용 2클래스, 12/17. 파일이 없으면 HANJIN_V2).
             # 쿨다운 60초(12/17 사용자 확인, 12/07의 600초에서 바꿈. 묶음 쿨다운 group_cooldown_sec도 60초).
             SEASIDE_PERSON_EVENT: {"cooldown_sec": 60, "api_event_type": 14,
                                    "blur_face": True, "blur_plate": False, "groups": {}, "person_model": "HANJIN_V2"},
@@ -492,6 +504,7 @@ def load_system_config():
         # - CONTAINER_OCR_DET(container_ocr_detector 1280x736, 2클래스: 0 BIC, 1 TYPE): 컨테이너 번호 OCR의 글자 영역.
         #   콘 NG가 처음 난 뒤에 올립니다(container_ocr).
         # - HANJIN_V2(hanjin_cctv_v2, PPU, 8클래스): 해측 추락 방지·안전모 미착용 사람(person·signalman). 그 카메라에만 올림
+        # - SEASIDE(해측 전용 640x640, 2클래스: 0 person, 1 bollard): person_model이 "SEASIDE"인 단말의 해측 카메라에만 올림
         # - HELMET(helmet_260622, PPU, 2클래스: 0 helmet, 1 no_helmet): 안전모 미착용 머리. 안전모 카메라에만 올림
         # side·cone은 raw 출력이어야 합니다(PPU는 장치에서 0.25 미만을 버려 콘 0.01 기준을 못 씀).
         "models": {
@@ -499,6 +512,7 @@ def load_system_config():
             "PLATE": "plate.dxnn",
             "TOPDOWN": "topdown.dxnn",
             "HANJIN_V2": "hanjin_cctv_v2.dxnn",
+            "SEASIDE": "seaside_person_20261217.dxnn",
             "HELMET": "helmet_260622.dxnn",
             "VEST": "vest.dxnn",
             "SIDE": "side.dxnn",
@@ -520,6 +534,8 @@ def load_system_config():
             "TOPDOWN": {**{name: 0.25 for name in TOPDOWN_CLASS_NAMES if name not in TOPDOWN_NEGATIVE}, "PERSON": 0.5},
             # 차량은 안전모 판정에서 운전석 안 사람을 빼는 데만 씁니다(11/29 PL64: 220 YT·트럭 점수 0.36~0.61).
             "HANJIN_V2": {"person": 0.5, "signalman": 0.5, "normalvehicle": 0.3, "trunklinetruck": 0.3},
+            # 0.7: 12/17 사용자 결정(볼라드 사진 31장 헛검출 0.41이면 5장, 0.7이면 0장). bollard는 적지 않아 버립니다.
+            "SEASIDE": {"person": 0.7},
             # 머리 크롭에서 점수 중앙값이 0.83이라 hai 값 0.85면 절반이 빠지고, 0.25면 모자 쓴 사람(0.28)이 들어옵니다(11/28 PL64 시험).
             "HELMET": {"helmet": 0.2, "no_helmet": 0.5},   # helmet 0.2: 12/03 2호기 시험 설정
             # 12/07 4호기 미탐 감시 판독: 맨머리 0.3이면 후드 25명 중 21명을 맨머리로 보고, 우산 3명 중 2명·안전모 보인 8명은 안 봄
@@ -535,6 +551,7 @@ def load_system_config():
             "PLATE": "yolo",
             "TOPDOWN": "yolo",
             "HANJIN_V2": "ppu",
+            "SEASIDE": "yolo",
             "HELMET": "ppu",
             "VEST": "yolo",
             "PPE_CROP": "yolo",
@@ -551,6 +568,7 @@ def load_system_config():
             "PLATE": 1,
             "TOPDOWN": 2,
             "HANJIN_V2": 2,
+            "SEASIDE": 2,
             "HELMET": 1,
             "VEST": 1,
             "PPE_CROP": 1,
@@ -10360,9 +10378,20 @@ def yt_draw_overlay(image, snapshot, scale=(1.0, 1.0), ui=1.0):
 # § 담은 것: 해측 묶음(SeaSideGroup)·4분할 영상, SeaSidePersonDetector
 # § 쓰는 섹션: 이 섹션보다 위(config, log, util, infer, plc, container_ocr, receiver_io, media, reader, events_base, cone_ng, early_depart, yt)만
 # ============================================================================
+@functools.lru_cache(maxsize=None)
+def seaside_model_ready(path):
+    """해측 전용 모델 파일이 있는지. 처음 본 결과를 앱이 꺼질 때까지 씁니다(실행 중에 파일이 생기거나 없어져도 올린 모델과 어긋나지 않게)."""
+    if path and os.path.exists(resolve_model_path(path)):
+        return True
+    logger.warning(f"[MODEL] person_model이 SEASIDE인데 모델 파일({path})이 없어 해측 사람은 {HANJIN_MODEL}로 찾습니다")
+    return False
+
+
 def seaside_person_model():
-    """해측 사람 검출 모델 키(event_config.seaside_person.person_model): HANJIN_V2(기본) 또는 TOPDOWN."""
+    """해측 사람 검출 모델 키(event_config.seaside_person.person_model): HANJIN_V2(기본), TOPDOWN, SEASIDE(파일이 있을 때)."""
     key = str(SYS_CFG["event_config"].get(SEASIDE_PERSON_EVENT, {}).get("person_model") or HANJIN_MODEL).upper()
+    if key == SEASIDE_MODEL and seaside_model_ready(SYS_CFG["models"].get(SEASIDE_MODEL)):
+        return SEASIDE_MODEL
     return TOPDOWN_MODEL if key == TOPDOWN_MODEL else HANJIN_MODEL
 
 
@@ -10383,7 +10412,7 @@ def seaside_person_model():
 # shortcut: 카메라가 틀어져도(누가 돌림·진동) 구역은 그대로라 알아채지 못합니다. 설치 사진과 크레인 구조물을 영상끼리
 #   맞춰 보는 틀어짐 점검을 넣을 때까지는 사람이 화면을 보고 확인합니다.
 SEASIDE_DEFAULT_CONFIG = {
-    "person_classes": ["PERSON"],     # topdown PERSON(person_model HANJIN_V2면 한진 사람 3종을 이 번호로 바꿔 넣음)
+    "person_classes": ["PERSON"],     # topdown PERSON(person_model HANJIN_V2·SEASIDE면 그 모델의 사람을 이 번호로 바꿔 넣음)
     "person_hold_sec": 1.0,           # 위험 구역 안에 이만큼 머물면 알람 TODO(현장)
     "gap_tolerance_sec": 0.5,         # 검출이 잠깐 끊겨도 머무름을 이어 셈
     "group_cooldown_sec": 60.0,       # 묶음 쿨다운(12/17 사용자 확인 60초, 카메라별 cooldown_sec도 60초)
@@ -10627,11 +10656,11 @@ def person_pass_model(events):
     return seaside_person_model() if SEASIDE_PERSON_EVENT in events else None
 
 
-def hanjin_persons_as_topdown(rows):
-    """hanjin_cctv_v2 검출 중 사람 2종(person·signalman)만 topdown PERSON 번호로 바꿉니다(lowerbody는 11/26 결정으로 뺌).
+def hanjin_persons_as_topdown(rows, person_ids=HANJIN_PERSON_IDS):
+    """hanjin_cctv_v2 검출 중 사람 2종(person·signalman, 해측 전용 모델이면 person_ids)만 topdown PERSON 번호로 바꿉니다(lowerbody는 11/26 결정으로 뺌).
     단말 system_config.json에 lowerbody 점수 기준이 남아 있어도 여기서 걸러집니다. topdown 추적기·해측 판정·화면 표시를 그대로 씁니다."""
     det = detection_array(rows)
-    det = det[np.isin(det[:, 5].astype(int), HANJIN_PERSON_IDS)].copy()
+    det = det[np.isin(det[:, 5].astype(int), person_ids)].copy()
     det[:, 5] = TOPDOWN_CLASS_NAMES.index("PERSON")
     return det
 
@@ -13367,6 +13396,11 @@ def load_event_models(app, events):
         if key == TOPDOWN_MODEL:
             # 올린 topdown이 9클래스(이름표)인지 봅니다. 다르면 클래스 번호가 어긋나 경고합니다.
             check_topdown_class_count(app.event_models[key].raw_yolo_num_classes())
+        if key == SEASIDE_MODEL:
+            count = app.event_models[key].raw_yolo_num_classes()
+            if count != len(SEASIDE_CLASS_NAMES):   # 다른 모델이면 0번이 사람이 아니라 엉뚱한 물체로 알람함
+                logger.warning(f"[MODEL] SEASIDE 모델 클래스 수({count})가 {len(SEASIDE_CLASS_NAMES)}(사람·볼라드)이 아닙니다. "
+                               f"models.SEASIDE 파일을 확인하세요.")
         apply_class_confidences(app.event_models[key], key)
         # 단말 system_config.json의 점수 기준은 적힌 클래스만 써서, 11/29 전 파일이면 차량이 안 나옵니다.
         if key == HANJIN_MODEL and (NO_HELMET_EVENT in events or NO_VEST_EVENT in events) and not any(
@@ -13387,7 +13421,7 @@ def make_camera(app, ip, conf, cam_id):
 
 
 def run_camera_inference(app, cam, fr, source_fr=None):
-    """카메라에 설정된 이벤트가 쓰는 모델만 추론합니다. YT: topdown, 해측·안전모·조끼: 한진 사람 모델.
+    """카메라에 설정된 이벤트가 쓰는 모델만 추론합니다. YT: topdown, 안전모·조끼: 한진 사람 모델, 해측: seaside_person_model().
     topdown 검출은 topdown 이벤트가 없는 카메라(또는 모델을 못 올렸을 때) None입니다."""
     d_main_res = np.empty((0, 6))
     d_topdown = None
@@ -13409,6 +13443,8 @@ def run_camera_inference(app, cam, fr, source_fr=None):
                 cam.last_topdown_res = hanjin_persons_as_topdown(rows)
                 det = detection_array(rows)
                 cam.last_vehicle_res = det[np.isin(det[:, 5].astype(int), HANJIN_VEHICLE_IDS)]
+            elif key == SEASIDE_MODEL:   # 해측 전용 모델: 사람만 topdown PERSON으로(볼라드는 버림)
+                cam.last_topdown_res = hanjin_persons_as_topdown(model.infer(fr), SEASIDE_PERSON_IDS)
             else:
                 cam.last_topdown_res = detection_array(model.infer(fr))
             # 안전모 머리는 사람과 같은 프레임(같은 프레임의 원본 source_fr)에서 사람 머리 둘레만 잘라 찾습니다.
@@ -13579,7 +13615,7 @@ def main():
         run_wizard_groups(rtsp_list, camera_configs)
 
     models_cfg = SYS_CFG["models"]
-    # 설정된 이벤트가 쓰는 모델만 올립니다(event_model_keys). YT: topdown(같은 엔진을 같이 씀), 해측·안전모·조끼: 한진 사람 모델. 콘 NG의 side·cone은 첫 콘 프레임에서 ConeObserver가 올립니다.
+    # 설정된 이벤트가 쓰는 모델만 올립니다(event_model_keys). YT: topdown(같은 엔진을 같이 씀), 안전모·조끼: 한진 사람 모델, 해측: seaside_person_model(). 콘 NG의 side·cone은 첫 콘 프레임에서 ConeObserver가 올립니다.
     # 실행 중 cameras.json에 이벤트가 추가되면 load_event_models가 그때 모델을 올립니다.
     app = AppContext(models_cfg)
     event_models = app.event_models   # 같은 dict(load_event_models가 채움)
