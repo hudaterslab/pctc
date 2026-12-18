@@ -4730,6 +4730,10 @@ CONE_NG_DEFAULTS = dict(
     still_max_gap=0.6,     # ... with no detection gap longer than this inside the window (a terminal judging
                            # every 2-3rd frame of 7.5 fps leaves 0.40 s gaps)
     landed_sec=1.5,
+    chassis_gap_frac=0.0,  # 12/18: not landed while its bottom is this far (fraction of frame h) above the top of every
+                           # chassis under it (hanging over an empty chassis, 12/16 13:20 2호기 220: +0.36). Landed seen at
+                           # -0.04 (1호기) .. -0.10 (2호기): the side view puts the container bottom inside the chassis box.
+                           # No chassis box = video-only as before (1호기 212·213 rarely see one)
     lift_frac=0.03,        # bottom edge rising this much after landing (while not moving sideways) = lifted again
     height_tol_frac=0.06,  # while moving sideways the bottom may drift this much (perspective as the truck pulls
                            # away: 20-37 px seen); beyond it the container left the chassis height (spreader)
@@ -4770,6 +4774,7 @@ class ConeCameraObs:
     frame_wh: tuple
     containers: list              # [{'xyxy': [x1,y1,x2,y2], 'conf': float}]
     cones: list                   # [{'xyxy': ..., 'conf': float, 'object_index': index into containers}]
+    chassis: tuple = ()           # [{'xyxy': ..., 'conf': float}] side model chassis boxes (7-class side)
 
 
 class ConeCameraState:
@@ -4795,6 +4800,8 @@ class ConeCameraState:
         self.cone_ts = deque()        # (t, best corner-cone score) per sample
         self.cone_boxes = deque()     # (t, [{'xyxy', 'conf'}]) corner cones per sample, for the NG report
         self.entry = None             # first sighting: {'top': touched the top edge, 'cx': [min, max] since}
+        self.hang_t = None            # last time it was seen hanging above the chassis under it (chassis_gap_frac)
+        self.hang_logged = False
 
     @property
     def landed(self):
@@ -4873,7 +4880,18 @@ class ConeCameraState:
             came_down = bottom - self.min_bottom >= cfg['desc_min_frac'] * h or (e is not None and e['top'])
             if came_down and still_sideways:
                 self.descended = True
-            if self.descended and self._still(t, w, h):
+            gap = self._chassis_gap(c['xyxy'], bottom, o.chassis, h)
+            if gap is not None and gap > cfg['chassis_gap_frac']:
+                self.hang_t = t
+            # Not landed if it hung above the chassis anywhere in the stillness window (a frame missing the chassis
+            # box must not land it; 12/18 review. With no chassis box at all it lands on video alone, as before)
+            hung = self.hang_t is not None and t - self.hang_t <= cfg['landed_sec']
+            if self.descended and self._still(t, w, h) and hung and not self.hang_logged:
+                self.hang_logged = True
+                logger.info(f"[CONE_NG] {o.cam} 착지 미룸: 컨테이너가 샤시 위에 떠 있음(" + (
+                    f"샤시 위 끝 − 아래 끝 {gap:+.2f}, 화면 높이 비율)" if gap is not None and gap > cfg['chassis_gap_frac']
+                    else f"{t - self.hang_t:.1f}초 전, 지금 프레임은 샤시 안 보이거나 닿음)"))
+            if self.descended and self._still(t, w, h) and not hung:
                 self.anchor = (t, cx, bottom, sx1, sx2)
                 self.rest_t = t
             return
@@ -4924,6 +4942,14 @@ class ConeCameraState:
             return False
         j, b = self.cfg['landed_jump_frac'], self.box
         return abs(box[0] - b[0]) > j * w or abs(box[2] - b[2]) > j * w or abs(box[1] - b[1]) > j * h
+
+    @staticmethod
+    def _chassis_gap(box, bottom, chassis, h):
+        """(highest top of the chassis boxes under the container (overlapping >= 30% of its width) - its bottom) / h,
+        > 0 = it hangs above them. None = no chassis under it."""
+        bw = box[2] - box[0]
+        tops = [k['xyxy'][1] for k in chassis if min(box[2], k['xyxy'][2]) - max(box[0], k['xyxy'][0]) >= 0.3 * bw]
+        return (min(tops) - bottom) / h if tops else None
 
     def _stopped(self, t, shift, w):
         past = [p for p in self.shift_hist if p[0] <= t - self.cfg['stop_sec']]
@@ -5659,7 +5685,8 @@ class ConeNgDetector(SourceFrameDetector):
         containers, cones, others = observer.observe(image, keep_container=keep, with_cones=with_cones)
         observe_ms = (time.perf_counter() - t_obs) * 1000
         self.last_obs = {"fid": fid, "wh": (iw, ih), "containers": containers, "others": others, "image": image}
-        events, _ = self.group.update(camera_key, ConeCameraObs(camera_key, t, (iw, ih), containers, cones), image)
+        events, _ = self.group.update(camera_key, ConeCameraObs(
+            camera_key, t, (iw, ih), containers, cones, [o for o in others if o["cls"] == SIDE_CHASSIS_CLASS]), image)
         self._log_stats(camera_key, t, observe_ms, cones, self.group.fusion)
         self.overlay = self._make_overlay(observer, camera_key, (iw, ih), containers, cones, others, with_cones,
                                           t=round(t, 3))
