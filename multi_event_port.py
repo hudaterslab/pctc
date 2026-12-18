@@ -5825,6 +5825,10 @@ EARLY_DEPART_DEFAULTS = dict(
     chassis_gap_max=5.0,         # 가렸다 다시 보일 때 chassis_step_frac의 최대 몇 배까지 옮겨 있어도 이을지
     chassis_y_frac=0.05,         # 위·아래 끝이 기준에서 화면 높이의 이 비율 안(앞 차선 샤시는 더 크고 높게 보임)
     chassis_person_frac=0.02,    # 샤시 끝에서 이 안에 사람이 겹치면 그 끝은 안 씀
+    cut_near_frac=0.03,          # 앞 차선 차로 볼 상자: 아래 끝이 작업 샤시 아래 끝보다 화면 높이의 이만큼 넘게 아래(카메라에 더 가까움).
+                                 # 그 차(YT 헤드·다른 샤시·다른 컨테이너)가 샤시·컨테이너 상자 끝에 붙어 바깥으로 이어지면 그 끝은 잘린 것이라 안 씀
+                                 # (12/18 13:31 2호기 221: 지나가는 헤드가 샤시·컨테이너 오른쪽 끝을 같이 잘라 -249px·-165px로 알람.
+                                 # 그 헤드 아래 끝은 샤시보다 76~110px 아래(1080 기준), 같은 차선 차는 같은 땅에 서 있어 아래 끝이 비슷함)
     chassis_flow_agree=0.2,      # 샤시가 움직였을 때 띠 흐름이 샤시 이동의 이 비율(또는 화면 폭의 chassis_flow_min) 이상 같은 쪽이거나,
     chassis_flow_min=0.02,       # 컨테이너가 같은 쪽으로 샤시의 절반 이상 갔어야 셈
     chassis_still_min=0.4,       # 기준 때 샤시 무늬(세로 윤곽이 있는 블록)가 이 비율 이상 제자리에 남아 있으면 안 움직인 것으로 봄
@@ -5999,7 +6003,7 @@ class EarlyDepartChassisTrack:
         """관측 하나. 결과: chassis(지금 상자, 가려졌거나 기준이 없으면 None), shift(기준에서 간 px, 끝이 안 보이면 None),
         edge_hidden(보이는 끝을 사람이 가림), still(제자리에 남은 무늬 비율), state(edge·band·hidden·noref)."""
         cfg, (w, h) = self.logic, wh
-        self.w = w
+        self.w, self.h = w, h
         edges = self._edges(gray)
         boxes = [o["xyxy"] for o in others if o["cls"] == SIDE_CHASSIS_CLASS and o["conf"] >= cfg["chassis_conf"]]
         # 서 있는 샤시 찾기: 같은 자리에 chassis_ref_obs번. 화면을 가로질러 지나가는 샤시도 상자는 양 끝이 잘려 그대로이므로 무늬도 서 있어야 함
@@ -6050,13 +6054,34 @@ class EarlyDepartChassisTrack:
         self.state = "edge" if self.shift is not None else "band" if self.chassis is not None else \
             "noref" if self.ref is None else "hidden"
 
+    @staticmethod
+    def cut_ends(box, ref, blockers, floor, m):
+        """box의 (왼쪽, 오른쪽) 끝이 앞 차선으로 지나가는 차에 잘렸는지. 잘린 끝은 기준(ref)보다 안쪽으로 줄어 있고, 그 끝에
+        아래 끝이 floor보다 아래인(카메라에 더 가까운) 상자가 붙어서 바깥쪽으로 이어집니다. 트럭이 실제로 떠날 때 뒤쪽 끝은
+        뒤에 아무것도 없고, 앞쪽 끝(자기 헤드 쪽)은 바깥으로 나가므로 걸리지 않습니다."""
+        out = []
+        for i, inward in ((0, box[0] > ref[0]), (2, box[2] < ref[2])):
+            out.append(inward and any(
+                b[3] > floor and min(b[3], box[3]) > max(b[1], box[1]) and b[0] - m <= box[i] <= b[2] + m
+                and (b[0] < box[0] - m if i == 0 else b[2] > box[2] + m) for b in blockers))
+        return out
+
+    def blockers(self, others, containers=(), skip=None):
+        """끝을 자를 수 있는 다른 차 상자(YT 헤드·다른 샤시·잡은 것이 아닌 컨테이너). skip은 잡은 컨테이너 상자."""
+        cfg = self.logic
+        return [o["xyxy"] for o in others if o["xyxy"] is not self.chassis and (
+            (o["cls"] == SIDE_YT_HEADER_CLASS and o["conf"] >= cfg["header_conf"]) or o["cls"] == SIDE_CHASSIS_CLASS)] + \
+            [c["xyxy"] for c in containers if c["xyxy"] is not skip and c["conf"] >= cfg["container_conf"]]
+
     def _measure(self, others, w):
-        """지금 상자가 기준에서 옆으로 간 거리(shift)와 사람이 끝을 가렸는지(edge_hidden)."""
+        """지금 상자가 기준에서 옆으로 간 거리(shift)와 사람·지나가는 차가 끝을 가렸는지(edge_hidden)."""
         cfg, c, r = self.logic, self.chassis, self.ref
         e, m = float(cfg["chassis_edge_px"]), cfg["chassis_person_frac"] * w
+        veh = self.cut_ends(c, r, self.blockers(others), r[3] + float(cfg["cut_near_frac"]) * self.h, m)
         # 사람이 가린 끝은 상자가 줄어든 것이라 안 씀(12/09 15:31 223: 걸어가는 작업자를 따라 왼쪽 끝이 530px 감)
         hid = [any(o["cls"] == SIDE_PERSON_CLASS and o["xyxy"][0] - m <= c[i] <= o["xyxy"][2] + m
-                   and min(o["xyxy"][3], c[3]) > max(o["xyxy"][1], c[1]) for o in others) for i in (0, 2)]
+                   and min(o["xyxy"][3], c[3]) > max(o["xyxy"][1], c[1]) for o in others) or v
+               for i, v in zip((0, 2), veh)]
         cut = (max(c[0], r[0]) <= e, min(c[2], r[2]) >= w - e)   # 기준·지금 모두 화면 끝에서 잘린 끝
         d = [c[i] - r[i] for i, k, hd in zip((0, 2), cut, hid) if not k and not hd]
         self.edge_hidden = not d and any(hid)
@@ -6172,6 +6197,13 @@ class EarlyDepartCamState:
         cont, cont_shift = (best["xyxy"] if best else None), None
         if occluded:
             self.cont_ref = None   # 앞 차선 YT의 컨테이너를 잡은 컨테이너로 잇지 않게
+        elif cont is not None and has_chassis and self.cont_ref is not None and any(EarlyDepartChassisTrack.cut_ends(
+                cont, self.cont_ref, track.blockers(others, containers, cont),
+                (track.ref[3] if track.ref is not None else cont[3] + 0.4 * (cont[3] - cont[1])) + float(cfg["cut_near_frac"]) * h,
+                cfg["chassis_person_frac"] * w)):
+            # 앞 차선으로 지나가는 차가 컨테이너 상자 끝을 잘랐음: 줄어든 만큼을 이동으로 세지 않고 이번 관측은 건너뜁니다
+            # (샤시 끝도 같이 잘려 둘이 '같은 쪽으로 갔다'고 맞아떨어짐, 12/18 13:31 2호기 221)
+            info["container_cut"] = True
         elif cont is not None:
             self.cont_last = cont
             if hoist_moving or best["conf"] < cfg["cont_move_conf"]:
