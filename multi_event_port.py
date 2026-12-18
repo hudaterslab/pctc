@@ -8199,6 +8199,10 @@ class YTGridZones:
                     logger.info(f"[YT GRID] {self.name} 차선 {k['lane']} {k['kind']} {tid} {where}")
                     if len(e["exit"]) == 2:
                         self._entry_set(k["lane"], False, t, "헤드·뒷부분(샤시·YT 위 컨테이너) 둘 다 출구 쪽 화면 끝으로 나감")
+                    elif store == "exit" and k["kind"] == "chassis" and (k["lane"], "head") not in left:
+                        # 뒷부분이 출구로 나갔고 헤드가 안 보임: 헤드는 서 있을 때부터 화면 밖이라 나감 기록이 없음(12/18, 216 12/16 13:18:15
+                        # 짐 실은 YT가 떠난 뒤 30초(entry_lost_sec) 동안 빈 차선에 작업구역이 남아 울림)
+                        self._entry_set(k["lane"], False, t, "뒷부분(샤시·YT 위 컨테이너)이 출구 쪽 화면 끝으로 나감(헤드는 화면 밖)")
                     elif len(e["back"]) == 2:
                         self._entry_set(k["lane"], False, t, "후진 이탈: 헤드·뒷부분 둘 다 입구 쪽 화면 끝으로 나감")
                         self._forget(k["lane"], t)
