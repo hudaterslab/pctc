@@ -4800,6 +4800,8 @@ class ConeCameraState:
         self.cone_ts = deque()        # (t, best corner-cone score) per sample
         self.cone_boxes = deque()     # (t, [{'xyxy', 'conf'}]) corner cones per sample, for the NG report
         self.entry = None             # first sighting: {'top': touched the top edge, 'cx': [min, max] since}
+        self.hang_t = None            # last time it was seen hanging above the chassis under it (chassis_gap_frac)
+        self.hang_logged = False
 
     @property
     def landed(self):
@@ -4878,7 +4880,18 @@ class ConeCameraState:
             came_down = bottom - self.min_bottom >= cfg['desc_min_frac'] * h or (e is not None and e['top'])
             if came_down and still_sideways:
                 self.descended = True
-            if self.descended and self._still(t, w, h) and not self._above_chassis(c['xyxy'], bottom, o.chassis, h):
+            gap = self._chassis_gap(c['xyxy'], bottom, o.chassis, h)
+            if gap is not None and gap > cfg['chassis_gap_frac']:
+                self.hang_t = t
+            # Not landed if it hung above the chassis anywhere in the stillness window (a frame missing the chassis
+            # box must not land it; 12/18 review. With no chassis box at all it lands on video alone, as before)
+            hung = self.hang_t is not None and t - self.hang_t <= cfg['landed_sec']
+            if self.descended and self._still(t, w, h) and hung and not self.hang_logged:
+                self.hang_logged = True
+                logger.info(f"[CONE_NG] {o.cam} 착지 미룸: 컨테이너가 샤시 위에 떠 있음(" + (
+                    f"샤시 위 끝 − 아래 끝 {gap:+.2f}, 화면 높이 비율)" if gap is not None and gap > cfg['chassis_gap_frac']
+                    else f"{t - self.hang_t:.1f}초 전, 지금 프레임은 샤시 안 보이거나 닿음)"))
+            if self.descended and self._still(t, w, h) and not hung:
                 self.anchor = (t, cx, bottom, sx1, sx2)
                 self.rest_t = t
             return
@@ -4930,12 +4943,13 @@ class ConeCameraState:
         j, b = self.cfg['landed_jump_frac'], self.box
         return abs(box[0] - b[0]) > j * w or abs(box[2] - b[2]) > j * w or abs(box[1] - b[1]) > j * h
 
-    def _above_chassis(self, box, bottom, chassis, h):
-        """Chassis boxes under the container (overlapping >= 30% of its width) all start below its bottom edge: it still
-        hangs over the chassis, not landed."""
+    @staticmethod
+    def _chassis_gap(box, bottom, chassis, h):
+        """(highest top of the chassis boxes under the container (overlapping >= 30% of its width) - its bottom) / h,
+        > 0 = it hangs above them. None = no chassis under it."""
         bw = box[2] - box[0]
         tops = [k['xyxy'][1] for k in chassis if min(box[2], k['xyxy'][2]) - max(box[0], k['xyxy'][0]) >= 0.3 * bw]
-        return bool(tops) and min(tops) - bottom > self.cfg['chassis_gap_frac'] * h
+        return (min(tops) - bottom) / h if tops else None
 
     def _stopped(self, t, shift, w):
         past = [p for p in self.shift_hist if p[0] <= t - self.cfg['stop_sec']]
