@@ -621,6 +621,10 @@ def load_system_config():
         "gui": {"display": ":0", "xauthority": ""},
         "OUTPUT_RETENTION_DAYS": 14,
         "OUTPUT_CLEANUP_INTERVAL_SEC": 86400,
+        # 이벤트 폴더(CCTV_EVENT_ALERT/events) 용량 상한(GB, 12/17). 넘으면 오래된 파일부터 지우고 정리를 1시간마다 합니다. 0이면 끔.
+        "event_max_gb": 80,
+        # 원본 저장 요청(request_raw_clip, 12/17). 켜면 따로 도는 raw_clip.py가 그 순간 카메라 원본을 ~/raw_clips에 남깁니다.
+        "raw_clip": {"enabled": False},
         "INTERACTIVE_INPUT_GUARD_SEC": 0.35,
         "VISUAL_ALARM_DURATION": 5.0
     }
@@ -800,6 +804,57 @@ def run_output_retention_cleanup(retention_days):
     """이벤트 산출물(사진·영상·기록)과 실행 로그를 보관 기간만큼만 남깁니다."""
     cleanup_old_files(EVENT_ROOT_DIR, retention_days, "이벤트 산출물")
     cleanup_old_files(LOG_DIR, retention_days, "실행 로그")
+    cleanup_event_size(float(SYS_CFG["event_max_gb"]))
+
+def cleanup_event_size(max_gb, busy_sec=3600.0):
+    """이벤트 폴더(EVENT_ROOT_DIR/events)가 max_gb를 넘으면 오래된 파일부터 지웁니다. 로그(EVENT_ROOT_DIR/logs)는 보지 않고,
+    busy_sec 안에 고친 파일(녹화·변환·전송 중일 수 있음)은 지우지 않습니다. 빈 폴더는 다음 cleanup_old_files가 정리합니다."""
+    if max_gb <= 0:
+        return
+    files = []
+    for dirpath, _, filenames in os.walk(os.path.join(EVENT_ROOT_DIR, "events")):
+        for filename in filenames:
+            try:
+                st = os.lstat(os.path.join(dirpath, filename))
+                files.append((st.st_mtime, st.st_size, os.path.join(dirpath, filename)))
+            except OSError:
+                continue
+    total, limit, removed = sum(f[1] for f in files), max_gb * 1e9, 0
+    if total <= limit:
+        return
+    before, newest = total, time.time() - busy_sec
+    for mtime, size, path in sorted(files):
+        if total <= limit or mtime > newest:
+            break
+        try:
+            os.remove(path)
+            total, removed = total - size, removed + 1
+        except OSError as e:
+            logger.warning(f"[Retention] 용량 정리 삭제 실패: {path} | {e}")
+    logger.info(f"[Retention] 이벤트 폴더 {before / 1e9:.1f}GB가 상한 {max_gb:g}GB를 넘어 오래된 파일 {removed}개 삭제 → {total / 1e9:.1f}GB")
+
+RAW_CLIP_REQ_DIR = "/dev/shm/cctv_clip/req"   # raw_clip.py REQ_DIR과 같아야 함
+
+def request_raw_clip(kind, event, cams, t, info=None, monotonic=False):
+    """원본 저장기(raw_clip.py)에 저장 요청 파일 하나를 남깁니다(raw_clip.enabled가 꺼져 있으면 아무것도 안 함).
+    kind: alarm(알람)·near(날 뻔함)·landing(착지 표본), cams: 카메라 키들, t: 그 순간의 시각(time.time(), time.monotonic()이면 monotonic=True).
+    저장 구간·한도는 저장기가 정합니다. 실패해도 감지를 막지 않습니다."""
+    if not SYS_CFG["raw_clip"]["enabled"]:
+        return
+    try:
+        if monotonic:
+            t = time.time() - (time.monotonic() - t)
+        os.makedirs(RAW_CLIP_REQ_DIR, exist_ok=True)
+        if len(os.listdir(RAW_CLIP_REQ_DIR)) >= 200:   # 저장기가 안 돌면 쌓이므로 여기서 멈춤
+            logger.warning(f"[RAW CLIP] 요청이 200개 쌓여 버립니다(raw_clip.py가 도는지 볼 것). {kind} {event}")
+            return
+        path = os.path.join(RAW_CLIP_REQ_DIR, f"{time.time_ns()}_{threading.get_ident()}")
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(to_json_safe({"kind": kind, "event": event, "cams": list(cams), "t": float(t), "info": info or {}}),
+                      f, ensure_ascii=False)
+        os.replace(path + ".tmp", path + ".json")
+    except Exception as e:
+        logger.warning(f"[RAW CLIP] 저장 요청 실패({kind} {event}): {e}")
 
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 os.environ["QT_QPA_PLATFORM"] = "xcb"
@@ -5453,7 +5508,7 @@ class ConeNgGroup(EventGroup):
         self.fusion = ConeNgFusion(cfg.get("logic") or {})
         self.pending = defaultdict(list)     # 카메라 -> 그 카메라가 낼 이벤트
         self.ocr_frames = defaultdict(list)  # 카메라 -> [{'t', 'area', 'box', 'crop', 'offset'}] (이번 세션)
-        self._ocr_session = None
+        self._ocr_session = self._raw_session = None
         # 세션마다: 착지 OCR 예약 (결과 폴더, Future), 콘을 본 카메라, 4분할 영상을 만들었는지
         self._session = None
         self.landed_ocr = None
@@ -5503,6 +5558,16 @@ class ConeNgGroup(EventGroup):
                     evidence = f" cone_evidence={e['cone_evidence']}" if e.get("cone_evidence") else ""
                     logger.info(f"[CONE_NG] group={self.name} {e['type']} session={e['session']} t={e['t']} "
                                 f"cone_cams={e['cone_cams']} move_cams={e['move_cams']}{evidence}")
+                    strong = any(v and (v["standing_strong"] or v["carried_hits"]) for v in (e.get("cone_evidence") or {}).values())
+                    if e["type"] == "DEPARTED_OK" and (self.cone_cams or strong):   # 콘이 보였는데 NG는 아님
+                        request_raw_clip("near", CONE_NG_EVENT, self.members or [self.name], e["t"],
+                                         {"reason": "cone_seen_departed_ok", "session": e["session"],
+                                          "cone_cams": sorted(self.cone_cams), "cone_evidence": e.get("cone_evidence")}, monotonic=True)
+            landed = [s.anchor[0] for s in self.fusion.cams.values() if s.landed and s.departed_t is None]
+            if landed and self._raw_session != self.fusion.session:   # 착지 표본(세션마다 한 번)
+                self._raw_session = self.fusion.session
+                request_raw_clip("landing", CONE_NG_EVENT, self.members or [self.name], min(landed),
+                                 {"reason": "landed", "session": self.fusion.session}, monotonic=True)
             self._landed_ocr(obs.t)
             self._group_video(obs.t)
             out = self.pending.pop(camera_key, [])
@@ -10254,6 +10319,8 @@ class YTZonePersonDetector(_YTDetectorBase):
             if hold / 2 <= stayed < hold:
                 logger.info(f"[YT ZONE] cam={camera_key} 사람 tid={tid} 위험구역에 {stayed:.1f}초 머물다 {reason}"
                             f"(기준 {hold:g}초)")
+                request_raw_clip("near", YT_ZONE_PERSON_EVENT, [camera_key], since + stayed,
+                                 {"reason": "left_before_hold", "tid": tid, "inside_sec": round(stayed, 2), "person_hold_sec": hold})
 
 
 def yt_draw_zones(image, snapshot, shapes, scale=(1.0, 1.0), ui=1.0):
@@ -10651,6 +10718,9 @@ class SeaSidePersonDetector(TopdownDetector):
             stayed = s["last"] - s["since"]
             if t - s["last"] > gap and hold / 2 <= stayed < hold:
                 logger.info(f"[SEASIDE] cam={cam_key} 사람 tid={tid} 위험 구역에 {stayed:.1f}초 머물다 나감(기준 {hold:g}초)")
+                request_raw_clip("near", SEASIDE_PERSON_EVENT, getattr(self.group, "members", None) or [cam_key], s["last"],
+                                 {"reason": "left_before_hold", "cam": cam_key, "tid": tid, "inside_sec": round(stayed, 2),
+                                  "person_hold_sec": hold}, monotonic=True)
         self.inside = {tid: s for tid, s in self.inside.items() if t - s["last"] <= gap}
         return triggered
 
@@ -11175,6 +11245,12 @@ class NoHelmetDetector(TopdownDetector):
         for session in self.sessions:
             if (session['last_tid'] in self.red_helmet_tids or session['last_tid'] in self.in_vehicle_tids
                     or now - session['start_time'] > self.window_sec):
+                streaks = [round(b - a, 2) for a, b in session['streaks'] if b - a >= self.min_streak_sec]
+                if (streaks and not session['triggered'] and session['last_tid'] not in self.red_helmet_tids
+                        and session['last_tid'] not in self.in_vehicle_tids):   # 세던 시간이 모자란 채 끝남
+                    request_raw_clip("near", self.event_name, [kwargs.get('camera_key')], session['last_seen_time'],
+                                     {"reason": "total_valid_sec_short", "tid": session['last_tid'], "valid_streaks": streaks,
+                                      "trigger_total_sec": self.trigger_total_sec})
                 continue
             valid = [end - start for start, end in session['streaks'] if end - start >= self.min_streak_sec]
             if not session['triggered'] and sum(valid) >= self.trigger_total_sec:
@@ -12109,6 +12185,11 @@ class Camera:
                     self.alerted.setdefault(tid, set()).add(ename)
                     self._alerted_seen[tid] = now
                     self.last_evt_t[cool_key] = now
+                    request_raw_clip("alarm", ename,   # 콘·해측은 묶음 전체, 나머지는 이 카메라
+                                     (handler.group.members if ename in (CONE_NG_EVENT, SEASIDE_PERSON_EVENT) else None)
+                                     or [self.camera_key], now,
+                                     {"event_id": event_id, "cam": self.camera_key, "reason": decision_trace.get("reason"),
+                                      "score": max((o["score"] for o in objects_meta), default=None)})
 
                     newly_triggered_events.append({
                         'event_id': event_id,
@@ -13757,6 +13838,8 @@ def main():
 
     output_retention_days = float(SYS_CFG["OUTPUT_RETENTION_DAYS"])
     output_cleanup_interval_sec = float(SYS_CFG["OUTPUT_CLEANUP_INTERVAL_SEC"])
+    if float(SYS_CFG["event_max_gb"]) > 0:   # 단말 설정 파일에는 86400이 적혀 있어 여기서 1시간으로 줄임
+        output_cleanup_interval_sec = min(output_cleanup_interval_sec, 3600.0)
     last_output_cleanup_time = time.time()
     run_output_retention_cleanup(output_retention_days)
 
@@ -13796,7 +13879,8 @@ def main():
             start_time = time.time()
 
             if output_cleanup_interval_sec > 0 and (start_time - last_output_cleanup_time) >= output_cleanup_interval_sec:
-                run_output_retention_cleanup(output_retention_days)
+                # 메인 루프가 카메라 화면을 넘기므로, 폴더를 훑는 동안 감지가 멈추지 않게 따로 돌립니다.
+                threading.Thread(target=run_output_retention_cleanup, args=(output_retention_days,), daemon=True).start()
                 last_output_cleanup_time = start_time
 
             if loop_count > 0 and loop_count % 45 == 0 and os.path.exists(config_file):
