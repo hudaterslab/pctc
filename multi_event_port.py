@@ -7827,6 +7827,12 @@ class VisionCraneState:
             return None
         return g is not None and (e is None or g >= e)
 
+    def surely_empty(self, t):
+        """빈 스프레더가 확실함: 3초 안에 빈 SPREADER를 봤고 YT_LANE_ACTIVE_SEC 동안 들기 상자가 한 번도 없음. 20ft 들기를 가끔 빈 SPREADER로
+        잡아서 grab False 한 번으로는 못 믿음. 들기 종류를 못 내는 9클래스 모델은 늘 거짓."""
+        return bool((self.grab_model or TOPDOWN_HAS_GRAB) and self.empty_at is not None and t - self.empty_at <= 3.0
+                    and (self.grab_at is None or t - self.grab_at > YT_LANE_ACTIVE_SEC))
+
     def _descending(self, t, ln):
         """스프레더가 실제로 내려오는 중인지: 최근 4초 중 가장 높던 s보다 pass_chassis_desc_drop 넘게 낮고, 그때부터 차선 쪽 끝이
         차선 쪽으로 같이 움직였음(pass_chassis_desc_move). 지도 값이 없거나 원근 이동이 없는 차선은 s만 봅니다."""
@@ -7889,7 +7895,8 @@ class VisionCraneState:
                            and standing[a + 2] - standing[a] >= float(cfg["vision_nohead_full_ratio"]) * length)
                 if head_ok:
                     shift = (standing[a] - f[a]) if side < 0 else (f[a + 2] - standing[a + 2])
-            counting = self.state in self.HIT_COUNT or (self.state == self.CARRY_HIGH and cfg.get("vision_hit_carry_high"))
+            counting = self.state in self.HIT_COUNT or (self.state == self.CARRY_HIGH and cfg.get("vision_hit_carry_high")
+                                                           and not self.surely_empty(t))   # 246 12/20 08:37: YT에 실린 컨테이너를 든 것으로 봄
             if (counting and head_ok
                     and shift >= float(cfg["vision_min_shift"]) * L0):
                 self.hit_since = self.hit_since if self.hit_since is not None else t
@@ -8519,6 +8526,10 @@ class YTGridZones:
                     head_on = hds_on = False   # 내려놓은(또는 빈 스프레더가 올라간) 뒤 스프레더가 그 차선을 떠나기 전: 같은 작업이라 단계 규칙으로 안 켬
                 elif cargo == "LOAD":
                     head_on, hds_on = False, self.phase == "rise" and state == "LOAD_LIFT"
+                elif plc_cargo is False and cargo is None and self.op == "UNKNOWN" and self.phase == "approach" and not held and va.surely_empty(t):
+                    # 작업을 모르는데 확실히 빈 스프레더가 다가옴: 떨어질 컨테이너가 없어 양하처럼 켜지 않음(246·216 12/20 08:24~08:37).
+                    # 빈 샤시를 봤거나(양하일 수 있음) 착지했거나 컨테이너를 들고 올라가면 단계 규칙대로 켬
+                    hds_on = False
             else:
                 by_yt = self.flow is not None or cargo == "LOAD" or (cargo == "DISCHARGE" and vs.get("grab") is True)
                 if by_yt:
