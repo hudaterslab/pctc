@@ -7605,6 +7605,7 @@ class VisionCraneState:
         self.grab_at = self.empty_at = None   # 마지막으로 짐 집은 / 빈 스프레더를 고른 시각
         self.grab_size = None                 # 짐 크기("20"/"40")
         self.cut_logged = None                # 고정물 잘라 낸 띠를 버린 로그를 마지막으로 남긴 시각(1분에 한 줄)
+        self.dirs = {}                        # 차선 id → YT가 실제로 달리는 방향(격자가 씀, YTGridZones.work_dir)
         self.nohead = {}                      # 차선 id → 진행 방향: 헤드가 출구로 나가 샤시만 남은 차량진입 차선(격자가 씀, grid_entry_state)
 
     def _clean(self, box):
@@ -7874,7 +7875,7 @@ class VisionCraneState:
             # 기준 자리 R: 그 차선에 선 샤시·컨테이너, 없으면 배운 착지 상자. 예상 착지 자리 F가 R보다 헤드 쪽으로 착지 길이 ×
             # vision_min_shift 넘게 나가고 헤드와 vision_min_ioa 넘게 겹칠 때만 셈. 겹침만 보면 원근으로 샤시 끝에 걸쳐 잡힌 헤드가
             # 정상 하역에서도 F 안에 들어감(12/09 236 09:03 샤시 위 끝 헤드 상자 겹침 0.98, 216 차선 아래 헤드 0.4).
-            # 헤드를 못 보면(vision_nohead_chassis): 그 차선에 선 온 샤시(반 길이 물체 제외)의 헤드 쪽 끝(lane_dir)으로 나간 거리만 봄.
+            # 헤드를 못 보면(vision_nohead_chassis): 그 차선에 선 온 샤시(반 길이 물체 제외)의 헤드 쪽 끝(dirs, 모르면 lane_dir)으로 나간 거리만 봄.
             head = self._standing(self.heads, ln["id"], t)
             standing = self._standing(self.bases, ln["id"], t) or self._held_base(ln["id"], t)
             base = standing or (ln["landing"].get(self.size) or chassis)
@@ -7890,7 +7891,7 @@ class VisionCraneState:
                 ioa = _yt_intersection(head, f) / max(_yt_box_area(head), 1e-6)
                 head_ok = ioa >= float(cfg["vision_min_ioa"])
             else:
-                side = self.nohead.get(ln["id"]) or int(cfg.get("lane_dir") or 0)
+                side = self.dirs.get(ln["id"]) or int(cfg.get("lane_dir") or 0)   # 12/20: 설정은 위인데 1·3호기 YT는 대부분 아래로 들어옴
                 head_ok = ((bool(cfg.get("vision_nohead_chassis")) or ln["id"] in self.nohead) and side != 0 and standing is not None and f is not None
                            and standing[a + 2] - standing[a] >= float(cfg["vision_nohead_full_ratio"]) * length)
                 if head_ok:
@@ -8042,7 +8043,7 @@ class YTGridZones:
         정해졌으면 그 방향(grid_entry_state, 그 YT가 들어온 화면 끝의 반대쪽이 앞), 아니면 lane_dir()(달린 YT 투표·설정값).
         투표·설정값만 쓰면 재시작 직후나 차선을 평소와 반대로 쓰는 작업에서 반대쪽 끝 헤드를 기억함(12/10 236 21:34, 12/16 사용자)."""
         if self.cfg.get("grid_op_from_yt") and self.cfg.get("grid_entry_state"):
-            e = self.entry.get(lid or (self.flow[0] if self.flow is not None else self.wl)) or {}
+            e = self.entry.get(lid if lid is not None else (self.flow[0] if self.flow is not None else self.wl)) or {}
             if e.get("on") and e.get("dir"):
                 return e["dir"]
         return self.lane_dir()
@@ -8338,6 +8339,7 @@ class YTGridZones:
             elif t - e["seen"] > lost:
                 self._entry_set(lid, False, t, f"{lost:g}초 넘게 차선에 YT 안 보임")
         self.vision.nohead = {lid: e["dir"] for lid, e in self.entry.items() if e["on"] and e["dir"] and "head" in e["exit"]}
+        self.vision.dirs = {ln["id"]: self.work_dir(ln["id"]) for ln in self.vision.lanes}
 
     # ---------- 판정 ----------
     def update(self, t, drop, objects, frame_size, plc_cargo=False):
