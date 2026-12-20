@@ -7467,18 +7467,19 @@ class _YTUnit:
                     hit = {"reason": "head_under_load", "box": list(box), "ioa": round(ioa, 3), "source": source}
             elif _yt_intersection(self.chassis_box, F) > 0:
                 # shortcut: 세로 차선(226)만 봅니다(F와 같음). 가로 차선 카메라에 쓰려면 x 끝으로 바꿉니다.
-                # head_end(plc_drop): 헤드가 붙는 샤시 끝만 봄("top" 화면 위, "bottom" 아래, 없으면 양쪽). 226은 헤드가 늘 위쪽이라
-                # "top"(11/29 재생 746/746). 양쪽을 보면 40ft 샤시 뒤에 내린 20ft가 샤시 뒤쪽을 가려 샤시가 짧게 잡힐 때 뒤 끝으로
-                # 오알람(11/29 02:45). 반대 방향 YT가 나오면 다시 봄(사용자 11/29).
+                # head_end: 헤드가 붙는 샤시 끝만 봄("top" 화면 위, "bottom" 아래, 없으면 양쪽). PLC 방식은 update가 그 차선 YT의
+                # 진행 방향으로 정함(12/19, 방향을 모르면 plc_drop 설정값). 양쪽을 보면 40ft 샤시 뒤에 내린 20ft가 샤시 뒤쪽을 가려 샤시가 짧게 잡힐 때 뒤 끝으로
+                # 오알람(11/29 02:45).
                 top, bottom = self.chassis_box[1] - F[1], F[3] - self.chassis_box[3]
                 over = {"top": top, "bottom": bottom}.get(drop.get("head_end"), max(top, bottom))
                 if self.drop_logged != drop["carry"]:
                     self.drop_logged = drop["carry"]
                     logger.info(f"[YT] {self.name} YT{self.uid} 낙하 위치가 샤시에 걸리는데 헤드를 못 봐 헤드압착 판정 못 함: "
-                                f"짐이 샤시 끝 밖으로 {over:.0f}px 나가는지로 봄(기준 {drop['overhang_px']:.0f}px)")
+                                f"컨테이너가 샤시 끝 밖으로 {over:.0f}px 나가는지로 봄(기준 {drop['overhang_px']:.0f}px, "
+                                f"헤드 쪽 {drop.get('head_end') or '모름'})")
                 if over >= drop["overhang_px"]:
                     hit = {"reason": "head_unseen_overhang", "box": list(self.chassis_box), "overhang_px": round(over, 1),
-                           "source": "unseen"}
+                           "source": "unseen", "head_end": drop.get("head_end")}
         if hit is None:
             self.drop = self.drop_since = None
             return
@@ -8029,12 +8030,12 @@ class YTGridZones:
         v = sum(self.votes)
         return (1 if v > 0 else -1) if abs(v) >= 2 else (int(self.cfg.get("lane_dir") or 0) or None)
 
-    def work_dir(self):
-        """하차 구역이 쓸 진행 방향(+1 화면 아래가 앞, -1 위): 작업 차선(양하작업 차선, 없으면 마지막 작업 차선)에 차량진입이 켜져 방향이
+    def work_dir(self, lid=None):
+        """하차 구역이 쓸 진행 방향(+1 화면 아래가 앞, -1 위): 차선 lid(없으면 양하작업 차선, 그것도 없으면 마지막 작업 차선)에 차량진입이 켜져 방향이
         정해졌으면 그 방향(grid_entry_state, 그 YT가 들어온 화면 끝의 반대쪽이 앞), 아니면 lane_dir()(달린 YT 투표·설정값).
         투표·설정값만 쓰면 재시작 직후나 차선을 평소와 반대로 쓰는 작업에서 반대쪽 끝 헤드를 기억함(12/10 236 21:34, 12/16 사용자)."""
         if self.cfg.get("grid_op_from_yt") and self.cfg.get("grid_entry_state"):
-            e = self.entry.get(self.flow[0] if self.flow is not None else self.wl) or {}
+            e = self.entry.get(lid or (self.flow[0] if self.flow is not None else self.wl)) or {}
             if e.get("on") and e.get("dir"):
                 return e["dir"]
         return self.lane_dir()
@@ -9290,6 +9291,14 @@ class YTDischargeMonitor:
                 self._spreader_units(spreaders, t, frame_size, matched, cfg)
             target = yt_plc_target(plc, lane, cfg) if frame_size else None
             drop = self._plc_drop(t, plc, frame_size)
+            if drop is not None and self.grid is not None:
+                # 헤드가 붙는 샤시 끝 = 그 차선 YT의 실제 진행 방향 쪽. 설정값(plc_drop head_end)은 방향을 모를 때만(226 12/19: 설정은 "bottom"인데
+                # 10시부터 YT가 위로 들어와 샤시 뒤에 내리는 20ft를 헤드 위로 보고 22:04~23:43에 20건 울림)
+                self.grid._scale(frame_size)
+                gl = self.grid.plc_lane(drop["T"], drop["box"])
+                d = self.grid.work_dir(f"{gl[0][0]}-{gl[0][1]}") if gl else None   # 트롤리가 어느 차선인지 모르면 다른 차선 방향을 빌리지 않음
+                if d:
+                    drop["head_end"] = "bottom" if d > 0 else "top"
             if self.grid is not None and frame_size:
                 mode = "vision" if drop is None and target is None else "plc"
                 if self._mode not in (None, mode) and cfg.get("grid_entry_state"):
