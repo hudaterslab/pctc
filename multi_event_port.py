@@ -8193,8 +8193,9 @@ class YTGridZones:
                 self._flow_end(t, f"차량진입 꺼짐: {why}")
 
     def _forget(self, lid, t):
-        """차선 lid의 헤드 기억(격자 head_mem, VisionCraneState heads·bases)을 지움(다음 YT·후진 이탈)."""
-        self.head_mem, self.head_gone = None, t
+        """차선 lid의 헤드 기억(격자 head_mem, VisionCraneState heads·bases)을 지움(다음 YT·나감). head_mem은 하나뿐이라 옆 차선 것이면 남김."""
+        if self.head_mem is None or (self._band_plc if isinstance(lid, str) else self._band)(self.head_mem[1]) in (lid, None):
+            self.head_mem, self.head_gone = None, t
         self.vision.heads.pop(lid, None)
         self.vision.bases.pop(lid, None)
 
