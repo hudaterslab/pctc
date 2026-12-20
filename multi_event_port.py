@@ -6929,6 +6929,17 @@ def _yt_intersection(a, b):
     return _yt_box_area([max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])])
 
 
+def yt_roi_sides(poly, y):
+    """ROI 다각형의 높이 y에서 왼쪽·오른쪽 선 x. y가 다각형 위아래를 벗어나면 가장 가까운 끝에서 잽니다."""
+    ys = [p[1] for p in poly]
+    y = min(max(y, min(ys)), max(ys))
+    xs = []
+    for (x1, y1), (x2, y2) in zip(poly, poly[1:] + poly[:1]):
+        if min(y1, y2) <= y <= max(y1, y2):
+            xs += [x1, x2] if y1 == y2 else [x1 + (x2 - x1) * (y - y1) / (y2 - y1)]
+    return min(xs), max(xs)
+
+
 def _yt_center(box):
     return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
 
@@ -7968,6 +7979,7 @@ class YTGridZones:
         self.ytlog, self.yt_last = {}, {}      # (grid_op_from_yt) 차선 id → (t, 실은 것 "LOAD"/"DISCHARGE") 기록 / YT를 마지막으로 본 시각
         self.half_t = {}                       # (grid_op_from_yt) 차선 id → 반 샤시(YT_CHASSIS_HALF, 20ft 하나 더 실을 자리)를 마지막으로 본 시각
         self.flow = None                       # 양하작업 [차선 id, 시작 시각]
+        self.sure_t = -1e9                     # 양하작업을 켠 스프레더가 진짜로 확인된 마지막 시각(아래 zones wait)
         self.fwd = {}                          # 추적 번호 → (상자, 방향): 앞으로 달리는 YT(양하작업 해제)
         # (grid_entry_state) 차선 id → 차량진입 상태 / 추적 번호 → 처음·마지막 상자·2초 기록 / (차선, 클래스 이름) → 가운데 기록(섬)
         self.entry, self.etrk, self.estill = {}, {}, {}
@@ -8754,11 +8766,17 @@ class YTGridZones:
         work = self._work_box()
         nc, nr = min(int(size[0]), self.ncols), min(int(size[1]), self.rows)
         hl = float(self.cfg.get("head_len_px", 75.0)) * self.sy
+        # 지금(3초 안) 보이는 헤드만: 들어올 때 입구 쪽에서 본 옛 헤드로 막으면 화면 밖에 선 진짜 헤드 쪽 칸이 없어짐(12/19 리뷰, 사람 놓침 재현)
+        headed = [u["chassis_box"] for u in units if u["chassis_source"] != "chassis_only"
+                  and u.get("head_seen_ago") is not None and u["head_seen_ago"] <= 3.0]
         add = []
         for u in units:
             if not u["armed"] or u["chassis_source"] != "chassis_only":
                 continue
             cb = u["chassis_box"]
+            if any(_yt_intersection(cb, b) >= 0.5 * min(_yt_box_area(cb), _yt_box_area(b)) and self._ground_lane(cb) == self._ground_lane(b)
+                   for b in headed):
+                continue   # 헤드를 본 YT에 실린 컨테이너가 따로 잡힌 것(216 12/19 14:19:41: 헤드는 아래인데 화면 위 끝에 하차 칸)
             if _yt_intersection(cb, work) <= 0:
                 continue   # 작업 칸에 안 걸린 YT(옆 차선에 선 것)
             top, bottom = cb[1] <= hl, cb[3] >= self.H - hl
@@ -9047,11 +9065,12 @@ class YTGridZones:
         box = drop.get("box") or v.get("F")
         if v["hds_on"] and v["D"]:
             work = self.quad(*v["D"])
+            wait = self.flow is not None and self.sure_t < self.flow[1]   # 이 양하작업을 켠 뒤 확인된 스프레더가 아직 없음: 알람만 미룸
             first = bool(self.cfg.get("grid_driver_hds_first"))
-            out.append(({"uid": None, "cycle": drop.get("carry", 0), "chassis_box": box, "plc": None, "grid": "work", "first": first}, work))
+            out.append(({"uid": None, "cycle": drop.get("carry", 0), "chassis_box": box, "plc": None, "grid": "work", "first": first, "wait": wait}, work))
             for rng in v["DRV"]:   # 운전자 하차 칸도 HDS 켬 동안만(12/10 21시 사용자, 19:59 "정차하면 바로"를 되돌림)
                 out.append(({"uid": None, "cycle": drop.get("carry", 0), "chassis_box": box, "plc": None, "hds_kind": "driver",
-                             "grid": "driver", "cut": work if first else None}, self.quad(*rng)))
+                             "grid": "driver", "cut": work if first else None, "wait": wait}, self.quad(*rng)))
         for tid, rng in v["T"].items():
             q = self.quad(*rng)
             out.append(({"uid": f"T{tid}", "cycle": 0, "chassis_box": [q[0][0], q[0][1], q[2][0], q[2][1]], "plc": None,
@@ -9276,9 +9295,25 @@ class YTDischargeMonitor:
                 if self._mode not in (None, mode) and cfg.get("grid_entry_state"):
                     self.grid.reset_job(t, f"{self._mode} → {mode}")
                 self._mode = mode
+            if self.grid is not None and not (drop is None and target is None):
+                self.grid.sure_t = t   # PLC 방식은 잠김 신호로 켜므로 늘 확인됨
             if drop is None and target is None and self.vision is not None and frame_size:
                 # 영상 크레인 상태: 이 카메라는 늘 이 상태로 판정(UNKNOWN이면 구역·헤드압착 없음)
-                drop = self.vision.update(t, spreaders, containers, heads, frame_size, bases=chassis + containers)
+                # 배에 놓인 컨테이너를 '컨테이너를 든 스프레더'로 잘못 봄(216 12/19 14:19:40, 점수 0.27~0.45): 상자 전체가 ROI 좌우 선 밖(far)이고
+                # 0.9 미만이면 확인 안 된 것. 구역은 그대로 켜고 사람 알람만 확인될 때까지 미룸(늘 거르면 구역이 0.2~0.3초 늦고 진짜 알람도 잃음).
+                # 내려놓은 YT가 그 차선에 아직 있을 때(again)만 아예 안 씀
+                seen, far = spreaders, []
+                if roi is not None:
+                    for o in spreaders:
+                        L, R = yt_roi_sides(roi, (o.box[1] + o.box[3]) / 2)
+                        if o.box[2] < L or o.box[0] > R:
+                            far.append(o)
+                if self.grid is not None:
+                    if any(o not in far or o.name in TOPDOWN_GRAB and o.score >= 0.9 for o in spreaders):
+                        self.grid.sure_t = t
+                    if any(e.get("on") and e.get("again") for e in self.grid.entry.values()):
+                        seen = [o for o in spreaders if o not in far or o.name not in TOPDOWN_GRAB or o.score >= 0.9]
+                drop = self.vision.update(t, seen, containers, heads, frame_size, bases=chassis + containers)
                 if self.grid is not None:
                     self.grid.update(t, drop, objects, frame_size)   # 켜는 시점(open·hds_open)과 칸 구역
                 self.vision.chain_hit(t, drop)
@@ -10290,13 +10325,13 @@ class YTZonePersonDetector(_YTDetectorBase):
                 continue
             # 구역이 겹친 YT가 여럿이면 사람과 가장 가까운 YT로 기록합니다. 위험구역과 운전자 하차 구역에 함께 걸리면 하차 구역입니다
             # (226은 위험구역이 옆 차선까지 넓어 헤드 옆 대부분이 위험구역 안이라, 위험구역을 먼저 보면 하차가 거의 안 남음).
-            # grid_driver_hds_first면 작업 구역(first)이 하차보다 먼저
-            unit, zone = min(hits, key=lambda hit: (not hit[0].get("first"), hit[0].get("hds_kind") != "driver",
+            # grid_driver_hds_first면 작업 구역(first)이 하차보다 먼저. 알람을 미루는 구역(wait)은 맨 뒤: 앞길 구역에도 있으면 그것으로 울림
+            unit, zone = min(hits, key=lambda hit: (bool(hit[0].get("wait")), not hit[0].get("first"), hit[0].get("hds_kind") != "driver",
                                                     math.dist(_yt_center(person.box), _yt_center(hit[0]["chassis_box"]))))
             inside.add(person.tid)
             since = self.inside_since.setdefault(person.tid, t)
             self.last_inside[person.tid] = t
-            if t - since < hold:
+            if t - since < hold or unit.get("wait"):
                 continue
             if frame_copy is None and frame is not None:
                 frame_copy = frame.copy()
