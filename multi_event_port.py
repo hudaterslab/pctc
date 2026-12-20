@@ -7605,7 +7605,7 @@ class VisionCraneState:
         self.grab_at = self.empty_at = None   # 마지막으로 짐 집은 / 빈 스프레더를 고른 시각
         self.grab_size = None                 # 짐 크기("20"/"40")
         self.cut_logged = None                # 고정물 잘라 낸 띠를 버린 로그를 마지막으로 남긴 시각(1분에 한 줄)
-        self.dirs = {}                        # 차선 id → YT가 실제로 달리는 방향(격자가 씀, YTGridZones.work_dir)
+        self.dirs = {}                        # 차선 id → 헤드가 있을 수 있는 방향들(격자가 씀, YTGridZones._entry)
         self.flow_on = False                  # 양하작업 중(격자가 씀, YTGridZones.flow)
         self.nohead = {}                      # 차선 id → 진행 방향: 헤드가 출구로 나가 샤시만 남은 차량진입 차선(격자가 씀, grid_entry_state)
 
@@ -7892,11 +7892,11 @@ class VisionCraneState:
                 ioa = _yt_intersection(head, f) / max(_yt_box_area(head), 1e-6)
                 head_ok = ioa >= float(cfg["vision_min_ioa"])
             else:
-                side = self.dirs.get(ln["id"]) or int(cfg.get("lane_dir") or 0)   # 12/20: 설정은 위인데 1·3호기 YT는 대부분 아래로 들어옴
-                head_ok = ((bool(cfg.get("vision_nohead_chassis")) or ln["id"] in self.nohead) and side != 0 and standing is not None and f is not None
+                side = self.dirs.get(ln["id"]) or {int(cfg.get("lane_dir") or 0)} - {0}   # 12/20: 설정은 위인데 1·3호기 YT는 대부분 아래로 들어옴
+                head_ok = ((bool(cfg.get("vision_nohead_chassis")) or ln["id"] in self.nohead) and side and standing is not None and f is not None
                            and standing[a + 2] - standing[a] >= float(cfg["vision_nohead_full_ratio"]) * length)
                 if head_ok:
-                    shift = (standing[a] - f[a]) if side < 0 else (f[a + 2] - standing[a + 2])
+                    shift = max((standing[a] - f[a]) if d < 0 else (f[a + 2] - standing[a + 2]) for d in side)
             counting = self.state in self.HIT_COUNT or (self.state == self.CARRY_HIGH and cfg.get("vision_hit_carry_high")
                                                            and (self.flow_on or not self.surely_empty(t)))   # 246 12/20 08:37. 양하작업 중이면 든 것을 빈 것으로 잘못 봐도 셈
             if (counting and head_ok
@@ -8340,7 +8340,9 @@ class YTGridZones:
             elif t - e["seen"] > lost:
                 self._entry_set(lid, False, t, f"{lost:g}초 넘게 차선에 YT 안 보임")
         self.vision.nohead = {lid: e["dir"] for lid, e in self.entry.items() if e["on"] and e["dir"] and "head" in e["exit"]}
-        self.vision.dirs = {ln["id"]: self.work_dir(ln["id"]) for ln in self.vision.lanes}
+        # 들어온 방향을 모르면 최근 YT들의 방향과 설정값 양쪽 끝을 다 봄(그 방향들이 반대여도 216 12/09 14:25 시험을 안 놓치게)
+        known = {lid: {e["dir"]} for lid, e in self.entry.items() if e["on"] and e["dir"]}
+        self.vision.dirs = {ln["id"]: known.get(ln["id"]) or {self.lane_dir() or 0, int(cfg.get("lane_dir") or 0)} - {0} for ln in self.vision.lanes}
 
     # ---------- 판정 ----------
     def update(self, t, drop, objects, frame_size, plc_cargo=False):
