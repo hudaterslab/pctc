@@ -8895,6 +8895,9 @@ class YTGridZones:
                 self.trk.pop(tid, None)
         out, d0 = {}, self.lane_dir()
         for tid, (_, b, dirn, rb) in [*self.moving.items(), *((k, (None, b, d0, rb)) for k, (b, rb) in still.items() if d0)]:
+            if tid not in groups and (tid in still or self.moving[tid][0] < t):
+                # 헤드가 안 보이고 지금 안 달리는 YT: 앞에 붙은 샤시·컨테이너까지 한 대로 봄(216 12/19 05:50: 컨테이너 앞 자기 샤시 위에 구역이 생겨 울림)
+                rb = self._join_parts(rb, [r for k, r in raw.items() if k != tid and k not in groups and k not in members])
             # 열은 차가 실제로 선 차선(점선 한 칸, 1초 가운데 상자로), 행은 지금 상자 앞 끝부터(1초 가운데값은 달리는 만큼 뒤처짐)
             cc, rr = self.cols_of(b) and self._ground_lane(b, cells=True), self.rows_of(rb)
             if cc and rr:
@@ -8970,6 +8973,24 @@ class YTGridZones:
             groups[best[2]].append(best[1])
             del rest[best[1]]
         return groups
+
+    def _join_parts(self, box, rest):
+        """헤드가 안 보이는 선 YT의 box에 같은 YT의 샤시·컨테이너를 이어 붙인 상자(열은 box 그대로). 땅에 닿은 쪽 옆선(_ground_lane과 같은 쪽)
+        차이가 좁은 폭의 절반(과 점선 한 칸 폭의 절반) 안이고 세로 틈이 좁은 폭의 0.3 안일 때만 붙임. 216 12/19 실측은 옆선 19px·틈 23px(0.2배)까지이고,
+        _yt_groups처럼 틈을 폭 하나까지 두면 기울어 겹쳐 보이는 옆 차선 YT나 줄 선 앞 YT가 붙어 그 사이 사람을 놓침."""
+        box, rest = list(box), list(rest)
+        g = float(np.median([self.X(i + self.split, box[1]) - self.X(i, box[1]) for i in range(0, self.ncols, self.split)]))
+        while True:
+            for b in rest:
+                w = min(box[2] - box[0], b[2] - b[0])
+                dl, dr = abs(b[0] - box[0]), abs(b[2] - box[2])
+                side = dl if self.lean > 0 else dr if self.lean < 0 else max(dl, dr)
+                if side <= 0.5 * min(w, g) and max(box[1], b[1]) - min(box[3], b[3]) <= 0.3 * w:
+                    break
+            else:
+                return box
+            rest.remove(b)
+            box = [box[0], min(box[1], b[1]), box[2], max(box[3], b[3])]
 
     def _head_mem(self, t, heads=()):
         """운전자 하차 구역 헤드: 작업 열 ±1칸, 착지 자리 앞쪽 끝 근처(뒤로 1.5헤드 ~ 앞으로 2.5헤드)에서 멈춘 채(사라지기 전 0.5초 속도
