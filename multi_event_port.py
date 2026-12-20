@@ -7606,6 +7606,7 @@ class VisionCraneState:
         self.grab_size = None                 # 짐 크기("20"/"40")
         self.cut_logged = None                # 고정물 잘라 낸 띠를 버린 로그를 마지막으로 남긴 시각(1분에 한 줄)
         self.dirs = {}                        # 차선 id → YT가 실제로 달리는 방향(격자가 씀, YTGridZones.work_dir)
+        self.flow_on = False                  # 양하작업 중(격자가 씀, YTGridZones.flow)
         self.nohead = {}                      # 차선 id → 진행 방향: 헤드가 출구로 나가 샤시만 남은 차량진입 차선(격자가 씀, grid_entry_state)
 
     def _clean(self, box):
@@ -7897,7 +7898,7 @@ class VisionCraneState:
                 if head_ok:
                     shift = (standing[a] - f[a]) if side < 0 else (f[a + 2] - standing[a + 2])
             counting = self.state in self.HIT_COUNT or (self.state == self.CARRY_HIGH and cfg.get("vision_hit_carry_high")
-                                                           and not self.surely_empty(t))   # 246 12/20 08:37: YT에 실린 컨테이너를 든 것으로 봄
+                                                           and (self.flow_on or not self.surely_empty(t)))   # 246 12/20 08:37. 양하작업 중이면 든 것을 빈 것으로 잘못 봐도 셈
             if (counting and head_ok
                     and shift >= float(cfg["vision_min_shift"]) * L0):
                 self.hit_since = self.hit_since if self.hit_since is not None else t
@@ -8572,6 +8573,7 @@ class YTGridZones:
             land = self._lane_land(zl)
             cc = self._plc_work_cols(zl) if isinstance(zl, str) else None   # PLC 방식(차선 키가 격자 차선 열 문자열)
             W_, D_ = self._work_cells(cc or self._work_lane_cols(land or Fm), self.rows_of(Fm))
+        self.vision.flow_on = self.flow is not None
         T_ = self._traffic(t, objects, hang)
         drv, src = [], None
         self._head_mem(t, [o.box for o in objects if o.name in cfg["head_classes"] and o.score >= float(cfg["vision_head_score"])]
