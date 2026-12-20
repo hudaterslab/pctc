@@ -8933,9 +8933,12 @@ class YTGridZones:
                 self.trk.pop(tid, None)
         out, d0 = {}, self.lane_dir()
         for tid, (_, b, dirn, rb) in [*self.moving.items(), *((k, (None, b, d0, rb)) for k, (b, rb) in still.items() if d0)]:
-            if tid not in groups and (tid in still or self.moving[tid][0] < t):
-                # 헤드가 안 보이고 지금 안 달리는 YT: 앞에 붙은 샤시·컨테이너까지 한 대로 봄(216 12/19 05:50: 컨테이너 앞 자기 샤시 위에 구역이 생겨 울림)
-                rb = self._join_parts(rb, [r for k, r in raw.items() if k != tid and k not in groups and k not in members])
+            if tid not in groups:
+                # 헤드가 안 보이는 YT: 앞에 붙은 샤시·컨테이너까지 한 대로 봄(216 12/19 05:50: 컨테이너 앞 자기 샤시 위에 구역이 생겨 울림).
+                # 지금 달리는 중이면 같은 쪽으로 같이 달리는 것만(236 12/20 08:43: 20ft 둘 실은 YT의 앞 20ft 위에 뒤 20ft의 구역이 생겨 울림)
+                run = tid not in still and self.moving[tid][0] >= t
+                rb = self._join_parts(rb, [r for k, r in raw.items() if k != tid and k not in groups and k not in members
+                                           and (not run or (self.moving.get(k) or (0, 0, 0))[2] == dirn)])
             # 열은 차가 실제로 선 차선(점선 한 칸, 1초 가운데 상자로), 행은 지금 상자 앞 끝부터(1초 가운데값은 달리는 만큼 뒤처짐)
             cc, rr = self.cols_of(b) and self._ground_lane(b, cells=True), self.rows_of(rb)
             if cc and rr:
