@@ -8533,6 +8533,12 @@ class YTGridZones:
                 and not (self.entry.get(lane) or {}).get("on") and vs.get("grab") is not True and state in ("HIGH", "EMPTY_HOVER", "EMPTY_DOWN"):
             # 영상 방식: 그 차선에 차량진입 없이 빈 스프레더만 떠 있으면 단계 규칙(다가옴)으로 켠 구역을 끔(12/15 사용자 A안, 246 70초 넘게 떠 있음)
             head_on = hds_on = False
+        if plc_cargo is False and ent and state == "CARRY_HIGH" and self.phase == "approach" and self.flow is None and self.yt_last \
+                and not any(e["on"] for e in self.entry.values()) and t - max(self.yt_last.values()) > YT_LANE_ACTIVE_SEC:
+            # 영상 방식: 어느 작업 차선에도 차량진입이 없고 YT가 한동안 안 보이면, 컨테이너를 든 스프레더가 높이 있어도 사람 구역을 안 켬(246 12/20
+            # 19:48: 떠난 YT의 헤드 기억으로 빈 차선에 하차 구역이 생겨 울림). 새 YT가 보이면 차량진입이 켜지기 전이라도 켬. 높이 있을 때는 스프레더
+            # 차선을 옆 차선으로 잘못 고를 수 있어(226) 차선을 안 가리고, 낮으면 아래 YT가 가려 안 보이는 것일 수 있어 그대로 둠
+            hds_on = False
         drop["open"], drop["hds_open"] = head_on, hds_on
         if not head_on and drop.get("vision_hit") is not None:
             # 헤드압착은 화면에 켠 구간(HEAD CRUSH)에서만 셈: 상태 머신의 셈(HIT_COUNT)을 단계에 맞춤(12/10 발견한 어긋남)
