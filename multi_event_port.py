@@ -7603,6 +7603,7 @@ class VisionCraneState:
         # 그 뒤로는 빈 SPREADER = 빈 스프레더. 9클래스 모델이면 grab_model이 안 켜져 지금 규칙 그대로입니다.
         self.grab_model = False
         self.grab_at = self.empty_at = None   # 마지막으로 짐 집은 / 빈 스프레더를 고른 시각
+        self.view_at = None                   # 스프레더가 끊기지 않고(3초 안) 보이기 시작한 시각
         self.grab_size = None                 # 짐 크기("20"/"40")
         self.cut_logged = None                # 고정물 잘라 낸 띠를 버린 로그를 마지막으로 남긴 시각(1분에 한 줄)
         self.dirs = {}                        # 차선 id → 헤드가 있을 수 있는 방향들(격자가 씀, YTGridZones._entry)
@@ -7720,6 +7721,7 @@ class VisionCraneState:
                 self.empty_at = t
             w, h = box[2] - box[0], box[3] - box[1]
             self.hist.append((t, *_yt_center(box), max(w, h), max(w, h) / max(min(w, h), 1e-6), box))
+            self.view_at = t if self.last_sp is None or t - self.last_sp > 3.0 else self.view_at
             self.last_sp = t
         while self.hist and t - self.hist[0][0] > 3.0:
             self.hist.popleft()
@@ -7830,9 +7832,10 @@ class VisionCraneState:
         return g is not None and (e is None or g >= e)
 
     def surely_empty(self, t):
-        """빈 스프레더가 확실함: 3초 안에 빈 SPREADER를 봤고 YT_LANE_ACTIVE_SEC 동안 들기 상자가 한 번도 없음. 20ft 들기를 가끔 빈 SPREADER로
+        """빈 스프레더가 확실함: 3초 안에 빈 SPREADER를 봤고 YT_LANE_ACTIVE_SEC 동안 들기 상자가 한 번도 없음. 화면 밖에
+        있던 시간은 근거가 아니라 5초 넘게 이어서 보였을 때만(236 12/13 21:34). 20ft 들기를 가끔 빈 SPREADER로
         잡아서 grab False 한 번으로는 못 믿음. 들기 종류를 못 내는 9클래스 모델은 늘 거짓."""
-        return bool((self.grab_model or TOPDOWN_HAS_GRAB) and self.empty_at is not None and t - self.empty_at <= 3.0
+        return bool((self.grab_model or TOPDOWN_HAS_GRAB) and self.empty_at is not None and t - self.empty_at <= 3.0 and t - self.view_at >= 5.0
                     and (self.grab_at is None or t - self.grab_at > YT_LANE_ACTIVE_SEC))
 
     def _descending(self, t, ln):
