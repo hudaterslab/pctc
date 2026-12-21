@@ -472,7 +472,11 @@ def load_system_config():
                             "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55,
                             "vest_min_ioa": 0.5, "vest_infer_interval_sec": 0.5,
                             "vest_color_min_height_ratio": 0.055, "vest_color_min_ratio": 0.15,
-                            "vest_color_hsv": [[25, 60, 100, 80], [2, 22, 80, 60]], "color_on_source": True, "min_box_hw_ratio": 1.4,
+                            "vest_color_hsv": [[25, 60, 100, 80], [2, 22, 80, 60]], "color_on_source": True,
+                            # 12/21 사용자 결정: 조끼만 1.4 → 1.8, 허리 숙인·대피소 안 사람(PAC-167·105). 12/19~21 언더 조끼 알람 244건
+                            # 기록 재생(알람 뒤 30초까지): 1.4로 다시 나는 241건 중 8건 안 냄·10건 늦게 냄(재현 185건만 보면 6·6),
+                            # 판독 정탐 10건은 같은 시각. 화면 아래 끝에 닿은 상자(다리 잘린 사람)는 min_box_hw_ratio_bottom(1.4)을 씀
+                            "min_box_hw_ratio": 1.8, "min_box_hw_ratio_bottom": 1.4,
                             # 12/07 밤 범위: 4호기 녹화 20·21시 몸통 판독(주황 조끼 30·노랑 조끼 34·검은·회색 우비 23)에서 입은 사람
                             # 26 → 41, 안 입은 사람 0 → 0. 2호기 관제 사진 밤(입음 121·안 입음 11)에서 42 → 105, 안 입음 0 → 1
                             "vest_color_hsv_night": [[25, 60, 50, 60], [0, 18, 80, 40]], "night_hours": [17.5, 7.5],
@@ -11184,6 +11188,7 @@ class PpeGroup(SeaSideGroup):
     on_event = EventGroup.on_event
 
 
+BOTTOM_EDGE_FRAC = 357.5 / 360   # 사람 상자 y2가 화면 높이의 이 비율 이상이면 아래 끝에 닿음(640x360에서 y2 >= 358, 12/21)
 EDGE_PX = 3   # 사람 상자가 화면 좌우 끝에서 이 픽셀 안이면 잘린 사람으로 봄(안전모·조끼 색 판정 안 함, 12/01)
 
 
@@ -11268,6 +11273,8 @@ class NoHelmetDetector(TopdownDetector):
         # 사람 상자 높이/폭이 이보다 작으면 판정 안 함: 창문 너머 상반신(1.0~1.3)·다리만 잡힌 상자(중앙 1.1)를 뺌.
         # 허리 숙인 작업자도 빠짐(12/01 2호기 조끼 입은 사람 68명 중 9명이 1.4 미만). 0이면 끔
         self.min_box_hw_ratio = float(config.get("min_box_hw_ratio", 0.0))
+        # 상자가 화면 아래 끝(높이의 BOTTOM_EDGE_FRAC 이상)에 닿으면 다리가 잘려 비율이 작으므로 이 값을 씀(12/21, 조끼만 1.4)
+        self.min_box_hw_ratio_bottom = min(self.min_box_hw_ratio, float(config.get("min_box_hw_ratio_bottom", self.min_box_hw_ratio)))
         # 사람 상자 높이가 판정 화면 높이의 이 비율보다 작으면 판정 안 함(12/15 사용자 결정, 640x360에서 55px). 0이면 끔
         self.min_person_h_ratio = float(config.get("min_person_h_ratio", 0.152))
         # side 7클래스 대피소·샤시 가림(12/14, ppe_side_skip): 그 프레임만 판정 안 함(걸어 나오면 다시 봄), side 관측이 없으면 거르지 않음
@@ -11458,7 +11465,7 @@ class NoHelmetDetector(TopdownDetector):
         self._frame_inputs(kwargs)
         ignore_y = frame.shape[0] * self.ignore_top_ratio if frame is not None else 0
         min_h = frame.shape[0] * self.min_person_h_ratio if frame is not None else 0
-        w_img = frame.shape[1] if frame is not None else None
+        h_img, w_img = frame.shape[:2] if frame is not None else (None, None)
         vehicles = kwargs.get('vehicle_boxes')
         vehicles = [[float(v) for v in b[:4]] for b in (vehicles if vehicles is not None else [])]
         shelters, chassis = kwargs.get('shelter_boxes') or [], kwargs.get('chassis_boxes') or []
@@ -11477,7 +11484,8 @@ class NoHelmetDetector(TopdownDetector):
             # 1호기 213 왼쪽 끝 x 0~1·폭 14~47px 사람이 잘려서 높이/폭이 2.3~12.5로 오히려 커져 비율 필터를 지나 한 사람이 12건을 냄
             if (p_tid in self.red_helmet_tids or p_tid in self.in_vehicle_tids or py1 <= ignore_y
                     or (w_img is not None and (px1 <= EDGE_PX or px2 >= w_img - EDGE_PX))
-                    or py2 - py1 < self.min_box_hw_ratio * (px2 - px1)):
+                    or py2 - py1 < (self.min_box_hw_ratio_bottom if h_img is not None and py2 >= h_img * BOTTOM_EDGE_FRAC
+                                    else self.min_box_hw_ratio) * (px2 - px1)):
                 continue
             if py2 - py1 < min_h:   # 작은(먼) 사람은 판정 안 함(12/15 사용자 결정, min_person_h_ratio)
                 side_skips["small_skip"] += 1
