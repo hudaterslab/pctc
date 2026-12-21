@@ -8791,8 +8791,8 @@ class YTGridZones:
         return ((cc[0], cc[1], rr[0], rr[1]),
                 (max(0, cc[0] - sc), min(self.ncols - 1, cc[1] + sc), max(0, rr[0] - sr), min(self.rows - 1, rr[1] + sr)))
 
-    def _driver_cells(self, heads):
-        """운전자 하차 칸: grid_driver_cells [열, 행]이 있으면 헤드 가운데 칸을 가운데로 한 그 크기 칸(격자 끝이면 안으로 밀어 크기 유지).
+    def _driver_cells(self, heads, clip=True):
+        """운전자 하차 칸: grid_driver_cells [열, 행]이 있으면 헤드 가운데 칸을 가운데로 한 그 크기 칸(격자 밖으로 나간 칸은 버림, clip=False면 안으로 밀어 크기 유지).
         없으면 헤드 상자를 옆으로 헤드 폭 × driver_zone_ratio, 앞뒤로 헤드 길이 × driver_zone_len_ratio 키워 칸으로 하고
         양옆에서 grid_driver_trim_cols열씩 덜어냄(헤드가 걸친 열보다 좁아지지는 않음)."""
         out = []
@@ -8806,9 +8806,11 @@ class YTGridZones:
                     continue   # 헤드 가운데가 격자 밖
                 ri = min(self.rows - 1, int(yc // self.rh()))
                 nc, nr = min(int(size[0]), self.ncols), min(int(size[1]), self.rows)
-                c0 = min(max(0, ci - (nc - 1) // 2), self.ncols - nc)
-                r0 = min(max(0, ri - (nr - 1) // 2), self.rows - nr)
-                out.append((c0, c0 + nc - 1, r0, r0 + nr - 1))
+                # 격자 밖으로 나간 칸은 안으로 옮기지 않고 버림(12/21 사용자: 226 헤드가 화면 위 끝이면 헤드 뒤 컨테이너 앞까지 밀렸음)
+                c0, r0 = ci - (nc - 1) // 2, ri - (nr - 1) // 2
+                if not clip:   # 화면 밖으로 나간 헤드 자리 칸(exit)은 12/16 결정대로 화면 끝에서 크기 유지
+                    c0, r0 = min(max(0, c0), self.ncols - nc), min(max(0, r0), self.rows - nr)
+                out.append((max(0, c0), min(self.ncols - 1, c0 + nc - 1), max(0, r0), min(self.rows - 1, r0 + nr - 1)))
                 continue
             hw, hl = hb[2] - hb[0], hb[3] - hb[1]
             gw, gl = hw * float(self.cfg["driver_zone_ratio"]), hl * float(self.cfg["driver_zone_len_ratio"])
@@ -8869,7 +8871,7 @@ class YTGridZones:
             r0 = 0 if e["dir"] < 0 else self.rows - nr
             v["DRV"] = [(c0, c0 + nc - 1, r0, r0 + nr - 1)]
         else:
-            v["DRV"] = self._driver_cells([hb])
+            v["DRV"] = self._driver_cells([hb], clip=False)
         v["DRV_SRC"] = "exit"
 
     def add_edge_drivers(self, units):
