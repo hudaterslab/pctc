@@ -8042,7 +8042,12 @@ class VisionCraneState:
                     shift = max((standing[a] - f[a]) if d < 0 else (f[a + 2] - standing[a + 2]) for d in side)
             counting = self.state in self.HIT_COUNT or (self.state == self.CARRY_HIGH and cfg.get("vision_hit_carry_high")
                                                            and (self.flow_on or not self.surely_empty(t)))   # 246 12/20 08:37. 양하작업 중이면 든 것을 빈 것으로 잘못 봐도 셈
-            if (counting and head_ok
+            # 화면 좌우 끝에 잘린 빈 스프레더를 넓힌 가로 허용(cross_ratio > 1)으로만 차선에 붙인 것은 세지 않음(236 12/21 21:15, 216 12/19 23:42).
+            # 든 스프레더는 그대로 셈: 236 현장 시험 첫 알람도 화면 끝 + cross_ratio 2~2.8이라 끝·비율만으로는 못 가름. 끝 상자 버리기는 12/17에 기각
+            fw = float(frame_size[0]) if frame_size else 1280.0
+            sp = self.hist[-1][5]
+            edge_empty = self.cross_ratio > 1.0 and (sp[0] <= 2 or sp[2] >= fw - 2) and self.surely_empty(t)
+            if (counting and head_ok and not edge_empty
                     and shift >= float(cfg["vision_min_shift"]) * L0):
                 self.hit_since = self.hit_since if self.hit_since is not None else t
                 hit = {"sec": t - self.hit_since, "box": list(f), "head_box": head, "ioa": round(ioa, 3),
