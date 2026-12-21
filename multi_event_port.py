@@ -6775,6 +6775,10 @@ YT_DEFAULT_CONFIG = {
     # s 감소는 0.4까지만 침). 12/16 1-2 216 17:13: 배 위에 멈춘 스프레더가 화면 끝에 잘려 길이가 흔들리며 s만 2.06 → 1.11로 떨어지고 끝은
     # 제자리였는데, 들어오는 빈 YT에 울림. 잘린 상자·20ft↔40ft 바뀜은 정상 작업에도 흔해(12/17 사용자) 그것으로는 안 가름. 0이면 끔
     "pass_chassis_desc_move": 0.25,
+    # 영상 방식 YT 통과는 스프레더가 차선 위에 있을 때만 셈(12/21 사용자: 컨테이너가 차선 옆에서 가로로 오는 중에 헤드가 F 아래를 지난 것은
+    # 정상 진입, 246 12/20 02:16:34·226 12/21 08:07:37). 차선 위 = 지도로 원근을 뺀 가로 어긋남이 차선 잡기 기본 허용(tol)의 이 배수 안.
+    # 화면 상자끼리 겹침으로 보면 높이 뜬 컨테이너는 원근으로 옆에 보여 하강 처음 약 4초(226·246)를 못 셈. 0이면 끔
+    "pass_chassis_cross_tol": 2.0,
     # 영상 크레인 상태의 HDS 위험구역 폭(사람 진입 설정): 작업 차선(YT가 선 차선) 전체 + 좌우로 이 차선 수만큼(12/09 사용자: 작업 차선과
     # 좌우 차선 절반씩). 차선 폭은 vision_map 차선의 lane_px(녹화에서 옆 차선 YT 간격으로 잼, 착지 높이 px). lane_px가 없으면
     # danger_zone_width_ratio(40ft 길이 비율)를 씁니다. 바닥 흰 점선은 차선이 아니라 약 2.5m 눈금입니다(12/05).
@@ -7853,6 +7857,9 @@ class VisionCraneState:
             return self._drop(t, frame_size)
         _, ln, size, s, ox, oy = best
         self.lane, self.size, self.s = ln["id"], size, s
+        land, L0 = ln["landing"][size], float(ln["L0"][size])
+        self.cross_ratio = abs(ox if land[3] - land[1] >= land[2] - land[0] else oy) / max(
+            0.15 * L0, float(ln["descent"].get("res_p90", 0.0)) + 0.05 * L0)   # 차선 잡기의 tol과 같은 식
         land = ln["landing"][size]
         self.f_box = [land[0] + ox, land[1] + oy, land[2] + ox, land[3] + oy]
         if ln.get("f_cross") is not None:
@@ -8005,7 +8012,8 @@ class VisionCraneState:
                 "lane_box": chassis, "lane_axis": axis, "lane_px": None if ln is None else ln.get("lane_px"),
                 "lane_len": None if chassis is None else max(chassis[2] - chassis[0], chassis[3] - chassis[1]),
                 "vision": {"state": self.state, "s": None if self.s is None else round(self.s, 3), "lane": self.lane,
-                           "size": self.size, "since": self.since, "grab": self.grab_state(t), "desc": desc},
+                           "size": self.size, "since": self.since, "grab": self.grab_state(t), "desc": desc,
+                           "cross_ratio": None if self.s is None else round(self.cross_ratio, 2)},
                 "vision_hit": hit, "driver_heads": driver}
 
 
@@ -9891,6 +9899,9 @@ class YTDischargeMonitor:
             # 듦)이거나 호이스트가 실제로 내려오는 중(t_still_sec 기록에서 descend_min 넘게 H 증가)일 때만 셈
             hist, mn = self._plc_hist, (self.drop_cfg or {}).get("descend_min", 50)
             hover = hover or not (self._lock_prev is True or (hist and drop["H"] - hist[0][2] >= mn))
+        k = float(cfg.get("pass_chassis_cross_tol") or 0)
+        if vis is not None and k > 0 and (vis.get("cross_ratio") is None or vis["cross_ratio"] > k):
+            hover = True   # 컨테이너가 아직 차선 옆(가로로 오는 중)
         Fo = box if box is not None and drop.get("open") and not high and not hover else None
         min_ioa = float(cfg["pass_chassis_min_ioa"])
 
