@@ -7608,6 +7608,7 @@ class VisionCraneState:
         self.cut_logged = None                # 고정물 잘라 낸 띠를 버린 로그를 마지막으로 남긴 시각(1분에 한 줄)
         self.dirs = {}                        # 차선 id → 헤드가 있을 수 있는 방향들(격자가 씀, YTGridZones._entry)
         self.flow_on = False                  # 양하작업 중(격자가 씀, YTGridZones.flow)
+        self.work_base = None                 # (작업 차선에 선 샤시·컨테이너 또는 배운 40ft 착지 자리, 차선 축, 차선 id): 뒤 YT 가리기(rear_unit)
         self.nohead = {}                      # 차선 id → 진행 방향: 헤드가 출구로 나가 샤시만 남은 차량진입 차선(격자가 씀, grid_entry_state)
 
     def _clean(self, box):
@@ -7722,6 +7723,11 @@ class VisionCraneState:
         hc, bc = _yt_center(head)[a], _yt_center(base)[a]
         gap = head[a] - base[a + 2] if hc > bc else base[a] - head[a + 2]
         return gap > min(head[o + 2] - head[o], base[o + 2] - base[o]) and all((hc - bc) * d < 0 for d in dirs)
+
+    def rear_unit(self, box):
+        """box(헤드나 샤시)가 작업 YT 뒤에서 기다리는 다른 YT의 것인지(_rear_head, 이번 프레임 work_base 기준). 12/21 사용자: 뒤 YT는 앞길
+        구역만, 하차 구역은 작업 YT에만."""
+        return self.work_base is not None and self._rear_head(box, *self.work_base)
 
     def update(self, t, spreaders, containers, heads, frame_size, bases=()):
         cfg = self.cfg
@@ -7883,6 +7889,7 @@ class VisionCraneState:
         f = self.f_box if ln is not None else None
         hds_open = ln is not None and self.state in self.HDS_ZONE
         zone, hit, driver, chassis, axis = None, None, [], None, None
+        self.work_base = None
         if ln is not None:
             chassis = ln["landing"].get("40") or next(iter(ln["landing"].values()))
             axis = "y" if chassis[3] - chassis[1] >= chassis[2] - chassis[0] else "x"
@@ -7898,7 +7905,8 @@ class VisionCraneState:
             standing = self._standing(self.bases, ln["id"], t) or self._held_base(ln["id"], t)
             base = standing or (ln["landing"].get(self.size) or chassis)
             a = 1 if axis == "y" else 0
-            driver = [head] if head is not None and not self._rear_head(head, standing or chassis, a, ln["id"]) else []
+            self.work_base = (standing or chassis, a, ln["id"])
+            driver = [head] if head is not None and not self.rear_unit(head) else []
             shift, ioa = 0.0, 0.0
             L0 = float(ln["L0"].get(self.size) or next(iter(ln["L0"].values())))
             hs = float(cfg.get("vision_head_stand_sec") or 0)
@@ -8763,7 +8771,7 @@ class YTGridZones:
         work = self._work_box()
         heads = [yt_unit_head(u) for u in units if u["armed"] and u["chassis_source"] != "chassis_only"
                  and u.get("head_seen_ago") is not None and u["head_seen_ago"] <= sec
-                 and _yt_intersection(u["chassis_box"], work) > 0]
+                 and _yt_intersection(u["chassis_box"], work) > 0 and not (self.vision is not None and self.vision.rear_unit(u["chassis_box"]))]
         if heads:
             v["DRV"], v["DRV_SRC"] = self._driver_cells(heads), "unit"
 
@@ -8823,6 +8831,9 @@ class YTGridZones:
                 continue   # 헤드를 본 YT에 실린 컨테이너가 따로 잡힌 것(216 12/19 14:19:41: 헤드는 아래인데 화면 위 끝에 하차 칸)
             if _yt_intersection(cb, work) <= 0:
                 continue   # 작업 칸에 안 걸린 YT(옆 차선에 선 것)
+            vs = getattr(self, "vision", None)
+            if vs is not None and vs.rear_unit(cb):
+                continue   # 작업 YT 뒤에서 기다리는 YT(12/21 사용자: 하차 구역은 작업 YT에만)
             top, bottom = cb[1] <= hl, cb[3] >= self.H - hl
             if top and bottom:
                 d = self.work_dir()
@@ -9465,6 +9476,8 @@ class YTDischargeMonitor:
                              "lane_dir": self.lane_dir}
             if self.grid is not None and drop is not None and frame_size:
                 if drop.get("vision") is None:
+                    if self.vision is not None:
+                        self.vision.work_base = None   # PLC 창 프레임: 영상 작업 자리가 낡았으니 뒤 YT 가리기 안 씀
                     # PLC 낙하 위치 방식(2-2 226): 켜는 시점은 PLC, 위험구역은 격자 칸(12/10 사용자 "2번"). 하차 헤드는 driver_zones와
                     # 같은 기준(감시 중, 샤시가 F에 걸림, 헤드를 본 YT)
                     F = drop.get("box")
