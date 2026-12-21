@@ -9440,8 +9440,7 @@ class YTDischargeMonitor:
                     if drop.get("vision") is None:   # 영상 크레인 상태는 헤드압착을 상태가 직접 셈(vision_hit)
                         unit.check_drop(drop, t, cfg, self._head_owner(unit, t, cfg))
                 elif unit.armed and proxy:
-                    unit.check_drop(self._spreader_drop(unit, spreaders, t, proxy, frame_size, cfg), t, cfg,
-                                    self._head_owner(unit, t, cfg))
+                    unit.check_drop(self._spreader_drop(unit, spreaders, t, proxy, frame_size, cfg), t, cfg)
                 elif unit.armed:
                     unit.track_container(containers, spreaders, t, cfg)
                 if unit.armed and unit.plc is None and drop is None and unit.spreader_over is None:
@@ -9963,11 +9962,14 @@ class YTDischargeMonitor:
 
     def _head_owner(self, unit, t, cfg):
         """이번 정차에서 헤드를 못 본 유닛의 샤시를 절반 넘게 덮는, 헤드가 보이는(head_memory_sec 안) 다른 감시 유닛 번호.
-        같은 YT가 앞으로 더 나가며 옛 자리에 남은 유닛이나, 샤시 일부만 따로 잡힌 유닛을 가립니다. 앞뒤로 선 다른 YT는 샤시가 거의 안 겹칩니다."""
+        같은 YT가 앞으로 더 나가며 옛 자리에 남은 유닛이나, 샤시 일부만 따로 잡힌 유닛을 가립니다. 앞뒤로 선 다른 YT는 샤시가 거의 안 겹칩니다.
+        주인은 샤시를 실제로 검출한 유닛만. 헤드 앞쪽에 놓인 가상 샤시는 앞 YT 자리를 덮어 앞 YT 헤드압착을 놓치게 함(12/21 리뷰).
+        PLC 운반 경로에만 씁니다(스프레더 대리 경로는 재생 근거가 없어 그대로)."""
         if unit.head is not None and unit.head_seen >= unit.stop_since:
             return None
         area = _yt_box_area(unit.chassis_box)
-        return next((o.uid for o in self.units if o is not unit and o.armed and not o.from_container and o.head is not None
+        return next((o.uid for o in self.units if o is not unit and o.armed and not o.from_container and o.chassis_source == "detected"
+                     and o.head is not None
                      and o.head_seen >= o.stop_since and t - o.head_seen <= cfg["head_memory_sec"]
                      and _yt_intersection(o.chassis_box, unit.chassis_box) >= 0.5 * area), None)
 
