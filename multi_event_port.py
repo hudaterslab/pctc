@@ -6818,6 +6818,10 @@ YT_DEFAULT_CONFIG = {
     # 바뀐 것을 안 셈, 12/09 3호기 탑 13:09·13:32). 나타날 때부터 들고 있으면 낮아도 셈. 반 샤시에 더 내림·해제 뒤 다시 시작에만 봄
     # (빈 샤시를 본 첫 시작은 예전대로: 든 짐을 모델이 빈 스프레더로 내도 켜져야 함). 0이면 안 봄
     "flow_start_high_s": 0.0,
+    # 스프레더 종류(든/빈)를 최근 이 초 동안 더 많이 잡힌 쪽으로 정함(12/21 사용자 시험안). 0이면 1초 안에 마지막으로 본 쪽(예전).
+    # 1초 안에 아무것도 못 봤으면 그대로 모름. 같으면 마지막으로 본 쪽. grab_vote_score가 참이면 검출 수 대신 점수 합으로 셈
+    "grab_vote_sec": 0.0,
+    "grab_vote_score": False,
     # (vision_release_on_empty) 착지 뒤 스프레더가 안 보이는(UNKNOWN, vision_lost_sec 지난 뒤) 채 이만큼 이어져도 해제. 0이면 안 봄.
     # 기본 0(끔): 12/15 재생에서 한 번도 안 돌아 검증 안 됨. 카메라별로 켤 때 예: 3.0
     "vision_release_gone_sec": 0.0,
@@ -7635,6 +7639,7 @@ class VisionCraneState:
         # 그 뒤로는 빈 SPREADER = 빈 스프레더. 9클래스 모델이면 grab_model이 안 켜져 지금 규칙 그대로입니다.
         self.grab_model = False
         self.grab_at = self.empty_at = None   # 마지막으로 짐 집은 / 빈 스프레더를 고른 시각
+        self.kinds = deque()                  # (시각, 든 스프레더인지, 점수): grab_vote_sec 동안(grab_state 다수결)
         self.view_at = None                   # 스프레더가 끊기지 않고(3초 안) 보이기 시작한 시각
         self.grab_size = None                 # 짐 크기("20"/"40")
         self.cut_logged = None                # 고정물 잘라 낸 띠를 버린 로그를 마지막으로 남긴 시각(1분에 한 줄)
@@ -7746,7 +7751,10 @@ class VisionCraneState:
         cands = [(o.score, self._clean(o.box), o.name) for o in spreaders]
         cands = [c for c in cands if c[1] is not None]
         if cands:
-            _, box, name = max(cands, key=lambda c: c[0])
+            score, box, name = max(cands, key=lambda c: c[0])
+            self.kinds.append((t, name in TOPDOWN_GRAB, float(score)))
+            while self.kinds and t - self.kinds[0][0] > float(cfg.get("grab_vote_sec") or 0):
+                self.kinds.popleft()
             if name in TOPDOWN_GRAB:
                 self.grab_model, self.grab_at, self.grab_size = True, t, TOPDOWN_GRAB[name]
             else:
@@ -7861,6 +7869,11 @@ class VisionCraneState:
         e = self.empty_at if self.empty_at is not None and t - self.empty_at <= 1.0 else None
         if g is None and e is None:
             return None
+        if float(self.cfg.get("grab_vote_sec") or 0) > 0 and self.kinds:
+            w = (lambda k: k[2]) if self.cfg.get("grab_vote_score") else (lambda k: 1.0)
+            d = sum(w(k) if k[1] else -w(k) for k in self.kinds if t - k[0] <= float(self.cfg["grab_vote_sec"]))
+            if d:
+                return d > 0
         return g is not None and (e is None or g >= e)
 
     def surely_empty(self, t):
