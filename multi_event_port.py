@@ -7709,6 +7709,20 @@ class VisionCraneState:
         gap = base[a] - head[a + 2] if _yt_center(head)[a] < _yt_center(base)[a] else head[a] - base[a + 2]
         return base if -0.5 * (head[a + 2] - head[a]) <= gap <= head[a + 2] - head[a] else None
 
+    def _rear_head(self, head, base, a, lane_id):
+        """작업 YT 뒤에 서서 기다리는 다른 YT의 헤드: 차선에 선 샤시·컨테이너(base, 못 보면 배운 40ft 착지 자리)와 차선 방향 틈이
+        좁은 폭보다 넓고, 아는 진행 방향(dirs) 모두에서 base 뒤쪽. 운전자 하차 구역에만 안 씀(헤드압착은 그대로 봄).
+        1호기 12/21 08:26:28·09:14:20(PAC-214): 작업 YT 헤드는 화면 위 밖인데 뒤에 선 YT 헤드로 하차 구역이 생겨 기다리던 지상 작업자가
+        울림(틈 158·186px, 폭 69~96px). 같은 YT 헤드와 짐 틈은 폭의 0.4~0.9배(_yt_groups). 착지 순간 짐에 가려 선 상자 기억이 끊기면
+        착지 자리로 봄(안 그러면 09:14:30에 다시 울림)."""
+        dirs = self.dirs.get(lane_id) or set()
+        if base is None or not dirs:
+            return False
+        o = 1 - a
+        hc, bc = _yt_center(head)[a], _yt_center(base)[a]
+        gap = head[a] - base[a + 2] if hc > bc else base[a] - head[a + 2]
+        return gap > min(head[o + 2] - head[o], base[o + 2] - base[o]) and all((hc - bc) * d < 0 for d in dirs)
+
     def update(self, t, spreaders, containers, heads, frame_size, bases=()):
         cfg = self.cfg
         cands = [(o.score, self._clean(o.box), o.name) for o in spreaders]
@@ -7883,9 +7897,9 @@ class VisionCraneState:
             head = self._standing(self.heads, ln["id"], t)
             standing = self._standing(self.bases, ln["id"], t) or self._held_base(ln["id"], t)
             base = standing or (ln["landing"].get(self.size) or chassis)
-            driver = [head] if head is not None else []
-            shift, ioa = 0.0, 0.0
             a = 1 if axis == "y" else 0
+            driver = [head] if head is not None and not self._rear_head(head, standing or chassis, a, ln["id"]) else []
+            shift, ioa = 0.0, 0.0
             L0 = float(ln["L0"].get(self.size) or next(iter(ln["L0"].values())))
             hs = float(cfg.get("vision_head_stand_sec") or 0)
             if head is not None and hs > 0 and self.heads[ln["id"]][1] - self.heads[ln["id"]][0] < hs:
@@ -8941,7 +8955,7 @@ class YTGridZones:
             if t - self.seen[tid][0] > 5.0:
                 del self.seen[tid]
                 self.trk.pop(tid, None)
-        out, d0 = {}, self.lane_dir()
+        out, ends, d0 = {}, {}, self.lane_dir()
         for tid, (_, b, dirn, rb) in [*self.moving.items(), *((k, (None, b, d0, rb)) for k, (b, rb) in still.items() if d0)]:
             if tid not in groups:
                 # 헤드가 안 보이는 YT: 앞에 붙은 샤시·컨테이너까지 한 대로 봄(216 12/19 05:50: 컨테이너 앞 자기 샤시 위에 구역이 생겨 울림).
@@ -8953,6 +8967,20 @@ class YTGridZones:
             cc, rr = self.cols_of(b) and self._ground_lane(b, cells=True), self.rows_of(rb)
             if cc and rr:
                 out[tid] = (cc[0], cc[1], rr[1], self.rows - 1) if dirn > 0 else (cc[0], cc[1], 0, rr[0])
+                ends[tid] = (cc, dirn, rb)
+        # 같은 차선·같은 방향 구역을 가진 앞 YT가 있으면 그 YT 뒤 끝이 든 행까지만(1호기 12/21 01:38:13·01:56:50: 뒤에 들어온 YT의 구역이
+        # 앞에 선 YT 컨테이너 옆까지 뻗어 그 앞 끝 작업자가 울림). 두 차 사이는 남김(12/19 사용자), 겹쳐 붙은 앞 YT는 안 자름
+        rh = self.rh()
+        for tid, (cc, dirn, rb) in ends.items():
+            ahead = [e[2] for k, e in ends.items() if k != tid and e[0] == cc and e[1] == dirn
+                     and ((e[2][1] >= rb[3]) if dirn > 0 else (e[2][3] <= rb[1]))]
+            if ahead:
+                c0, c1, r0, r1 = out[tid]
+                if dirn > 0:
+                    r1 = max(r0, min(self.rows - 1, int(min(e[1] for e in ahead) // rh)))
+                else:
+                    r0 = min(r1, max(0, int(max(e[3] for e in ahead) // rh)))
+                out[tid] = (c0, c1, r0, r1)
         return out
 
     def _ground_lane(self, box, cells=False):
