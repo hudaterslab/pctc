@@ -7725,7 +7725,7 @@ class VisionCraneState:
             self.last_sp = t
         while self.hist and t - self.hist[0][0] > 3.0:
             self.hist.popleft()
-        # 차선 띠(폭의 절반씩 넓힘) 안 헤드를 차선마다 기억(같은 자리 IoU 0.5면 처음 본 시각 유지). 점수 vision_head_score 미만은
+        # 차선 띠(폭의 절반씩 넓힘) 안에 가운데가 든 헤드·샤시를 차선마다 기억(헤드는 넓히기 전 띠와도 겹쳐야 함. 같은 자리 IoU 0.5면 처음 본 시각 유지). 점수 vision_head_score 미만은
         # 안 씀(12/09 216 09:56: 컨테이너 앞 끝을 0.25~0.40 헤드로 잡아 정상 하역에 헤드압착, 실제 헤드는 0.8대).
         for store, objs in ((self.heads, [h for h in heads if h.score >= float(cfg["vision_head_score"])]),
                             (self.bases, [b for b in bases if b.score >= 0.4])):
@@ -7733,7 +7733,7 @@ class VisionCraneState:
                 cx = _yt_center(o.box)[0]
                 for ln in self.lanes:
                     x1, x2 = ln["x_band"]
-                    # 헤드는 차선 띠(넓히기 전)와 겹쳐야 함: 1호기 216 12/20 21:18~21:36 차선 옆 바닥 노란 콘 상자(x 772~846, 띠 866~)를
+                    # 헤드는 차선 띠(넓히기 전)와 겹쳐야 함: 1호기 216 12/20 21:18~21:36 차선 옆 바닥 노란 쉘터(작업자 대피소, x 772~846, 띠 866~)를
                     # 헤드로 잡아(0.49~0.84) 하차 구역이 생김. 12/18~21 탑 4대 헤드 검출 중 띠와 안 겹친 것은 서 있는 물체뿐(달린 헤드 0)
                     if x1 - 0.5 * (x2 - x1) <= cx <= x2 + 0.5 * (x2 - x1) and (store is self.bases or x1 < o.box[2] and o.box[0] < x2):
                         self._remember(store, ln["id"], t, o.box)
@@ -8065,7 +8065,7 @@ class YTGridZones:
         return None if ln is None else (ln["landing"].get("40") or next(iter(ln["landing"].values())))
 
     def _band(self, box):
-        """상자 가운데가 든 차선 id(x_band를 양쪽으로 폭 절반씩 넓힌 띠, VisionCraneState 헤드 기억과 같음). 없으면 None."""
+        """상자 가운데가 든 차선 id(x_band를 양쪽으로 폭 절반씩 넓힌 띠. VisionCraneState 샤시 기억과 같고, 헤드 기억은 넓히기 전 띠와 겹침도 따짐). 없으면 None."""
         cx = (box[0] + box[2]) / 2.0
         return next((ln["id"] for ln in self.vision.lanes if ln["x_band"][0] - 0.5 * (ln["x_band"][1] - ln["x_band"][0]) <= cx
                      <= ln["x_band"][1] + 0.5 * (ln["x_band"][1] - ln["x_band"][0])), None)
