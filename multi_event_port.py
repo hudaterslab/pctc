@@ -472,7 +472,10 @@ def load_system_config():
                             "window_sec": 30.0, "ignore_top_ratio": 0.2, "in_vehicle_foot_ratio": 0.55,
                             "vest_min_ioa": 0.5, "vest_infer_interval_sec": 0.5,
                             "vest_color_min_height_ratio": 0.055, "vest_color_min_ratio": 0.15,
-                            "vest_color_hsv": [[25, 60, 100, 80], [2, 22, 80, 60]], "color_on_source": True, "min_box_hw_ratio": 1.4,
+                            "vest_color_hsv": [[25, 60, 100, 80], [2, 22, 80, 60]], "color_on_source": True,
+                            # 12/21 조끼만 1.4 → 1.8: 허리 숙인·대피소 안 사람(PAC-167·105). 12/19~21 언더 조끼 알람 203건 기록 재생에서
+                            # 16건 빠지고 사진을 본 11건은 모두 오탐, 판독 정탐 8건은 그대로(1.9부터 정탐 223 12/20 08:21이 빠짐)
+                            "min_box_hw_ratio": 1.8,
                             # 12/07 밤 범위: 4호기 녹화 20·21시 몸통 판독(주황 조끼 30·노랑 조끼 34·검은·회색 우비 23)에서 입은 사람
                             # 26 → 41, 안 입은 사람 0 → 0. 2호기 관제 사진 밤(입음 121·안 입음 11)에서 42 → 105, 안 입음 0 → 1
                             "vest_color_hsv_night": [[25, 60, 50, 60], [0, 18, 80, 40]], "night_hours": [17.5, 7.5],
