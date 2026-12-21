@@ -43,9 +43,11 @@ TOTAL_MAX_GB, KEEP_MAX_GB, DISK_MAX_PCT = 20.0, 10.0, 85.0
 KINDS = ("alarm", "near", "landing", "idle")   # 앞쪽이 우선(합치면 앞쪽 종류로 저장)
 WINDOW = {"alarm": (30, 30), "near": (30, 30), "landing": (5, 55), "idle": (0, 10)}   # 앞·뒤 초
 NEAR_LATE = ("cone_ng", "no_helmet", "no_vest")   # 끝난 뒤에야 아는 이벤트: 날 뻔함을 앞 45초·뒤 15초로
-DAY_MAX_GB = {"alarm": 1.2, "near": 1.0, "landing": 0.8, "idle": 0.5}
-GAP_SEC = {"near": 300.0, "landing": 1800.0}      # 이벤트 종류마다 이 간격에 하나
-ALARM_GAP_SEC = {}   # 알람: 같은 이벤트·같은 카메라 묶음은 이 간격에 하나({이벤트 또는 "*": 초}, 없으면 제한 없음)
+# 12/21 사용자 승인 2안: alarm 1.5GB·idle 0.8GB, landing 3시간에 하나, 같은 알람 5분에 하나(콘 NG·헤드압착은 모두 남김)
+DAY_MAX_GB = {"alarm": 1.5, "near": 1.0, "landing": 0.8, "idle": 0.8}
+GAP_SEC = {"near": 300.0, "landing": 10800.0}     # 이벤트 종류마다 이 간격에 하나
+# 알람: 같은 이벤트·같은 카메라 묶음은 이 간격에 하나({이벤트 또는 "*": 초}, 0이면 제한 없음)
+ALARM_GAP_SEC = {"*": 300.0, "cone_ng": 0.0, "yt_head_crush": 0.0}
 # 원본을 따로 남기지 않는 이벤트(12/21 사용자: 해측은 앱 이벤트 저장 규칙대로만). 이것만 켜진 카메라는 녹화도 안 함.
 SKIP_EVENTS = ("seaside_person",)
 # system_config.json raw_clip 아래 같은 이름(소문자) 키로 덮어씀. 기본값은 여기에만 둠(앱 SYS_CFG에 넣으면 단말 파일에 박힘).
