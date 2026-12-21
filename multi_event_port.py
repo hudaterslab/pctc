@@ -7765,7 +7765,9 @@ class VisionCraneState:
                 cx = _yt_center(o.box)[0]
                 for ln in self.lanes:
                     x1, x2 = ln["x_band"]
-                    if x1 - 0.5 * (x2 - x1) <= cx <= x2 + 0.5 * (x2 - x1):
+                    # 헤드는 차선 띠(넓히기 전)와 겹쳐야 함: 1호기 216 12/20 21:18~21:36 차선 옆 바닥 노란 콘 상자(x 772~846, 띠 866~)를
+                    # 헤드로 잡아(0.49~0.84) 하차 구역이 생김. 12/18~21 탑 4대 헤드 검출 중 띠와 안 겹친 것은 서 있는 물체뿐(달린 헤드 0)
+                    if x1 - 0.5 * (x2 - x1) <= cx <= x2 + 0.5 * (x2 - x1) and (store is self.bases or x1 < o.box[2] and o.box[0] < x2):
                         self._remember(store, ln["id"], t, o.box)
         if self.last_sp is None or t - self.last_sp > float(cfg["vision_lost_sec"]) or not self.hist:
             self.lane = self.size = self.s = None
