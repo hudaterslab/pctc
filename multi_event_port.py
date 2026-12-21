@@ -4781,9 +4781,10 @@ CONE_NG_DEFAULTS = dict(
     top_edge_frac=0.03,    # ... or the container first shows up touching the top of the frame (lowered in from
                            #     above; with a tight framing only its last few cm of descent are visible) and
                            #     has not travelled sideways (a truck driving in with a container has)
-    desc_top_follow=0.5,   # 12/21: ... and the top edge must come down too, by this fraction of the bottom's drop. A bottom
+    desc_top_follow=0.3,   # 12/21: ... and the top edge must come down too, by this fraction of the bottom's drop. A bottom
                            # that drops while the top stays is a container standing on a truck uncovered by a truck passing in
-                           # the near lane (3호기 230 11:50:41: bottom 616→688, top 290→287 → false landing → cone NG).
+                           # the near lane (3호기 230 11:50:41: bottom 616→688, top 293→288 → false landing → cone NG).
+                           # 0.3 not 0.5: a real landing (4호기 241 12/20 02:38:58) only cleared at 0.51 (12/21 user).
                            # A container lowered in through the top edge still counts by top_edge_frac. 0 = off
     still_frac=0.01,       # max cx / bottom range (fraction of frame w / h) during landed_sec
     still_max_gap=0.6,     # ... with no detection gap longer than this inside the window (a terminal judging
@@ -4862,6 +4863,7 @@ class ConeCameraState:
         self.entry = None             # first sighting: {'top': touched the top edge, 'cx': [min, max] since}
         self.hang_t = None            # last time it was seen hanging above the chassis under it (chassis_gap_frac)
         self.hang_logged = False
+        self.top_block_logged = False   # desc_top_follow block logged once per session
 
     @property
     def landed(self):
@@ -4942,6 +4944,10 @@ class ConeCameraState:
             drop = bottom - self.min_bottom
             top_ok = not cfg['desc_top_follow'] or top - self.min_top >= cfg['desc_top_follow'] * drop
             came_down = (drop >= cfg['desc_min_frac'] * h and top_ok) or (e is not None and e['top'])
+            if drop >= cfg['desc_min_frac'] * h and not top_ok and not self.top_block_logged:
+                self.top_block_logged = True
+                logger.info(f"[CONE_NG] {o.cam} 내려옴 아님: 아래 끝만 {drop:.0f}px({drop / h:.2f}) 내려오고 "
+                            f"위 끝은 {(top - self.min_top) / drop:.2f}배(기준 {cfg['desc_top_follow']})")
             if came_down and still_sideways:
                 self.descended = True
             gap = self._chassis_gap(c['xyxy'], bottom, o.chassis, h)
