@@ -7470,7 +7470,7 @@ class _YTUnit:
             self.evaluation = None
             self.dev_since = None
 
-    def check_drop(self, drop, t, cfg):
+    def check_drop(self, drop, t, cfg, owner=None):
         """PLC 낙하 위치 방식(plc_drop, 11/28): 창이 열린 동안 짐이 내려앉을 바닥면 F(drop["box"])에 걸린 시간을 셉니다.
         이번 정차에서 헤드를 봤으면 헤드 상자가 F에 min_ioa 넘게 들어감(head_under_load). 헤드가 지금 보이면 지금 상자만 쓰고,
         안 보이면(짐에 가려졌을 때 대비) 마지막으로 본 헤드 상자를 본 지 head_memory_sec 안이고 F에 head_memory_min_ioa 넘게
@@ -7497,6 +7497,13 @@ class _YTUnit:
                     need = float("inf")   # 오래전에 본 헤드는 그 자리에 아직 있다고 보지 않음
                 if ioa >= need:
                     hit = {"reason": "head_under_load", "box": list(box), "ioa": round(ioa, 3), "source": source}
+            elif owner is not None and _yt_intersection(self.chassis_box, F) > 0:
+                # 이 샤시는 헤드가 보이는 다른 유닛(같은 YT)의 샤시와 겹침: 헤드 위치는 그 유닛이 헤드로 판정함(226 12/21 09:54:26
+                # YT212: 들어오던 YT가 더 나가며 옛 자리 반 샤시 유닛이 남아, 진짜 헤드(YT213)는 F 밖인데 옛 샤시 끝 밖 273px로 3번 울림)
+                if self.drop_logged != drop["carry"]:
+                    self.drop_logged = drop["carry"]
+                    logger.info(f"[YT] {self.name} YT{self.uid} 낙하 위치가 샤시에 걸리지만 이 샤시의 헤드를 YT{owner}가 보고 있어 "
+                                f"헤드 안 보임 판정 건너뜀")
             elif _yt_intersection(self.chassis_box, F) > 0:
                 # shortcut: 세로 차선(226)만 봅니다(F와 같음). 가로 차선 카메라에 쓰려면 x 끝으로 바꿉니다.
                 # head_end: 헤드가 붙는 샤시 끝만 봄("top" 화면 위, "bottom" 아래, 없으면 양쪽). PLC 방식은 update가 그 차선 YT의
@@ -9433,9 +9440,10 @@ class YTDischargeMonitor:
                         unit.last_seen = t
                 elif unit.armed and drop is not None:
                     if drop.get("vision") is None:   # 영상 크레인 상태는 헤드압착을 상태가 직접 셈(vision_hit)
-                        unit.check_drop(drop, t, cfg)
+                        unit.check_drop(drop, t, cfg, self._head_owner(unit, t, cfg))
                 elif unit.armed and proxy:
-                    unit.check_drop(self._spreader_drop(unit, spreaders, t, proxy, frame_size, cfg), t, cfg)
+                    unit.check_drop(self._spreader_drop(unit, spreaders, t, proxy, frame_size, cfg), t, cfg,
+                                    self._head_owner(unit, t, cfg))
                 elif unit.armed:
                     unit.track_container(containers, spreaders, t, cfg)
                 if unit.armed and unit.plc is None and drop is None and unit.spreader_over is None:
@@ -9954,6 +9962,16 @@ class YTDischargeMonitor:
                     f"트롤리 차선 {trolley_lane if trolley_lane is not None else '없음'}, "
                     f"스프레더 {'잠김' if locked else '열림'} → 컨테이너가 매달린 YT "
                     f"{', '.join(f'YT{uid}' for uid in uids) or '없음'}")
+
+    def _head_owner(self, unit, t, cfg):
+        """이번 정차에서 헤드를 못 본 유닛의 샤시를 절반 넘게 덮는, 헤드가 보이는(head_memory_sec 안) 다른 감시 유닛 번호.
+        같은 YT가 앞으로 더 나가며 옛 자리에 남은 유닛이나, 샤시 일부만 따로 잡힌 유닛을 가립니다. 앞뒤로 선 다른 YT는 샤시가 거의 안 겹칩니다."""
+        if unit.head is not None and unit.head_seen >= unit.stop_since:
+            return None
+        area = _yt_box_area(unit.chassis_box)
+        return next((o.uid for o in self.units if o is not unit and o.armed and not o.from_container and o.head is not None
+                     and o.head_seen >= o.stop_since and t - o.head_seen <= cfg["head_memory_sec"]
+                     and _yt_intersection(o.chassis_box, unit.chassis_box) >= 0.5 * area), None)
 
     def _spreader_units(self, spreaders, t, frame_size, matched, cfg):
         """멈춘 스프레더로 YT를 만들고 켭니다(spreader_units). 자리 = (가운데 - 화면 가운데) ÷ 상자 길이."""
