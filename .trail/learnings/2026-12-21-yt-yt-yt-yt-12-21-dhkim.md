@@ -3,7 +3,7 @@ title: "작업 YT 뒤에 서서 기다리는 YT의 헤드로는 운전자 하차
 author: Dhkim
 date: 2026-12-21
 branch: fix/rear-yt-zones
-cost: { minutes: 67, tokens: 555985 }
+cost: { minutes: 68, tokens: 558785 }
 id: l-1a812cc6
 scope: repo
 status: active
@@ -19,6 +19,8 @@ touches:
 12/21 사용자: 작업 YT 뒤에서 기다리는 YT는 앞길 구역(LANE)만 유지하고, 운전자 하차 등 다른 위험구역은 뜨면 안 된다. 하차 구역은 지금 작업 대상인 YT(스프레더 아래, 작업 차선)에만 만든다. PAC-214(1호기 216 12/21 08:26:28·09:14:20)는 이 규칙으로 푼다. 구역을 차선·ROI 안으로 자르는 안은 이 규칙으로 안 풀리는 건(PAC-216 등)에만 쓴다.
 작업 YT 기준: PLC 차선이 있으면(226) 하차 헤드는 원래부터 PLC 낙하 자리 F에 샤시가 걸린 감시 유닛뿐이라 그대로 둔다. 영상 방식에서는 작업 차선에 선 샤시·컨테이너(못 보면 배운 40ft 착지 자리)를 작업 자리로 본다. 그 자리보다 아는 진행 방향 뒤쪽이고 틈이 폭보다 넓은 헤드·샤시는 뒤 YT로 보고 하차 칸을 만들지 않는다.
 하차 칸이 생기는 다섯 갈래 모두에 적용했다. 상태 머신 헤드, 감시 유닛 헤드, 화면 끝 칸에서는 거른다. 기억 헤드(착지 앞 끝 근처만)와 나간 헤드(작업 차선 차량진입 YT만)는 구조상 뒤 YT가 못 들어와 그대로 둔다.
+12/21 첫 커밋에 넣은 "뒤 YT 앞길 구역은 같은 차선·방향 구역을 가진 앞 YT 뒤 끝 행까지만"(L1)을 되돌렸다. 12/19 사용자는 바로 이 안("구역을 앞 YT의 뒤 끝까지만 그리기")을 제안받고 고르지 않았다. 뒤 YT 구역이 앞 작업 YT를 덮어서 나는 알람(두 차 사이, 작업 YT 앞쪽)은 규칙대로 난 것으로 두기로 했다. 12/19 시험(join_parts_test 7~10번 "앞에 줄 선 다른 YT → 구역 그대로", c_moving_join "틈 110px 그대로")이 그 결정을 지키는 시험이다. L1을 넣으면 기대값 (0,8)이 (7,8)·(6,8)·(5,8)로 바뀌어 실패했다(yt-integ가 발견). 12/21 사용자 결정도 뒤 YT 앞길 구역은 유지다. 이 규칙으로 안 풀리는 건(PAC-216)은 차선·ROI 안으로 자르는 안으로만 보라고 했다.
+그래서 PAC-216(1호기 216 12/21 01:38:13·01:56:50)은 남는다. 사람 상자 x 870~894, y 59~82가 차선 띠(866~1018) 안이고 ROI 안이라, 차선·ROI로 잘라도 안 빠진다. 12/19의 "작업 중 YT 앞쪽" 알람과 같은 유형이다.
 
 ## Tried and ruled out
 - 하차 구역을 차선 띠·ROI 좌우 선 안으로 자르기: 09:14:20 사람 상자 끝(1015~1018)이 차선 끝(1018)과 1~3px 차이라 효과가 없다. 12/18~21 하차 구역 알람 409건 중 발이 ROI 밖인 것은 0건이다.
@@ -36,3 +38,6 @@ In the code: multi_event_port.py VisionCraneState._rear_head, VisionCraneState._
 PLC 창 프레임은 영상 작업 자리가 낡아 거르지 않는다.
 
 In the code: multi_event_port.py VisionCraneState.rear_unit / _rear_head / work_base(_drop에서 프레임마다 정함), YTGridZones.use_unit_heads·add_edge_drivers, YTDischargeMonitor PLC 분기에서 work_base=None. 브랜치 fix/rear-yt-zones(2e0f648, c79be12). 재생 tl_base·tl_new2(~/.cache/hds_lane_1219/recout/c), 비교 tldiff.py(산출물 scripts).
+PAC-216을 없애려면 12/19 결정을 사용자가 다시 정해야 한다. L1 코드와 재생 결과(PAC-216 2건만 빠지고 12/18~20 변화 없음)는 커밋 2e0f648에 있다.
+
+In the code: multi_event_port.py YTGridZones._traffic(앞길 구역 행), 시험 docs/deliverables/HDS앞길구역_20261219/tests/join_parts_test.py, YT오탐로직2차_20261220/tests/c_moving_join_test.py
