@@ -4806,6 +4806,10 @@ CONE_NG_DEFAULTS = dict(
     line_up_max_frac=0.08, # ... has travelled this far (154 px at 1920; lining-up moves seen: 30-90 px).
     stop_sec=0.5,          # A stop (shift changing < stop_frac of W over stop_sec) before either is the driver
     stop_frac=0.003,       # lining up under the crane: re-anchor there, not a departure
+    lineup_sec=10.0,       # 12/21 user: a move that starts within this long after landing is a departure only once it has
+                           # travelled line_up_max_frac; depart_sec does not end it. A loading YT lining up slowly under the
+                           # crane (2호기 221 02:01:28, 222 02:31:06, 4호기 240 06:21:09 on 12/21: cones fitted, then lifted)
+                           # is not a departure. A stop still re-anchors as before. 0 = off
     landed_jump_frac=0.12, # landed and not leaving yet: a box whose left / right / top edge jumped this far (fraction of
                            # frame w / h) from the previous sample is another object (a whole-row box, the spreader, a truck
                            # in the near lane), not ours moving: ignored like an occlusion. 12/04 2호기 replay: 21 of 27 cone
@@ -4995,7 +4999,8 @@ class ConeCameraState:
         if self.moving_since is None:
             self.moving_since = t
             return
-        if abs(shift) >= cfg['line_up_max_frac'] * w or t - self.moving_since >= cfg['depart_sec']:
+        lining_up = cfg['lineup_sec'] and self.moving_since - at <= cfg['lineup_sec']
+        if abs(shift) >= cfg['line_up_max_frac'] * w or (t - self.moving_since >= cfg['depart_sec'] and not lining_up):
             self.departed_t = t  # a stall after this no longer cancels it
         elif t - self.moving_since >= cfg['stop_sec'] and self._stopped(t, shift, w):
             # Moved a little and stopped again: lining up under the crane, not leaving.
