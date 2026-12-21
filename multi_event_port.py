@@ -7528,13 +7528,14 @@ class _YTUnit:
                 if source == "remembered" and t - self.head_seen > cfg["head_memory_sec"]:
                     need = float("inf")   # 오래전에 본 헤드는 그 자리에 아직 있다고 보지 않음
                 if source == "remembered" and any(
-                        _yt_intersection(h.box, F) <= 0
+                        _yt_intersection(h.box, F) <= 0 and _yt_box_area(h.box) >= 0.6 * _yt_box_area(box)
                         and min(h.box[2], box[2]) - max(h.box[0], box[0]) >= 0.5 * min(h.box[2] - h.box[0], box[2] - box[0])
                         and math.dist(_yt_center(h.box), _yt_center(box)) <= 2.0 * max(box[2] - box[0], box[3] - box[1])
                         for h in heads):
                     # 같은 차선 열에 지금 보이는 헤드가 F 밖에 있으면 기억한 헤드는 옮겨 간 것(12/21 사용자: 226 14:32:55 들어오던 YT 헤드가
                     # F 아래 끝에서 끊긴 뒤 F 밖에 다시 잡혀 멈췄는데, 9초 전 마지막 자리를 기억으로 써서 울림). 바로 옆(가운데 거리가 헤드 길이 2배 안)만:
                     # 앞에 선 다른 YT 헤드는 YT 한 대 길이만큼 떨어져 있어 기억을 지우지 않음.
+                    # 다시 보인 헤드가 기억 헤드 넓이의 60% 이상일 때만(12/21 리뷰: 컨테이너가 헤드 대부분을 가려 F 밖 끝 조각만 잡히면 기억을 지워 진짜 헤드압착을 놓침).
                     # shortcut: 차선 열을 x 겹침으로 봄(세로 차선 226·216·236). 가로 차선 카메라에 쓰려면 y로 바꿈
                     need = float("inf")
                 if ioa >= need:
