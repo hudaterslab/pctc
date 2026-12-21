@@ -7697,6 +7697,7 @@ class VisionCraneState:
         self.chain = None     # 헤드압착 이어 세기 [처음 시작, 마지막으로 맞은 시각](chain_hit)
         self.pending = None   # (바꿀 상태, 처음 본 시각): 0.5초 이어져야 바꿈(LANDED는 land_since로 1.5초)
         self.heads = {}       # 차선 id → [그 자리에 처음 본 시각, 마지막으로 본 시각, 헤드 상자, 처음 본 자리 상자]
+        self.head_hist = {}   # 차선 id → deque[(시각, 헤드 가운데 x, y)] 최근 1.5초
         self.bases = {}       # 차선 id → 같은 꼴: 그 차선에 선 샤시·컨테이너(헤드압착 기준 자리)
         self.f_box = None
         self.carry = 0        # 위험구역·헤드압착 창이 열린 횟수(로그·HDS 기록의 cycle)
@@ -7770,6 +7771,13 @@ class VisionCraneState:
         old = store.get(lane_id)   # 처음 본 자리와 견줌(앞 프레임과 견주면 천천히 지나가는 것도 선 것으로 봄)
         keep = old is not None and calculate_iou(old[3], box) >= 0.5
         store[lane_id] = [old[0] if keep else t, t, list(box), old[3] if keep else list(box)]
+
+    def _head_speed(self, lane_id, t, a):
+        """그 차선 헤드 가운데가 최근 1초 동안 a축(차선 방향)으로 움직인 속도(px/s). 0.3초 넘게 쌓이지 않았으면 0."""
+        q = [x for x in self.head_hist.get(lane_id, ()) if t - x[0] <= 1.0]
+        if len(q) < 2 or q[-1][0] - q[0][0] < 0.3:
+            return 0.0
+        return abs(q[-1][1 + a] - q[0][1 + a]) / (q[-1][0] - q[0][0])
 
     def _standing(self, store, lane_id, t):
         """지금(0.5초 안) 보이거나, 같은 자리에 2초 넘게 서 있다 head_memory_sec 안에 사라진 상자."""
@@ -7862,6 +7870,12 @@ class VisionCraneState:
                     # 헤드로 잡아(0.49~0.84) 하차 구역이 생김. 12/18~21 탑 4대 헤드 검출 중 띠와 안 겹친 것은 서 있는 물체뿐(달린 헤드 0)
                     if x1 - 0.5 * (x2 - x1) <= cx <= x2 + 0.5 * (x2 - x1) and (store is self.bases or x1 < o.box[2] and o.box[0] < x2):
                         self._remember(store, ln["id"], t, o.box)
+        for lid, h in self.heads.items():   # 차선 헤드 가운데의 최근 1.5초(_head_speed)
+            if h[1] == t:
+                q = self.head_hist.setdefault(lid, deque())
+                q.append((t, *_yt_center(h[2])))
+                while t - q[0][0] > 1.5:
+                    q.popleft()
         if self.last_sp is None or t - self.last_sp > float(cfg["vision_lost_sec"]) or not self.hist:
             self.lane = self.size = self.s = None
             self._set(self.UNKNOWN, t, " 스프레더 안 보임")
@@ -8047,7 +8061,11 @@ class VisionCraneState:
             fw = float(frame_size[0]) if frame_size else 1280.0
             sp = self.hist[-1][5]
             edge_empty = self.cross_ratio > 1.0 and (sp[0] <= 2 or sp[2] >= fw - 2) and self.surely_empty(t)
-            if (counting and head_ok and not edge_empty
+            # 넓힌 가로 허용으로만 차선에 붙은 스프레더(cross_ratio > 1) 아래로 헤드가 차선 따라 움직이는 중이면 세지 않음: 옆에서 컨테이너를 든 채
+            # 기다리는데 YT가 들어와 서는 중(236 12/20 19:44:57, 9.2px/s). 현장 시험·합성 알람은 0.8px/s 이하(12/22 사용자 안 A)
+            moving = (head is not None and self.cross_ratio > 1.0 and t - self.heads[ln["id"]][1] <= 0.5
+                      and self._head_speed(ln["id"], t, a) > float(cfg.get("vision_head_move_px_s", 5.0)))
+            if (counting and head_ok and not edge_empty and not moving
                     and shift >= float(cfg["vision_min_shift"]) * L0):
                 self.hit_since = self.hit_since if self.hit_since is not None else t
                 hit = {"sec": t - self.hit_since, "box": list(f), "head_box": head, "ioa": round(ioa, 3),
