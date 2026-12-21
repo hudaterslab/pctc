@@ -7502,7 +7502,7 @@ class _YTUnit:
             self.evaluation = None
             self.dev_since = None
 
-    def check_drop(self, drop, t, cfg, owner=None):
+    def check_drop(self, drop, t, cfg, owner=None, heads=()):
         """PLC 낙하 위치 방식(plc_drop, 11/28): 창이 열린 동안 짐이 내려앉을 바닥면 F(drop["box"])에 걸린 시간을 셉니다.
         이번 정차에서 헤드를 봤으면 헤드 상자가 F에 min_ioa 넘게 들어감(head_under_load). 헤드가 지금 보이면 지금 상자만 쓰고,
         안 보이면(짐에 가려졌을 때 대비) 마지막으로 본 헤드 상자를 본 지 head_memory_sec 안이고 F에 head_memory_min_ioa 넘게
@@ -7527,6 +7527,16 @@ class _YTUnit:
                 need = drop["min_ioa"] if source == "current" else max(drop["min_ioa"], cfg["head_memory_min_ioa"])
                 if source == "remembered" and t - self.head_seen > cfg["head_memory_sec"]:
                     need = float("inf")   # 오래전에 본 헤드는 그 자리에 아직 있다고 보지 않음
+                if source == "remembered" and any(
+                        _yt_intersection(h.box, F) <= 0
+                        and min(h.box[2], box[2]) - max(h.box[0], box[0]) >= 0.5 * min(h.box[2] - h.box[0], box[2] - box[0])
+                        and math.dist(_yt_center(h.box), _yt_center(box)) <= 2.0 * max(box[2] - box[0], box[3] - box[1])
+                        for h in heads):
+                    # 같은 차선 열에 지금 보이는 헤드가 F 밖에 있으면 기억한 헤드는 옮겨 간 것(12/21 사용자: 226 14:32:55 들어오던 YT 헤드가
+                    # F 아래 끝에서 끊긴 뒤 F 밖에 다시 잡혀 멈췄는데, 9초 전 마지막 자리를 기억으로 써서 울림). 바로 옆(가운데 거리가 헤드 길이 2배 안)만:
+                    # 앞에 선 다른 YT 헤드는 YT 한 대 길이만큼 떨어져 있어 기억을 지우지 않음.
+                    # shortcut: 차선 열을 x 겹침으로 봄(세로 차선 226·216·236). 가로 차선 카메라에 쓰려면 y로 바꿈
+                    need = float("inf")
                 if ioa >= need:
                     hit = {"reason": "head_under_load", "box": list(box), "ioa": round(ioa, 3), "source": source}
             elif owner is not None and _yt_intersection(self.chassis_box, F) > 0:
@@ -9529,7 +9539,7 @@ class YTDischargeMonitor:
                         unit.last_seen = t
                 elif unit.armed and drop is not None:
                     if drop.get("vision") is None:   # 영상 크레인 상태는 헤드압착을 상태가 직접 셈(vision_hit)
-                        unit.check_drop(drop, t, cfg, self._head_owner(unit, t, cfg))
+                        unit.check_drop(drop, t, cfg, self._head_owner(unit, t, cfg), heads)
                 elif unit.armed and proxy:
                     unit.check_drop(self._spreader_drop(unit, spreaders, t, proxy, frame_size, cfg), t, cfg)
                 elif unit.armed:
