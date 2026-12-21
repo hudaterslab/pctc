@@ -10,7 +10,9 @@ raw_clip.enabled가 true일 때만 돕니다(앱도 같은 값을 봄). 카메�
   python3 raw_clip.py keep <이벤트 번호>
 
 저장 자리: ~/raw_clips/<날짜>/<종류>/<시각>_<이벤트>/<카메라>.mp4, info.json. 로그: ~/raw_clips/raw_clip.log
-종류: alarm(알람) near(날 뻔함) landing(착지 표본) idle(평상시 1시간에 10초)"""
+종류: alarm(알람) near(날 뻔함) landing(착지 표본) idle(평상시 1시간에 10초)
+한도 바꾸기(선택, system_config.json raw_clip 아래, 없으면 이 파일 기본값): day_max_gb {종류: GB}, gap_sec {종류: 초},
+alarm_gap_sec {이벤트 또는 "*": 초}, skip_events [이벤트](기본 seaside_person), total_max_gb. 저장기가 1초마다 다시 읽음."""
 import csv
 import glob
 import json
@@ -41,8 +43,16 @@ TOTAL_MAX_GB, KEEP_MAX_GB, DISK_MAX_PCT = 20.0, 10.0, 85.0
 KINDS = ("alarm", "near", "landing", "idle")   # 앞쪽이 우선(합치면 앞쪽 종류로 저장)
 WINDOW = {"alarm": (30, 30), "near": (30, 30), "landing": (5, 55), "idle": (0, 10)}   # 앞·뒤 초
 NEAR_LATE = ("cone_ng", "no_helmet", "no_vest")   # 끝난 뒤에야 아는 이벤트: 날 뻔함을 앞 45초·뒤 15초로
-DAY_MAX_GB = {"alarm": 1.2, "near": 1.0, "landing": 0.8, "idle": 0.5}
-GAP_SEC = {"near": 300.0, "landing": 1800.0}      # 이벤트 종류마다 이 간격에 하나
+# 12/21 사용자 승인 2안: alarm 1.5GB·idle 0.8GB, landing 3시간에 하나, 같은 알람 5분에 하나(콘 NG·헤드압착은 모두 남김)
+DAY_MAX_GB = {"alarm": 1.5, "near": 1.0, "landing": 0.8, "idle": 0.8}
+GAP_SEC = {"near": 300.0, "landing": 10800.0}     # 이벤트 종류마다 이 간격에 하나
+# 알람: 같은 이벤트·같은 카메라 묶음은 이 간격에 하나({이벤트 또는 "*": 초}, 0이면 제한 없음)
+ALARM_GAP_SEC = {"*": 300.0, "cone_ng": 0.0, "yt_head_crush": 0.0}
+# 원본을 따로 남기지 않는 이벤트(12/21 사용자: 해측은 앱 이벤트 저장 규칙대로만). 이것만 켜진 카메라는 녹화도 안 함.
+SKIP_EVENTS = ("seaside_person",)
+# system_config.json raw_clip 아래 같은 이름(소문자) 키로 덮어씀. 기본값은 여기에만 둠(앱 SYS_CFG에 넣으면 단말 파일에 박힘).
+DEFAULTS = {"day_max_gb": DAY_MAX_GB, "gap_sec": GAP_SEC, "alarm_gap_sec": ALARM_GAP_SEC, "skip_events": SKIP_EVENTS,
+            "total_max_gb": TOTAL_MAX_GB}
 
 log = logging.getLogger("raw_clip")
 
@@ -72,9 +82,29 @@ def camera_url(url):
     return f"{m[1]}{user}:{quote(password, safe='')}@{m[3]}"
 
 
-def enabled():
+def config():
+    """system_config.json의 raw_clip 묶음."""
     with open(os.path.join(APP_DIR, "system_config.json"), encoding="utf-8") as f:
-        return bool((json.load(f).get("raw_clip") or {}).get("enabled"))
+        return json.load(f).get("raw_clip") or {}
+
+
+def enabled():
+    return bool(config().get("enabled"))
+
+
+def apply_config(conf):
+    """설정의 한도·간격·제외 이벤트를 기본값 위에 덮어씁니다. 값이 이상하면 ValueError(전 값을 그대로 씀)."""
+    global DAY_MAX_GB, GAP_SEC, ALARM_GAP_SEC, SKIP_EVENTS, TOTAL_MAX_GB
+    try:
+        num = lambda key: {**DEFAULTS[key], **{str(k): float(v) for k, v in (conf.get(key) or {}).items()}}
+        day, gap, alarm_gap = num("day_max_gb"), num("gap_sec"), num("alarm_gap_sec")
+        skip = tuple(str(e) for e in conf.get("skip_events", DEFAULTS["skip_events"]))
+        total = float(conf.get("total_max_gb", DEFAULTS["total_max_gb"]))
+    except (TypeError, ValueError, AttributeError) as e:
+        raise ValueError(f"raw_clip 한도 설정이 이상함: {e}") from None
+    if set(day) - set(KINDS):
+        raise ValueError(f"raw_clip.day_max_gb에 모르는 종류: {sorted(set(day) - set(KINDS))}")
+    DAY_MAX_GB, GAP_SEC, ALARM_GAP_SEC, SKIP_EVENTS, TOTAL_MAX_GB = day, gap, alarm_gap, skip, total
 
 
 def load_cameras():
@@ -85,7 +115,8 @@ def load_cameras():
     with open(os.path.join(APP_DIR, "cameras.csv"), encoding="utf-8-sig") as f:
         for row in csv.reader(f):
             url = re.sub(r"\s+", "", (row[0] if row else "").encode("ascii", "ignore").decode())
-            if url and not url.startswith("#") and (conf.get(camera_key(url)) or {}).get("events"):
+            events = (conf.get(camera_key(url)) or {}).get("events") or ()
+            if url and not url.startswith("#") and any(e not in SKIP_EVENTS for e in events):
                 cams[camera_key(url)] = camera_url(url)
     return cams
 
@@ -126,15 +157,25 @@ def watch_cameras(procs, cams, now):
             segs = segments(key)
             fresh = max(st["t"], segs[-1]["end"] if segs else 0.0)
             why = err or None
+            # 카메라 시각 값이 멈추면 ffmpeg가 조각을 안 자르고 한 파일에 계속 씀(12/20~21 6대, 20분 438MB).
+            # 자라는 파일은 수정 시각이 늘 새로워 정리에 안 걸려 /dev/shm이 차고, 저장 크기 계산을 부풀려 가짜 한도 거절이 남.
+            giant = bool(segs) and segs[-1]["end"] - segs[-1]["name"] > STALL_SEC
             if st["p"].poll() is not None:
                 why = f"ffmpeg 끝남(코드 {st['p'].returncode}) {err}"
             elif now - fresh > STALL_SEC:
                 why = f"{STALL_SEC:g}초 넘게 영상이 안 와 다시 켬"
+            elif giant:
+                why = f"조각이 {STALL_SEC:g}초 넘게 안 잘려 다시 켬(카메라 시각 값 멈춤)"
             if why and re.sub(r"0x\w+", "", why) != st["err"]:   # 같은 오류가 되풀이되면 한 번만
                 st["err"] = re.sub(r"0x\w+", "", why)
                 log.warning(f"{key} {why}")
-            if st["p"].returncode is not None or now - fresh > STALL_SEC:
+            if st["p"].returncode is not None or now - fresh > STALL_SEC or giant:
                 stop_ffmpeg(st)
+                if giant:
+                    try:
+                        os.remove(segs[-1]["path"])   # 구간을 맞춰 자를 수 없어 저장에 못 씀
+                    except OSError:
+                        pass
             elif st["err"] and segs and segs[-1]["end"] > st["t"] + 2 * SEG_SEC:
                 st["err"] = None
                 log.info(f"{key} 영상 다시 들어옴")
@@ -168,8 +209,9 @@ def prune_ring(now, jobs):
 
 
 def pick(segs, a, b):
-    """구간 [a, b]를 덮는 조각들. 이름이 초 단위라 앞을 1초 넉넉히 봅니다(모자라지 않게)."""
-    return [s for s in segs if s["end"] > a - 1.0 and s["name"] < b]
+    """구간 [a, b]를 덮는 조각들. 이름이 초 단위라 앞을 1초 넉넉히 봅니다(모자라지 않게).
+    구간보다 RING_SEC 넘게 먼저 열린 조각(안 잘리고 자란 것)은 빼서 저장 크기를 부풀리지 않게 합니다."""
+    return [s for s in segs if s["end"] > a - 1.0 and a - RING_SEC < s["name"] < b]
 
 
 # ---------- 요청 ----------
@@ -193,6 +235,17 @@ def add_request(jobs, kind, event, cams, t, info, now):
     jobs.append({"cams": {c: (a, b) for c in cams}, "requests": [entry]})
 
 
+def gap_sec(kind, event):
+    if kind == "alarm":
+        return ALARM_GAP_SEC.get(event, ALARM_GAP_SEC.get("*", 0.0))
+    return GAP_SEC.get(kind, 0.0)
+
+
+def gap_key(kind, event, cams):
+    """간격을 세는 단위: 알람은 이벤트·카메라 묶음마다(다른 YT 카메라 알람을 막지 않게), 나머지는 이벤트마다."""
+    return (kind, event, *sorted(cams)) if kind == "alarm" else (kind, event)
+
+
 def read_requests(jobs, known, last, now):
     """앱이 남긴 요청 파일을 읽고 지웁니다. 깨진 것, 모르는 카메라뿐인 것, 이미 지나간 것, 간격 안의 것은 버립니다.
     shortcut: 읽자마자 지워서, 저장을 기다리는 1분 사이에 저장기가 죽으면 그 요청은 없어짐. 자주 죽으면 저장 뒤에 지울 것."""
@@ -205,15 +258,18 @@ def read_requests(jobs, known, last, now):
             with open(path, encoding="utf-8") as f:
                 req = json.load(f)
             kind, event, t = req["kind"], re.sub(r"\W", "_", str(req["event"])), float(req["t"])
+            if event in SKIP_EVENTS:   # 원본을 남기지 않는 이벤트: 로그 없이 버림(해측은 하루 수백 건)
+                os.remove(path)
+                continue
             cams = [c for c in req["cams"] if c in known]
             if kind not in WINDOW or not math.isfinite(t) or t > now + 60 or not cams:
                 raise ValueError(f"종류·시각·카메라가 맞지 않음(카메라 {req['cams']})")
             if t + window(kind, event)[1] < now - RING_SEC:
                 log.info(f"지나간 요청 버림: {kind} {event} {now - t:.0f}초 전")
-            elif abs(t - last.get((kind, event), -math.inf)) < GAP_SEC.get(kind, 0):
-                log.info(f"간격 {GAP_SEC[kind]:g}초 안이라 건너뜀: {kind} {event}")
+            elif abs(t - last.get(key := gap_key(kind, event, cams), -math.inf)) < (gap := gap_sec(kind, event)):
+                log.info(f"간격 {gap:g}초 안이라 건너뜀: {kind} {event}")
             else:
-                last[kind, event] = t
+                last[key] = t
                 add_request(jobs, kind, event, cams, t, req.get("info") or {}, now)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             log.warning(f"요청 파일을 못 읽어 버림({os.path.basename(path)}): {e}")
@@ -390,9 +446,11 @@ def main():
             now = time.time()
             prune_ring(now, jobs)   # 맨 앞: 아래가 계속 실패해도 메모리가 차지 않게
             try:
-                if not enabled():
+                conf = config()
+                if not conf.get("enabled"):
                     log.info("raw_clip.enabled가 꺼져 끝냅니다")
                     return
+                apply_config(conf)
                 cams = load_cameras()   # 관제가 이벤트를 켜고 끄면 cameras.json이 바뀜
             except (OSError, ValueError) as e:
                 log.warning(f"설정 파일을 못 읽어 전 값을 씀: {e}")
