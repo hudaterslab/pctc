@@ -8966,7 +8966,7 @@ class YTGridZones:
             if t - self.seen[tid][0] > 5.0:
                 del self.seen[tid]
                 self.trk.pop(tid, None)
-        out, ends, d0 = {}, {}, self.lane_dir()
+        out, d0 = {}, self.lane_dir()
         for tid, (_, b, dirn, rb) in [*self.moving.items(), *((k, (None, b, d0, rb)) for k, (b, rb) in still.items() if d0)]:
             if tid not in groups:
                 # 헤드가 안 보이는 YT: 앞에 붙은 샤시·컨테이너까지 한 대로 봄(216 12/19 05:50: 컨테이너 앞 자기 샤시 위에 구역이 생겨 울림).
@@ -8978,20 +8978,6 @@ class YTGridZones:
             cc, rr = self.cols_of(b) and self._ground_lane(b, cells=True), self.rows_of(rb)
             if cc and rr:
                 out[tid] = (cc[0], cc[1], rr[1], self.rows - 1) if dirn > 0 else (cc[0], cc[1], 0, rr[0])
-                ends[tid] = (cc, dirn, rb)
-        # 같은 차선·같은 방향 구역을 가진 앞 YT가 있으면 그 YT 뒤 끝이 든 행까지만(1호기 12/21 01:38:13·01:56:50: 뒤에 들어온 YT의 구역이
-        # 앞에 선 YT 컨테이너 옆까지 뻗어 그 앞 끝 작업자가 울림). 두 차 사이는 남김(12/19 사용자), 겹쳐 붙은 앞 YT는 안 자름
-        rh = self.rh()
-        for tid, (cc, dirn, rb) in ends.items():
-            ahead = [e[2] for k, e in ends.items() if k != tid and e[0] == cc and e[1] == dirn
-                     and ((e[2][1] >= rb[3]) if dirn > 0 else (e[2][3] <= rb[1]))]
-            if ahead:
-                c0, c1, r0, r1 = out[tid]
-                if dirn > 0:
-                    r1 = max(r0, min(self.rows - 1, int(min(e[1] for e in ahead) // rh)))
-                else:
-                    r0 = min(r1, max(0, int(max(e[3] for e in ahead) // rh)))
-                out[tid] = (c0, c1, r0, r1)
         return out
 
     def _ground_lane(self, box, cells=False):
