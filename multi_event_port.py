@@ -4809,7 +4809,9 @@ CONE_NG_DEFAULTS = dict(
     lineup_sec=10.0,       # 12/21 user: a move that starts within this long after landing is a departure only once it has
                            # travelled line_up_max_frac; depart_sec does not end it. A loading YT lining up slowly under the
                            # crane (2호기 221 02:01:28, 222 02:31:06, 4호기 240 06:21:09 on 12/21: cones fitted, then lifted)
-                           # is not a departure. A stop still re-anchors as before. 0 = off
+                           # is not a departure. A stop still re-anchors as before. 0 = off. Do not raise above 10: the real
+                           # 2호기 221 01:44:26 alarm moved 11.6 s after landing. With the code defaults (depart_sec 2.0,
+                           # line_up_max_frac 0.08) a slow real departure (~15 px/s) can be ~5.5 s later (synthetic, review)
     landed_jump_frac=0.12, # landed and not leaving yet: a box whose left / right / top edge jumped this far (fraction of
                            # frame w / h) from the previous sample is another object (a whole-row box, the spreader, a truck
                            # in the near lane), not ours moving: ignored like an occlusion. 12/04 2호기 replay: 21 of 27 cone
