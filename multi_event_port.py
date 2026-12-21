@@ -4781,6 +4781,11 @@ CONE_NG_DEFAULTS = dict(
     top_edge_frac=0.03,    # ... or the container first shows up touching the top of the frame (lowered in from
                            #     above; with a tight framing only its last few cm of descent are visible) and
                            #     has not travelled sideways (a truck driving in with a container has)
+    desc_top_follow=0.3,   # 12/21: ... and the top edge must come down too, by this fraction of the bottom's drop. A bottom
+                           # that drops while the top stays is a container standing on a truck uncovered by a truck passing in
+                           # the near lane (3호기 230 11:50:41: bottom 616→688, top 293→288 → false landing → cone NG).
+                           # 0.3 not 0.5: a real landing (4호기 241 12/20 02:38:58) only cleared at 0.51 (12/21 user).
+                           # A container lowered in through the top edge still counts by top_edge_frac. 0 = off
     still_frac=0.01,       # max cx / bottom range (fraction of frame w / h) during landed_sec
     still_max_gap=0.6,     # ... with no detection gap longer than this inside the window (a terminal judging
                            # every 2-3rd frame of 7.5 fps leaves 0.40 s gaps)
@@ -4801,6 +4806,12 @@ CONE_NG_DEFAULTS = dict(
     line_up_max_frac=0.08, # ... has travelled this far (154 px at 1920; lining-up moves seen: 30-90 px).
     stop_sec=0.5,          # A stop (shift changing < stop_frac of W over stop_sec) before either is the driver
     stop_frac=0.003,       # lining up under the crane: re-anchor there, not a departure
+    lineup_sec=10.0,       # 12/21 user: a move that starts within this long after landing is a departure only once it has
+                           # travelled line_up_max_frac; depart_sec does not end it. A loading YT lining up slowly under the
+                           # crane (2호기 221 02:01:28, 222 02:31:06, 4호기 240 06:21:09 on 12/21: cones fitted, then lifted)
+                           # is not a departure. A stop still re-anchors as before. 0 = off. Do not raise above 10: the real
+                           # 2호기 221 01:44:26 alarm moved 11.6 s after landing. With the code defaults (depart_sec 2.0,
+                           # line_up_max_frac 0.08) a slow real departure (~15 px/s) can be ~5.5 s later (synthetic, review)
     landed_jump_frac=0.12, # landed and not leaving yet: a box whose left / right / top edge jumped this far (fraction of
                            # frame w / h) from the previous sample is another object (a whole-row box, the spreader, a truck
                            # in the near lane), not ours moving: ignored like an occlusion. 12/04 2호기 replay: 21 of 27 cone
@@ -4845,6 +4856,7 @@ class ConeCameraState:
         self.hist = deque()           # (t, cx, bottom) smoothed
         self.last_seen = None
         self.min_bottom = None
+        self.min_top = None           # smoothed top edge when min_bottom was taken (desc_top_follow)
         self.descended = False
         self.anchor = None            # (t, cx, bottom, x1, x2) where it landed (or last lined up)
         self.moving_since = None
@@ -4857,6 +4869,7 @@ class ConeCameraState:
         self.entry = None             # first sighting: {'top': touched the top edge, 'cx': [min, max] since}
         self.hang_t = None            # last time it was seen hanging above the chassis under it (chassis_gap_frac)
         self.hang_logged = False
+        self.top_block_logged = False   # desc_top_follow block logged once per session
 
     @property
     def landed(self):
@@ -4905,9 +4918,10 @@ class ConeCameraState:
         else:
             self.entry['cx'] = [min(self.entry['cx'][0], cx_now), max(self.entry['cx'][1], cx_now)]
         self.box, self.last_seen = c['xyxy'], t
-        x1, _, x2, y2 = c['xyxy']
-        self.raw.append(((x1 + x2) / 2, y2, x1, x2))
+        x1, y1, x2, y2 = c['xyxy']
+        self.raw.append(((x1 + x2) / 2, y2, x1, x2, y1))
         cx, bottom = median(p[0] for p in self.raw), median(p[1] for p in self.raw)
+        top = median(p[4] for p in self.raw)
         sx1, sx2 = median(p[2] for p in self.raw), median(p[3] for p in self.raw)
         self.hist.append((t, cx, bottom))
         while self.hist and self.hist[0][0] < t - 10.0:
@@ -4927,12 +4941,19 @@ class ConeCameraState:
             self.cone_boxes.popleft()
 
         if self.anchor is None:
-            self.min_bottom = bottom if self.min_bottom is None else min(self.min_bottom, bottom)
+            if self.min_bottom is None or bottom < self.min_bottom:
+                self.min_bottom, self.min_top = bottom, top
             # Lowered by the spreader: it came down (or appeared at the top edge) without travelling
             # sideways. A truck driving in with its container travels sideways.
             e = self.entry
             still_sideways = e is not None and e['cx'][1] - e['cx'][0] < cfg['move_frac'] * w
-            came_down = bottom - self.min_bottom >= cfg['desc_min_frac'] * h or (e is not None and e['top'])
+            drop = bottom - self.min_bottom
+            top_ok = not cfg['desc_top_follow'] or top - self.min_top >= cfg['desc_top_follow'] * drop
+            came_down = (drop >= cfg['desc_min_frac'] * h and top_ok) or (e is not None and e['top'])
+            if drop >= cfg['desc_min_frac'] * h and not top_ok and not self.top_block_logged:
+                self.top_block_logged = True
+                logger.info(f"[CONE_NG] {o.cam} 내려옴 아님: 아래 끝만 {drop:.0f}px({drop / h:.2f}) 내려오고 "
+                            f"위 끝은 {(top - self.min_top) / drop:.2f}배(기준 {cfg['desc_top_follow']})")
             if came_down and still_sideways:
                 self.descended = True
             gap = self._chassis_gap(c['xyxy'], bottom, o.chassis, h)
@@ -4960,7 +4981,7 @@ class ConeCameraState:
         shift = self._shift(cx - acx, sx1, sx2, ax1, ax2, w, cfg['frame_edge_px'])
         if abottom - bottom >= cfg['lift_frac'] * h and abs(shift) < cfg['move_frac'] * w:
             # Spreader picked it up again: back to "hanging", needs a new descent to land.
-            self.anchor, self.descended, self.min_bottom = None, False, bottom
+            self.anchor, self.descended, self.min_bottom, self.min_top = None, False, bottom, top
             self.moving_since = self.departed_t = None
             self.shift_hist.clear()
             return
@@ -4980,7 +5001,8 @@ class ConeCameraState:
         if self.moving_since is None:
             self.moving_since = t
             return
-        if abs(shift) >= cfg['line_up_max_frac'] * w or t - self.moving_since >= cfg['depart_sec']:
+        lining_up = cfg['lineup_sec'] and self.moving_since - at <= cfg['lineup_sec']
+        if abs(shift) >= cfg['line_up_max_frac'] * w or (t - self.moving_since >= cfg['depart_sec'] and not lining_up):
             self.departed_t = t  # a stall after this no longer cancels it
         elif t - self.moving_since >= cfg['stop_sec'] and self._stopped(t, shift, w):
             # Moved a little and stopped again: lining up under the crane, not leaving.
