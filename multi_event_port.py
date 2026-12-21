@@ -9905,6 +9905,15 @@ class YTDischargeMonitor:
         edge = float(frame_size[a])
         v_min = float(cfg["pass_chassis_min_speed"]) * (ref[a + 2] - ref[a])
         objs = [(o, True) for o in chassis] + [(o, False) for o in others]
+        head_names = set(cfg["head_classes"])
+        heads = [o.box for o in chassis if o.name in head_names and o.score >= float(cfg["vision_head_score"])]
+
+        def attached(c, h):
+            # 같은 YT의 헤드: 차선 가로로 헤드 폭 절반 넘게 겹치고 샤시 앞 끝과 틈이 헤드 길이 안(_held_base와 같은 기준)
+            if min(c[1 - a + 2], h[1 - a + 2]) - max(c[1 - a], h[1 - a]) < 0.5 * (h[1 - a + 2] - h[1 - a]):
+                return False
+            gap = c[a] - h[a + 2] if _yt_center(h)[a] < _yt_center(c)[a] else h[a] - c[a + 2]
+            return -0.5 * (h[a + 2] - h[a]) <= gap <= h[a + 2] - h[a]
         seen = {o.tid for o, _ in objs}
         gone = [(k, q[-1][1]) for k, q in self.pass_q.items() if k not in seen and t - q[-1][0] <= 1.0]
         self.pass_spots = {k: v for k, v in self.pass_spots.items() if t - v[0] <= 60.0}
@@ -9932,6 +9941,11 @@ class YTDischargeMonitor:
             if o.tid in self.pass_stood:
                 self.pass_spots[o.tid] = (t, list(o.box))
             if not is_chassis or Fo is None:
+                continue
+            if vis is not None and o.name not in head_names and any(attached(o.box, h) for h in heads):
+                # 영상 방식은 헤드가 보이면 샤시로 안 셈(12/21 사용자 "샤시면 컨테이너가 안착할 곳"): 샤시는 헤드가 가렸을 때 대신 세는 용.
+                # PLC 방식은 그대로(226 12/20 15:38: 헤드가 착지 자리 아래 1.9초 있다가 샤시로 이어 2초를 채움)
+                self.pass_coast.pop(o.tid, None)   # 가려진 것으로 옮겨 세지도 않음
                 continue
             r = ioa(o.box, Fo)
             run = moving and o.tid not in self.pass_stood
