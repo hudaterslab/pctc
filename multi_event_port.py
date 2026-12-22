@@ -6912,6 +6912,10 @@ YT_DEFAULT_CONFIG = {
     # 나간 순간부터 이 크기(기억한 헤드 자리 5×5 대신). 5×5보다 좁아 샤시 앞쪽 옆 작업자는 덜 잡음(216 12/14~16 클립으로 재고 정함).
     # 비우면 grid_driver_cells 크기로, 기억한 헤드 칸이 없어진 뒤에만
     "grid_driver_exit_cells": [4, 2],
+    # 운전자 하차 칸의 열을 작업 칸 열(작업 차선 2열)에 맞춤(12/22 현장 요청 "운전자 위험구역도 작업 차선으로"): 위 세 크기
+    # (grid_driver_cells·edge_cells·exit_cells)의 열 수 대신 작업 칸 열을 쓰고 행은 그대로. 작업 칸 열과 한 열도 안 겹치는 하차 칸은
+    # 다른 차선 헤드라 안 만듦(옮겨 그리지 않음). False면 예전 크기 그대로
+    "grid_driver_lane_cols": True,
     # 하차 칸과 HDS 작업 구역이 겹친 곳은 HDS로만 봄(12/16 사용자): 작업 구역에 다 들어온 사람은 HDS로 기록하고 화면도 겹친 곳은 노랑만.
     # 경계에 걸친 사람은 하차 칸 안이면 그대로 하차. 거짓이면 예전처럼 하차 먼저
     "grid_driver_hds_first": True,
@@ -8793,7 +8797,7 @@ class YTGridZones:
                 src = "head"
             elif self.head_mem is not None and t - self.head_mem[0] <= 180.0:
                 heads, src = [self.head_mem[1]], "head_seen"
-            drv = self._driver_cells(heads)
+            drv = self._drv_lane(self._driver_cells(heads), D_)
         work = self.cols_of(self._lane_land()) if self.vision.lanes else None
         self.view = {"phase": self.phase, "state": state, "eff": eff, "op": self.op, "op_src": self.op_src, "lane": lane,
                      "head_on": head_on,
@@ -8827,7 +8831,7 @@ class YTGridZones:
         if ent and not (lane and (self.entry.get(f"{lane[0][0]}-{lane[0][1]}") or {}).get("on")):
             # 그 격자 차선에 차량진입(YT)이 없으면 작업·하차 구역 안 켬(12/13 밤 사용자 판독: 226 12/13 08:35:25 차량 없는 곳 오알람)
             W_ = D_ = None
-        drv = self._driver_cells(heads) if drop["hds_open"] and D_ else []
+        drv = self._drv_lane(self._driver_cells(heads), D_) if drop["hds_open"] and D_ else []
         self._log_plc_zone(drop, F, W_, D_, drv, lane)
         self.view = {"phase": "plc", "state": "PLC", "eff": None, "op": None, "op_src": "plc", "lane": drop.get("lane"),
                      "head_on": drop["open"], "hds_on": drop["hds_open"], "W": W_, "D": D_, "T": {}, "DRV": drv,
@@ -8945,6 +8949,14 @@ class YTGridZones:
                 out.append((cc[0], cc[1], rr[0], rr[1]))
         return out
 
+    def _drv_lane(self, cells, D):
+        """(grid_driver_lane_cols, 12/22 현장 요청) 운전자 하차 칸의 열을 작업 칸 D의 열로 바꾸고 행은 그대로 둡니다. D 열과 한 열도
+        안 겹치는 칸은 버리고(다른 차선 헤드), 바꾼 뒤 같아진 칸은 하나만 남깁니다. 하차 칸을 만드는 다섯 곳(update, update_plc,
+        use_unit_heads, keep_exit_head, add_edge_drivers)이 view["DRV"]에 넣기 전에 불러 판정·화면·로그가 같은 칸을 씁니다."""
+        if not self.cfg.get("grid_driver_lane_cols", True) or not D:
+            return cells
+        return list(dict.fromkeys((D[0], D[1], r0, r1) for c0, c1, r0, r1 in cells if c0 <= D[1] and c1 >= D[0]))
+
     def _work_box(self):
         """작업 칸(D)을 덮는 상자(차선이 기울면 네 점의 바깥)."""
         q = self.quad(*self.view["D"])
@@ -8962,7 +8974,10 @@ class YTGridZones:
                  and u.get("head_seen_ago") is not None and u["head_seen_ago"] <= sec
                  and _yt_intersection(u["chassis_box"], work) > 0 and not (self.vision is not None and self.vision.rear_unit(u["chassis_box"]))]
         if heads:
-            v["DRV"], v["DRV_SRC"] = self._driver_cells(heads), "unit"
+            cells = self._driver_cells(heads)
+            fit = self._drv_lane(cells, v["D"])
+            if fit or not cells:   # 유닛 헤드 칸이 모두 다른 차선이라 빠졌으면 앞서 정한 칸(기억 헤드)을 그대로 둠
+                v["DRV"], v["DRV_SRC"] = fit, "unit"
 
     def keep_exit_head(self):
         """(grid_driver_keep_exit) HDS 켬 동안: 작업 차선 차량진입의 헤드가 출구로 나갔고 그 YT가 선 적 있으면 나간 쪽 화면 끝에 하차 칸.
@@ -8989,9 +9004,9 @@ class YTGridZones:
             nc, nr = min(int(size[0]), self.ncols), min(int(size[1]), self.rows)
             c0 = min(max(0, (v["D"][0] + v["D"][1] + 1 - nc) // 2), self.ncols - nc)
             r0 = 0 if e["dir"] < 0 else self.rows - nr
-            v["DRV"] = [(c0, c0 + nc - 1, r0, r0 + nr - 1)]
+            v["DRV"] = self._drv_lane([(c0, c0 + nc - 1, r0, r0 + nr - 1)], v["D"])
         else:
-            v["DRV"] = self._driver_cells([hb], clip=False)
+            v["DRV"] = self._drv_lane(self._driver_cells([hb], clip=False), v["D"])
         v["DRV_SRC"] = "exit"
 
     def add_edge_drivers(self, units):
@@ -9039,6 +9054,7 @@ class YTGridZones:
                 continue
             c0 = min(max(0, ci - (nc - 1) // 2), self.ncols - nc)
             add.append((c0, c0 + nc - 1, r0, r0 + nr - 1))
+        add = self._drv_lane(add, self.view["D"])
         if add:
             self.view["DRV"] = list(dict.fromkeys(list(self.view["DRV"]) + add))
             self.view["DRV_SRC"] = self.view.get("DRV_SRC") or "edge"
@@ -9452,6 +9468,40 @@ def _selfcheck_hds_work_lane():
             for w in (60, 90, 135, 180):
                 b = [x, 200, x + w, 500]
                 assert g._ground_lane(b) == g._ground_lane(b, cells=True), (lean, b)
+
+    # 운전자 하차 칸(grid_driver_lane_cols): 켜면 다섯 가지 모두 열 = 작업 칸 열·행 그대로·다른 차선 헤드 칸 없음, 끄면 예전 칸
+    class _V2(_V):
+        rear_unit = staticmethod(lambda box: False)
+
+    def drv(on, lanes, kind):
+        grid = dict({"bounds": [{"x": 100 + 100 * i, "slope": 0.0} for i in range(11)]}, **({"lanes": lanes} if lanes else {}))
+        g = YTGridZones(grid, _V2(), dict(YT_DEFAULT_CONFIG, grid_driver_lane_cols=on), "selfcheck")
+        g._scale((1280, 720))
+        g.lean = 0
+        D, F = (8, 9, 6, 12), [505, 200, 595, 500]
+        head, far = [520, 100, 580, 160], [820, 100, 880, 160]   # 작업 차선(열 8~9) 헤드 / 세 칸 옆 차선 헤드
+        g.view = {"hds_on": True, "W": D, "D": D, "T": {}, "DRV": [], "DRV_SRC": None}
+        unit = {"armed": True, "chassis_source": "detected", "head_seen_ago": 1.0, "chassis_box": F}
+        if kind == "head":     # update의 head·head_seen과 같은 호출
+            return g._drv_lane(g._driver_cells([head, far]), D)
+        if kind == "plc":
+            g.update_plc(0.0, {"box": F, "T": None, "hds_open": True, "open": False, "lane": None}, [head, far], (1280, 720))
+            assert g.view["D"][:2] == (8, 9), g.view["D"]
+        elif kind == "unit":
+            g.use_unit_heads([dict(unit, head_box=head), dict(unit, head_box=far)])
+        elif kind == "exit":
+            g.wl, g.entry = 0, {0: {"on": True, "stood": True, "exit": {"head"}, "exit_head": [520, 0, 580, 40], "dir": -1}}
+            g.keep_exit_head()
+        elif kind == "edge":
+            g.add_edge_drivers([dict(unit, chassis_source="chassis_only", head_seen_ago=None, chassis_box=[505, 0, 595, 400])])
+        return list(g.view["DRV"])
+
+    old = {"head": [(7, 11, 1, 5), (13, 17, 1, 5)], "exit": [(7, 10, 0, 1)], "edge": [(7, 11, 0, 2)]}
+    for lanes in (None, [[0, 2], [3, 5]]):
+        for kind in ("head", "plc", "unit", "exit", "edge"):
+            off, on = drv(False, lanes, kind), drv(True, lanes, kind)
+            assert off == old.get(kind, old["head"]), (lanes, kind, off)                # 끄면 예전 칸
+            assert on == [(8, 9) + off[0][2:]], (lanes, kind, on)                       # 켜면 열 8~9, 행 그대로, 옆 차선 헤드 칸 없음
     return True
 
 
