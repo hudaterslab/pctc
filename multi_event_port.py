@@ -6794,7 +6794,7 @@ YT_DEFAULT_CONFIG = {
     # 넓힌 가로 허용(cross_ratio > 1)으로만 차선에 붙은 스프레더 아래 헤드가 최근 1초 차선 방향으로 이 px/s 넘게 움직이면 head_under_load로
     # 안 셈(12/22 사용자 안 A: 236 12/20 19:44:57 YT가 들어와 서는 중 9.2px/s, 현장 시험·합성 알람은 0.8px/s 이하). 0이면 끔
     "vision_head_move_px_s": 5.0,
-    # 빈 스프레더(surely_empty: 3초 안에 빈 것을 봤고 10초 동안 든 것을 못 봄)면 영상 방식 헤드압착을 아예 안 셈: 상태 셈(head_under_load·
+    # 빈 스프레더(surely_empty: 3초 안에 빈 것을 봤고, 5초 넘게 이어서 보였고, 10초 동안 든 것을 못 봄)면 영상 방식 헤드압착을 아예 안 셈: 상태 셈(head_under_load·
     # head_unseen_chassis)과 YT 통과(yt_passing_under_load) 모두(12/22 사용자, 216 12/19 23:42~23:45 묶음 오탐. 적하 때 빈 스프레더가 헤드 위로
     # 내려오는 것을 못 잡는 것을 알고 고름). false면 예전대로 셈. PLC 방식(226)은 이 값과 관계없음
     "vision_empty_no_crush": True,
