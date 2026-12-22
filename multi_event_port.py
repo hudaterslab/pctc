@@ -8384,17 +8384,19 @@ class YTGridZones:
         self.grab_seen = self.flow_land = False
         return True
 
-    def _entry_set(self, lid, on, t, why, note=None, d=None, head_ok=True):
+    def _entry_set(self, lid, on, t, why, note=None, d=None, head_ok=True, boot=False):
         """(grid_entry_state) 차선 lid 차량진입을 켜거나 끔(켤 때 그 차량진입의 진행 방향 d). 끌 때 그 차선 양하작업도 해제."""
         e = self.entry[lid]
         logger.info(f"[YT GRID] {self.name} 차량진입 {'켜짐' if on else '꺼짐'}: 차선 {lid}, 근거({why})"
                     + (f", 진행 방향 {'아래' if d > 0 else '위'}" if on and d else ""))
-        e.update(on=on, dir=d if on else None, head_ok=head_ok, exit={}, back={}, cargo=None, again=None)
+        e.update(on=on, dir=d if on else None, head_ok=head_ok, exit={}, back={}, cargo=None, again=None, boot=boot)
         self.job_done = False   # 차량이 바뀜
         if on:
             e.update(t_on=t, stood=e["stopped"])
-            # 앞 YT의 관측으로 새 차량진입의 작업 구분이 고정되지 않게 비움(216 12/19 23:42: 빈 샤시 YT가 나간 4초 뒤 실은 YT가 들어옴)
-            self.ytlog.pop(lid, None)
+            # 앞 YT의 관측으로 새 차량진입의 작업 구분이 고정되지 않게 비움(216 12/19 23:42: 빈 샤시 YT가 나간 4초 뒤 실은 YT가 들어옴).
+            # 앱 시작 직후 이미 선 YT(boot)는 기록이 그 YT 것이라 안 비움: 스프레더에 가린 채 켜지면 작업 뒤 모습으로 고정됨(236 12/21 21:15)
+            if not boot:
+                self.ytlog.pop(lid, None)
         else:
             e.update(stopped=False, stood=False)
             if self.flow is not None and self.flow[0] == lid:
@@ -8547,7 +8549,7 @@ class YTGridZones:
                 e["stood"] = e["stood"] or e["stopped"]
             if not e["on"]:
                 if e["t_on"] is None and e["stopped"] and t - self.t_start <= lost:
-                    self._entry_set(lid, True, t, f"앱 시작 직후 이미 선 YT({stop_sec:g}초)")
+                    self._entry_set(lid, True, t, f"앱 시작 직후 이미 선 YT({stop_sec:g}초)", boot=True)
             elif t - e["t_on"] > float(cfg.get("entry_max_sec", 600.0)):
                 self._entry_set(lid, False, t, f"최대 유지 {float(cfg.get('entry_max_sec', 600.0)):g}초 넘음")
             elif t - e["seen"] > lost:
@@ -8659,8 +8661,9 @@ class YTGridZones:
                 # 컨테이너가 스프레더에 가려 빠지면 DISCHARGE로 양하작업 켜짐). 차량진입이 꺼지면 풂
                 # 켤 때 기록을 비우므로(_entry_set) len(ytlog)는 켠 뒤 관측 수. DISCHARGE(켜는 쪽)는 첫 판독에서 바로, LOAD(끄는 쪽)는 관측
                 # 10번이 모인 뒤에만 고정하고 그 전에는 None(단계 규칙): 틀린 첫 관측 한 번으로 그 진입 내내 꺼지지 않게. 10은 재생으로 정한
-                # 값이 아닌 잠정값(12/22). cargo == "DISCHARGE" or를 빼면 관측이 드문 진입에서 main보다 덜 켬. PLC 값은 바로 고정
-                if e["cargo"] is None and (cargo == "DISCHARGE" or plc_cargo is not False or len(self.ytlog.get(lane) or ()) >= 10):
+                # 값이 아닌 잠정값(12/22). cargo == "DISCHARGE" or를 빼면 관측이 드문 진입에서 main보다 덜 켬. PLC 값은 바로 고정.
+                # 앱 시작 직후 이미 선 YT(boot)는 예전대로 첫 판독에서 고정(246 12/20 13:29: 실림 관측 2번 뒤 들어 올려 빈 샤시만 남음)
+                if e["cargo"] is None and (e.get("boot") or cargo == "DISCHARGE" or plc_cargo is not False or len(self.ytlog.get(lane) or ()) >= 10):
                     e["cargo"] = cargo
                 cargo = e["cargo"]
             for lid, ee in self.entry.items():
