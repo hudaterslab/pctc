@@ -8797,7 +8797,7 @@ class YTGridZones:
                 src = "head"
             elif self.head_mem is not None and t - self.head_mem[0] <= 180.0:
                 heads, src = [self.head_mem[1]], "head_seen"
-            drv = self._drv_lane(self._driver_cells(heads), D_)
+            drv = self._drv_lane(self._driver_cells([h for h in heads if self._in_work_lane(h, D_)]), D_)
         work = self.cols_of(self._lane_land()) if self.vision.lanes else None
         self.view = {"phase": self.phase, "state": state, "eff": eff, "op": self.op, "op_src": self.op_src, "lane": lane,
                      "head_on": head_on,
@@ -8831,7 +8831,7 @@ class YTGridZones:
         if ent and not (lane and (self.entry.get(f"{lane[0][0]}-{lane[0][1]}") or {}).get("on")):
             # 그 격자 차선에 차량진입(YT)이 없으면 작업·하차 구역 안 켬(12/13 밤 사용자 판독: 226 12/13 08:35:25 차량 없는 곳 오알람)
             W_ = D_ = None
-        drv = self._drv_lane(self._driver_cells(heads), D_) if drop["hds_open"] and D_ else []
+        drv = self._drv_lane(self._driver_cells([h for h in heads if self._in_work_lane(h, D_)]), D_) if drop["hds_open"] and D_ else []
         self._log_plc_zone(drop, F, W_, D_, drv, lane)
         self.view = {"phase": "plc", "state": "PLC", "eff": None, "op": None, "op_src": "plc", "lane": drop.get("lane"),
                      "head_on": drop["open"], "hds_on": drop["hds_open"], "W": W_, "D": D_, "T": {}, "DRV": drv,
@@ -8950,12 +8950,25 @@ class YTGridZones:
         return out
 
     def _drv_lane(self, cells, D):
-        """(grid_driver_lane_cols, 12/22 현장 요청) 운전자 하차 칸의 열을 작업 칸 D의 열로 바꾸고 행은 그대로 둡니다. D 열과 한 열도
-        안 겹치는 칸은 버리고(다른 차선 헤드), 바꾼 뒤 같아진 칸은 하나만 남깁니다. 하차 칸을 만드는 다섯 곳(update, update_plc,
-        use_unit_heads, keep_exit_head, add_edge_drivers)이 view["DRV"]에 넣기 전에 불러 판정·화면·로그가 같은 칸을 씁니다."""
+        """(grid_driver_lane_cols, 12/22 현장 요청) 운전자 하차 칸의 열을 작업 칸 D의 열로 바꾸고 행은 그대로 둡니다. 바꾼 뒤 같아진
+        칸은 하나만 남깁니다. 하차 칸을 만드는 다섯 곳(update, update_plc, use_unit_heads, keep_exit_head, add_edge_drivers)이
+        view["DRV"]에 넣기 전에 불러 판정·화면·로그가 같은 칸을 씁니다. 작업 차선 것인지는 칸을 만들기 전에 _in_work_lane이 가립니다."""
         if not self.cfg.get("grid_driver_lane_cols", True) or not D:
             return cells
-        return list(dict.fromkeys((D[0], D[1], r0, r1) for c0, c1, r0, r1 in cells if c0 <= D[1] and c1 >= D[0]))
+        return list(dict.fromkeys((D[0], D[1], r0, r1) for _, _, r0, r1 in cells))
+
+    def _in_work_lane(self, box, D):
+        """(grid_driver_lane_cols) 하차 칸을 만들 상자(헤드, 화면 끝 칸은 샤시)가 작업 차선에 섰는지: 상자가 선 점선 칸(_ground_lane
+        cells, 밀리지 않는 쪽 끝 기준)이 작업 칸 D의 열 안이어야 함. vision_grid lanes(226)가 D를 품는 차선을 적었으면 그 차선의 다른
+        점선 칸도 같은 차선. 키운 칸(5열)이 D와 겹치는지로 보면 바로 옆 차선 헤드의 행에 작업 차선 열로 칸이 생김(12/22 총괄 리뷰).
+        _ground_lane(box)을 lanes째로 쓰지 않는 까닭: 차선 밖 상자를 가장 가까운 차선으로 붙여 차선 사이 빈 칸의 헤드가 남음.
+        설정을 끄면 늘 참(예전 그대로)."""
+        if not self.cfg.get("grid_driver_lane_cols", True) or not D:
+            return True
+        c0, c1 = next(((a * self.split, b * self.split - 1) for a, b in self.lanes
+                       if a * self.split <= D[0] and D[1] <= b * self.split - 1), (D[0], D[1]))
+        g0, g1 = self._ground_lane(box, cells=True)
+        return c0 <= g0 and g1 <= c1
 
     def _work_box(self):
         """작업 칸(D)을 덮는 상자(차선이 기울면 네 점의 바깥)."""
@@ -8973,11 +8986,9 @@ class YTGridZones:
         heads = [yt_unit_head(u) for u in units if u["armed"] and u["chassis_source"] != "chassis_only"
                  and u.get("head_seen_ago") is not None and u["head_seen_ago"] <= sec
                  and _yt_intersection(u["chassis_box"], work) > 0 and not (self.vision is not None and self.vision.rear_unit(u["chassis_box"]))]
+        heads = [h for h in heads if self._in_work_lane(h, v["D"])]   # 모두 옆 차선 헤드면 앞서 정한 칸(기억 헤드)을 그대로 둠
         if heads:
-            cells = self._driver_cells(heads)
-            fit = self._drv_lane(cells, v["D"])
-            if fit or not cells:   # 유닛 헤드 칸이 모두 다른 차선이라 빠졌으면 앞서 정한 칸(기억 헤드)을 그대로 둠
-                v["DRV"], v["DRV_SRC"] = fit, "unit"
+            v["DRV"], v["DRV_SRC"] = self._drv_lane(self._driver_cells(heads), v["D"]), "unit"
 
     def keep_exit_head(self):
         """(grid_driver_keep_exit) HDS 켬 동안: 작업 차선 차량진입의 헤드가 출구로 나갔고 그 YT가 선 적 있으면 나간 쪽 화면 끝에 하차 칸.
@@ -9033,7 +9044,7 @@ class YTGridZones:
             if any(_yt_intersection(cb, b) >= 0.5 * min(_yt_box_area(cb), _yt_box_area(b)) and self._ground_lane(cb) == self._ground_lane(b)
                    for b in headed):
                 continue   # 헤드를 본 YT에 실린 컨테이너가 따로 잡힌 것(216 12/19 14:19:41: 헤드는 아래인데 화면 위 끝에 하차 칸)
-            if _yt_intersection(cb, work) <= 0:
+            if _yt_intersection(cb, work) <= 0 or not self._in_work_lane(cb, self.view["D"]):
                 continue   # 작업 칸에 안 걸린 YT(옆 차선에 선 것)
             vs = getattr(self, "vision", None)
             if vs is not None and vs.rear_unit(cb):
@@ -9502,6 +9513,32 @@ def _selfcheck_hds_work_lane():
             off, on = drv(False, lanes, kind), drv(True, lanes, kind)
             assert off == old.get(kind, old["head"]), (lanes, kind, off)                # 끄면 예전 칸
             assert on == [(8, 9) + off[0][2:]], (lanes, kind, on)                       # 켜면 열 8~9, 행 그대로, 옆 차선 헤드 칸 없음
+
+    # 작업 차선(열 8~9, x 500~600)에 선 헤드에만 칸: 키운 칸(5열)이 겹쳐도 바로 옆 차선 헤드는 옮겨 그리지 않음
+    def kept(lean, lanes, box, edge=False):
+        grid = dict({"bounds": [{"x": 100 + 100 * i, "slope": 0.0} for i in range(11)]}, **({"lanes": lanes} if lanes else {}))
+        g = YTGridZones(grid, _V2(), dict(YT_DEFAULT_CONFIG), "selfcheck")
+        g._scale((1280, 720))
+        g.lean = lean
+        g.update_plc(0.0, {"box": [505, 200, 595, 500], "T": None, "hds_open": True, "open": False, "lane": None},
+                     [] if edge else [box], (1280, 720))
+        assert g.view["D"][:2] == (8, 9), (lean, lanes, g.view["D"])
+        if edge:
+            g.add_edge_drivers([{"armed": True, "chassis_source": "chassis_only", "head_seen_ago": None, "chassis_box": box}])
+        assert all(c[:2] == (8, 9) for c in g.view["DRV"]), g.view["DRV"]
+        return bool(g.view["DRV"])
+
+    hb = lambda cx: [cx - 30, 100, cx + 30, 160]
+    over = {0: [525, 100, 615, 160], 1: [520, 100, 620, 160], -1: [480, 100, 580, 160]}   # 기운 쪽으로 한 열 넘어간 작업 차선 헤드
+    for lean in (0, 1, -1):
+        for lanes in (None, [[0, 2], [3, 5]]):
+            assert kept(lean, lanes, hb(550)) and kept(lean, lanes, over[lean]), (lean, lanes)
+            for cx in (625, 675):   # 오른쪽 옆 차선(가운데 10·11열): lanes 격자에서는 차선 밖
+                assert not kept(lean, lanes, hb(cx)), (lean, lanes, cx)
+            # 가운데 6·7열: lanes 없는 격자는 왼쪽 옆 차선, lanes 격자는 같은 차선(점선 3~5)의 다른 점선 칸
+            assert [kept(lean, lanes, hb(cx)) for cx in (425, 475)] == [bool(lanes)] * 2, (lean, lanes)
+        assert not kept(lean, [[0, 2], [3, 5]], hb(350)) and not kept(lean, [[0, 2], [3, 5]], hb(250))   # 차선 사이 빈 칸 / 다른 차선
+    assert kept(0, None, [505, 0, 595, 400], edge=True) and not kept(0, None, [590, 0, 690, 400], edge=True)   # 화면 끝 칸은 샤시로
     return True
 
 
