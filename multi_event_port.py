@@ -6791,6 +6791,9 @@ YT_DEFAULT_CONFIG = {
     # 짐 아래 헤드(head_under_load)는 헤드가 같은 자리(IoU 0.5)에 이 초 넘게 있었을 때만 셈(12/12 사용자 "둘 다 고침"): 떠 있는 짐 아래로
     # 지나가는 YT 헤드가 0.3초 만에 울렸음(3-2 14:22~14:29, 1-2 09:30·09:57). 시험 장면은 헤드가 20초 넘게 서 있어 안 늦어짐(12/12 검토 E4a). 0이면 끔
     "vision_head_stand_sec": 0.5,
+    # 넓힌 가로 허용(cross_ratio > 1)으로만 차선에 붙은 스프레더 아래 헤드가 최근 1초 차선 방향으로 이 px/s 넘게 움직이면 head_under_load로
+    # 안 셈(12/22 사용자 안 A: 236 12/20 19:44:57 YT가 들어와 서는 중 9.2px/s, 현장 시험·합성 알람은 0.8px/s 이하). 0이면 끔
+    "vision_head_move_px_s": 5.0,
     # 헤드압착 셈 이어 세기(초, 12/11 사용자): 셈 조건이 이 시간 이하로 끊겼다 다시 맞으면 처음부터 다시 세지 않고 이어 셈. 0이면 끔.
     "vision_hit_gap_sec": 0.0,
     # 헤드를 못 본 YT(12/10 사용자, 3호기 236은 12/09 착지 42번 모두 헤드 못 봄): vision_nohead_chassis를 켜면 그 차선에 선 온 샤시
@@ -8063,8 +8066,9 @@ class VisionCraneState:
             edge_empty = self.cross_ratio > 1.0 and (sp[0] <= 2 or sp[2] >= fw - 2) and self.surely_empty(t)
             # 넓힌 가로 허용으로만 차선에 붙은 스프레더(cross_ratio > 1) 아래로 헤드가 차선 따라 움직이는 중이면 세지 않음: 옆에서 컨테이너를 든 채
             # 기다리는데 YT가 들어와 서는 중(236 12/20 19:44:57, 9.2px/s). 현장 시험·합성 알람은 0.8px/s 이하(12/22 사용자 안 A)
-            moving = (head is not None and self.cross_ratio > 1.0 and t - self.heads[ln["id"]][1] <= 0.5
-                      and self._head_speed(ln["id"], t, a) > float(cfg.get("vision_head_move_px_s", 5.0)))
+            vmove = float(cfg.get("vision_head_move_px_s") or 0)
+            moving = (vmove > 0 and head is not None and self.cross_ratio > 1.0 and t - self.heads[ln["id"]][1] <= 0.5
+                      and self._head_speed(ln["id"], t, a) > vmove)
             if (counting and head_ok and not edge_empty and not moving
                     and shift >= float(cfg["vision_min_shift"]) * L0):
                 self.hit_since = self.hit_since if self.hit_since is not None else t
