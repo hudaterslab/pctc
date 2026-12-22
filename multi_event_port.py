@@ -8776,8 +8776,12 @@ class YTGridZones:
         if F is not None and zl is not None and self.fh:
             Fm = [float(np.median([f[k] for _, f in self.fh])) for k in range(4)]
             land = self._lane_land(zl)
-            cc = self._plc_work_cols(zl) if isinstance(zl, str) else None   # PLC 방식(차선 키가 격자 차선 열 문자열)
-            W_, D_ = self._work_cells(cc or self._work_lane_cols(land or Fm), self.rows_of(Fm))
+            if isinstance(zl, str):
+                # PLC 방식(차선 키가 격자 차선 열 문자열): 그 차선 YT를 아직 못 봤으면 F가 놓인 점선 한 칸(그 차선 안에서, 12/22)
+                cc = self._plc_work_cols(zl) or self._work_lane_cols(Fm, tuple(map(int, zl.split("-"))))
+            else:
+                cc = self._work_lane_cols(land or Fm)
+            W_, D_ = self._work_cells(cc, self.rows_of(Fm))
         self.vision.flow_on = self.flow is not None
         T_ = self._traffic(t, objects, hang)
         drv, src = [], None
@@ -8818,7 +8822,8 @@ class YTGridZones:
         F = drop.get("box")
         lane = (self.plc_lane(drop.get("T"), F) if ent else None) or (self.lane_cols(F) if F is not None else None)
         cc = self._plc_work_cols(f"{lane[0][0]}-{lane[0][1]}") if ent and lane else None
-        W_, D_ = self._work_cells(cc or (lane[0] if lane else self.cols_of(F)), self.rows_of(F)) if F is not None else (None, None)
+        # 그 차선 YT를 아직 못 봤으면(cc 없음) F가 놓인 점선 한 칸(12/22 전에는 차선 전체 lane[0], 차선을 모르면 F가 걸친 열 전부)
+        W_, D_ = self._work_cells(cc or self._work_lane_cols(F, lane[0] if lane else None), self.rows_of(F)) if F is not None else (None, None)
         if ent and not (lane and (self.entry.get(f"{lane[0][0]}-{lane[0][1]}") or {}).get("on")):
             # 그 격자 차선에 차량진입(YT)이 없으면 작업·하차 구역 안 켬(12/13 밤 사용자 판독: 226 12/13 08:35:25 차량 없는 곳 오알람)
             W_ = D_ = None
@@ -8884,14 +8889,19 @@ class YTGridZones:
         elif was_on:
             logger.info(f"[YT GRID] {self.name} PLC 위험구역 끔")
 
-    def _work_lane_cols(self, box):
-        """영상 방식 HDS 작업 칸 열: 착지 상자(box)가 선 실제 차선(_ground_lane, 2열) ± grid_work_lane_pad_cols(기본 0: 12/22 현장 요청
-        "작업차선만". 12/10~12/22는 1, "작업 차선 좌우로 1칸씩"). 설정이 None이면 예전처럼 착지 상자가 걸친 열."""
+    def _work_lane_cols(self, box, within=None):
+        """HDS 작업 칸 열(영상 방식, PLC 방식에서 그 차선 YT를 못 봤을 때): 착지 상자·F(box)가 선 점선 한 칸(_ground_lane cells, 2열)
+        ± grid_work_lane_pad_cols(기본 0: 12/22 현장 요청 "작업차선만". 12/10~12/22는 1, "작업 차선 좌우로 1칸씩").
+        vision_grid lanes(226, 차선 = 점선 2칸)는 안 씀: 쓰면 차선 전체 4열이 됨(12/22, lanes가 없는 216·236·246은 결과가 같음).
+        within(PLC 격자 차선 열)을 주면 그 차선 안의 칸으로 맞춤(226 F 폭 138px이 칸 폭 약 75px보다 넓어, 밀리지 않는 쪽 끝이 차선 밖
+        칸에 5~9px 차이로 걸림). 설정이 None이면 예전처럼 within, 없으면 상자가 걸친 열."""
         pad = self.cfg.get("grid_work_lane_pad_cols", 0)
         if pad is None:
-            return self.cols_of(box)
-        c0, c1 = self._ground_lane(box)
-        return max(0, c0 - int(pad)), min(self.ncols - 1, c1 + int(pad))
+            return within or self.cols_of(box)
+        c0 = self._ground_lane(box, cells=True)[0]
+        if within:
+            c0 = min(max(c0, within[0]), max(within[0], within[1] + 1 - self.split))
+        return max(0, c0 - int(pad)), min(self.ncols - 1, c0 + self.split - 1 + int(pad))
 
     def _work_cells(self, cc, rr):
         """작업 칸 W(열 cc × 행 rr)와 옆 위험구역 D(± grid_side_cols 열, ± grid_side_rows 행). 칸을 못 정하면 (None, None)."""
@@ -9384,7 +9394,8 @@ class YTGridZones:
 def _selfcheck_hds_work_lane():
     """자체 검사(앱은 안 부름. 손으로: python3 -c "import multi_event_port as m; m._selfcheck_hds_work_lane()"):
     기본 설정(grid_work_lane_pad_cols 0)이면 영상 방식(_work_lane_cols)·PLC 방식(_plc_work_cols) 모두 작업 칸 W = 위험구역 D = 작업 차선
-    2열이고 격자 양 끝 차선에서도 2열(12/22 현장 요청). 1을 주면 4열(끝 차선은 영상 3열·PLC 4열)로 돌아와 이 값이 폭을 정함도 봅니다."""
+    2열이고 격자 양 끝 차선에서도 2열(12/22 현장 요청). 1을 주면 4열(끝 차선은 영상 3열·PLC 4열)로 돌아와 이 값이 폭을 정함도 봅니다.
+    lanes를 적은 격자(226)에서 그 차선 YT를 못 봤을 때의 길도 2열인지, lanes가 없는 격자는 고르는 칸이 전과 같은지도 봅니다."""
     class _V:
         lanes = []
 
@@ -9404,6 +9415,43 @@ def _selfcheck_hds_work_lane():
             assert cols(None, k, plc) == (2 * k, 2 * k + 1), (k, plc, cols(None, k, plc))
         assert cols(1, 4, plc) == (7, 10), (plc, cols(1, 4, plc))
     assert cols(1, 0, False) == (0, 2) and cols(1, 9, False) == (17, 19) and cols(1, 0, True) == (0, 3) and cols(1, 9, True) == (16, 19)
+
+    # lanes 격자(226 꼴, 차선 = 점선 2칸): 그 차선 YT를 못 봤을 때(_plc_work_cols None)의 영상·update·update_plc 길도 2열
+    def lgrid(lean):
+        g = YTGridZones({"bounds": [{"x": 100 + 100 * i, "slope": 0.0} for i in range(11)], "lanes": [[0, 2], [3, 5]]},
+                        _V(), dict(YT_DEFAULT_CONFIG, grid_op_from_yt=True, grid_entry_state=True), "selfcheck")
+        g._scale((1280, 720))
+        g.lean = lean
+        return g
+
+    F = [410, 200, 590, 500]   # 차선 점선 3~5(열 6~9) 가운데, 폭 1.8칸(226 F 꼴)
+    for lean, want in ((0, (6, 7)), (1, (6, 7)), (-1, (8, 9))):
+        g = lgrid(lean)
+        assert g._plc_work_cols("6-9") is None
+        assert g._work_lane_cols(F) == want, (lean, g._work_lane_cols(F))                    # 영상 방식
+        assert g._work_lane_cols(F, (6, 9)) == want, (lean, g._work_lane_cols(F, (6, 9)))    # update의 PLC 길
+        drop = {"box": F, "T": None, "hds_open": True, "open": False, "lane": None}
+        g.update_plc(0.0, drop, [], (1280, 720), entry=False)
+        assert g.view["W"] is None                                                           # 차량진입 없으면 구역 없음(그대로)
+        g.entry["6-9"] = {"on": True}
+        g.update_plc(0.1, drop, [], (1280, 720), entry=False)
+        assert g.view["W"][:2] == g.view["D"][:2] == want, (lean, g.view["W"])
+        g.cfg = dict(g.cfg, grid_op_from_yt=False)                                           # 차량진입을 안 쓰는 카메라
+        g.update_plc(0.2, drop, [], (1280, 720))
+        assert g.view["W"][:2] == want, (lean, g.view["W"])
+    # 밀리지 않는 쪽 끝이 차선 밖 칸에 걸려도 그 차선 안 칸(226 차선 사이 빈 칸으로 안 나감), 차선을 모르면 F가 놓인 칸
+    g = lgrid(1)
+    assert g._work_lane_cols([280, 200, 460, 500], (6, 9)) == (6, 7) and g._work_lane_cols([280, 200, 460, 500]) == (4, 5)
+    g = lgrid(-1)
+    assert g._work_lane_cols([540, 200, 720, 500], (6, 9)) == (8, 9) and g._work_lane_cols([540, 200, 720, 500]) == (10, 11)
+    # lanes가 없는 격자(216·236·246)는 고르는 칸이 전과 같음: _ground_lane의 cells 여부가 결과를 안 바꿈
+    for lean in (-1, 0, 1):
+        g = lgrid(lean)
+        g.lanes = []
+        for x in range(60, 1100, 7):
+            for w in (60, 90, 135, 180):
+                b = [x, 200, x + w, 500]
+                assert g._ground_lane(b) == g._ground_lane(b, cells=True), (lean, b)
     return True
 
 
