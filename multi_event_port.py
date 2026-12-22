@@ -6847,9 +6847,10 @@ YT_DEFAULT_CONFIG = {
     # 화면도 한 구역). 그 전에는 1열(반 칸)·2행
     "grid_side_cols": 0,
     # 영상 방식 HDS 작업 칸 열 = 실제 작업 차선(점선 한 칸 = 2열, _ground_lane: 높이로 밀리지 않는 쪽 착지 상자 끝이 든 차선) ± 이 열
-    # (12/10 21:42 사용자, 236 관제 사진 "작업 차선의 좌우로 1칸씩으로 하면 될텐데 우측으로만 2칸을 만들더라고"). 전에는 착지 컨테이너
-    # 상자가 걸친 열이라 비스듬히 보는 카메라에서 높은 쪽(236 오른쪽)으로 2열 밀렸음. None이면 예전(착지 상자 열). PLC 방식(226)은 그대로
-    "grid_work_lane_pad_cols": 1,
+    # (PLC 방식 _plc_work_cols도 같은 값). 12/22 현장 요청 "작업차선만(총 2칸폭)" → 0(작업 차선 2열만). 12/10 21:42~12/22는 1(좌우
+    # 반 칸씩 더해 4열, 236 관제 사진 "작업 차선의 좌우로 1칸씩"). 그 전에는 착지 컨테이너 상자가 걸친 열이라 비스듬히 보는 카메라에서
+    # 높은 쪽(236 오른쪽)으로 2열 밀렸음. None이면 그 예전 방식(착지 상자 열)으로 돌아가니 옆 칸을 빼려면 0으로 적음
+    "grid_work_lane_pad_cols": 0,
     # YT 먼저 보기(12/13 사용자 화이트보드, 시험용): 차선의 YT가 실은 것으로 작업을 가름. 실은 컨테이너면 선적이라 헤드압착·HDS 끔,
     # 빈 샤시 + 컨테이너 집은 스프레더가 내려오면 양하작업(YT가 앞으로 나갈 때까지 헤드압착·HDS 켬). 거짓이면 지금 단계 규칙 그대로
     "grid_op_from_yt": False,
@@ -8137,7 +8138,7 @@ class YTGridZones:
     - 켜는 시점(단계): idle → approach(스프레더가 작업 차선에 0.5초 넘게 잡힘, 상태 이름이 HIGH여도) → landed → rise → idle.
       HDS는 approach·landed 동안 켜고(작업 종류와 관계없이, 영상으로는 선적을 못 가림), 빈 샤시로 양하가 확인되지 않은 사이클은
       컨테이너를 들고 올라가는 동안(LOAD_LIFT)도 켭니다. 헤드압착은 approach 동안과 양하 착지 동안. 빈 스프레더가 올라가기 시작하면 끕니다.
-    - 작업구역 W = 그 차선 배운 40ft 착지 자리 열(고정) × 예상 착지 상자 F(1초 가운데값) 행, 옆 위험구역 D = W 열 ± grid_side_cols,
+    - 작업구역 W = 실제 작업 차선 2열(± grid_work_lane_pad_cols, 12/22 현장 요청으로 0) × 예상 착지 상자 F(1초 가운데값) 행, 옆 위험구역 D = W 열 ± grid_side_cols,
       행 ± grid_side_rows. 차 진행 차로 T = 최근 2초에 1행 넘게 차선 방향으로 달린 YT가 실제로 선 차선(점선 한 칸 = 2열, 상자가
       비스듬히 넓게 잡혀도) × 지금 차 앞쪽 끝(헤드)부터 진행 방향 화면 끝 행(사용자 "진행 방향 뒤쪽은 위험이 아님", 12/10 "헤드 앞부터,
       차선 2칸"). 운전자 하차 = 멈춘 채 실제로 본 헤드 자리(짐작 안 함, 화면 밖으로 달려 나간 헤드 안 씀)를
@@ -8203,7 +8204,7 @@ class YTGridZones:
         # (vision_release_on_empty) 이번 양하작업에 착지를 봄 / 그 뒤 빈 스프레더를 처음 본 시각 / 스프레더가 안 보이기 시작한 시각 / 그 해제 뒤 새 들기 상자를 기다리는 (차선, 차량진입 켠 시각)
         self.rel_land, self.rel_empty, self.rel_gone, self.rel_block = False, None, None, None
         self.plc_F = None                      # PLC 방식 이번 프레임 F(격자 차선 키의 _lane_land 높이)
-        self.plc_wc = {}                       # PLC 방식 차선 키 → 마지막으로 정한 작업 칸 열(YT가 잠깐 가려도 4열 유지)
+        self.plc_wc = {}                       # PLC 방식 차선 키 → 마지막으로 정한 작업 칸 열(YT가 잠깐 가려도 그 열 유지)
 
     # ---------- 격자 ----------
     def _scale(self, frame_size):
@@ -8271,8 +8272,8 @@ class YTGridZones:
         return (box[0] + box[2]) / 2.0, box[1] if (self.cfg.get("plc_drop") or {}).get("head_end") == "top" else box[3]
 
     def _plc_work_cols(self, key):
-        """PLC 방식 작업 칸 열(12/13 밤 사용자 "작업 차선은 2칸, 위험 차선은 좌우 2칸 더해 4칸"): 차선 key의 차량진입 YT(샤시, 없으면 헤드,
-        여럿이면 큰 상자) 바닥 발자국이 기울어진 격자에서 든 점선 한 칸 ± grid_work_lane_pad_cols(차선 밖이어도 더하고, 격자 끝이면 안쪽으로 밀어 폭 유지).
+        """PLC 방식 작업 칸 열(12/22 현장 요청: 작업 차선 2칸만. 12/13 밤~12/22는 "위험 차선은 좌우 2칸 더해 4칸"): 차선 key의 차량진입 YT(샤시, 없으면 헤드,
+        여럿이면 큰 상자) 바닥 발자국이 기울어진 격자에서 든 점선 한 칸 ± grid_work_lane_pad_cols(기본 0. 1 이상이면 차선 밖이어도 더하고, 격자 끝이면 안쪽으로 밀어 폭 유지).
         그 YT가 지금 안 보이면 그 차선에서 마지막으로 정한 열(없으면 None)."""
         ks = [k for k in self.etrk.values() if k["lane"] == key]
         ks = [k for k in ks if k["kind"] == "chassis"] or ks
@@ -8283,7 +8284,7 @@ class YTGridZones:
         c = next((k for k in range(n - 1) if fx < self.X((k + 1) * self.split, fy)), n - 1) * self.split
         pad = int(self.cfg.get("grid_work_lane_pad_cols", 1) or 0)
         w = min(self.split + 2 * pad, self.ncols)
-        c0 = min(max(0, c - pad), self.ncols - w)   # 옆 열이 격자 밖이면 안쪽으로 밀어 폭 유지(사용자 "위험 차선 4칸")
+        c0 = min(max(0, c - pad), self.ncols - w)   # 옆 열이 격자 밖이면 안쪽으로 밀어 폭 유지(pad 0이면 늘 점선 한 칸)
         self.plc_wc[key] = (c0, c0 + w - 1)
         return self.plc_wc[key]
 
@@ -8884,8 +8885,8 @@ class YTGridZones:
             logger.info(f"[YT GRID] {self.name} PLC 위험구역 끔")
 
     def _work_lane_cols(self, box):
-        """영상 방식 HDS 작업 칸 열: 착지 상자(box)가 선 실제 차선(_ground_lane, 2열) ± grid_work_lane_pad_cols(12/10 사용자 "작업 차선
-        좌우로 1칸씩"). 설정이 None이면 예전처럼 착지 상자가 걸친 열."""
+        """영상 방식 HDS 작업 칸 열: 착지 상자(box)가 선 실제 차선(_ground_lane, 2열) ± grid_work_lane_pad_cols(기본 0: 12/22 현장 요청
+        "작업차선만". 12/10~12/22는 1, "작업 차선 좌우로 1칸씩"). 설정이 None이면 예전처럼 착지 상자가 걸친 열."""
         pad = self.cfg.get("grid_work_lane_pad_cols", 1)
         if pad is None:
             return self.cols_of(box)
@@ -9378,6 +9379,32 @@ class YTGridZones:
             ln["landing"] = {k: sh(v) for k, v in ln["landing"].items()}
         self.vision.fixed = [sh(b) for b in self.vision.fixed]
         self.vision.parking = [sh(b) for b in self.vision.parking]
+
+
+def _selfcheck_hds_work_lane():
+    """자체 검사(앱은 안 부름. 손으로: python3 -c "import multi_event_port as m; m._selfcheck_hds_work_lane()"):
+    기본 설정(grid_work_lane_pad_cols 0)이면 영상 방식(_work_lane_cols)·PLC 방식(_plc_work_cols) 모두 작업 칸 W = 위험구역 D = 작업 차선
+    2열이고 격자 양 끝 차선에서도 2열(12/22 현장 요청). 1을 주면 4열(끝 차선은 영상 3열·PLC 4열)로 돌아와 이 값이 폭을 정함도 봅니다."""
+    class _V:
+        lanes = []
+
+    def cols(pad, k, plc):
+        cfg = dict(YT_DEFAULT_CONFIG) if pad is None else dict(YT_DEFAULT_CONFIG, grid_work_lane_pad_cols=pad)
+        g = YTGridZones({"bounds": [{"x": 100 + 100 * i, "slope": 0.0} for i in range(11)]}, _V(), cfg, "selfcheck")
+        g._scale((1280, 720))
+        box = [105 + 100 * k, 200, 195 + 100 * k, 500]   # 점선 k번째 칸(열 2k~2k+1)에 선 YT·착지 상자
+        if plc:
+            g.etrk = {1: {"lane": "x", "kind": "chassis", "box": box}}
+        W, D = g._work_cells(g._plc_work_cols("x") if plc else g._work_lane_cols(box), g.rows_of(box))
+        assert W == D, (pad, k, plc, W, D)
+        return W[:2]
+
+    for plc in (False, True):
+        for k in (0, 4, 9):
+            assert cols(None, k, plc) == (2 * k, 2 * k + 1), (k, plc, cols(None, k, plc))
+        assert cols(1, 4, plc) == (7, 10), (plc, cols(1, 4, plc))
+    assert cols(1, 0, False) == (0, 2) and cols(1, 9, False) == (17, 19) and cols(1, 0, True) == (0, 3) and cols(1, 9, True) == (16, 19)
+    return True
 
 
 class YTDischargeMonitor:
