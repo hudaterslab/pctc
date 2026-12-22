@@ -6914,7 +6914,7 @@ YT_DEFAULT_CONFIG = {
     "grid_driver_exit_cells": [4, 2],
     # 운전자 하차 칸의 열을 작업 칸 열(작업 차선 2열)에 맞춤(12/22 현장 요청 "운전자 위험구역도 작업 차선으로"): 위 세 크기
     # (grid_driver_cells·edge_cells·exit_cells)의 열 수 대신 작업 칸 열을 쓰고 행은 그대로. 칸을 만든 상자(헤드, 화면 끝 칸은 샤시)가 선 점선 칸이
-    # 작업 칸 열 밖이면 다른 차선 것이라 안 만듦(옮겨 그리지 않음. lanes 격자는 같은 차선의 다른 점선 칸도 같은 차선). False면 예전 크기 그대로
+    # 작업 칸 열 밖이면 다른 차선 것이라 안 만듦(옮겨 그리지 않음. lanes 격자는 같은 차선의 다른 점선 칸도 같은 차선. 화면 밖으로 나간 헤드 자리 칸은 예외: 작업 칸 열 ±1로 받음). False면 예전 크기 그대로
     "grid_driver_lane_cols": True,
     # 하차 칸과 HDS 작업 구역이 겹친 곳은 HDS로만 봄(12/16 사용자): 작업 구역에 다 들어온 사람은 HDS로 기록하고 화면도 겹친 곳은 노랑만.
     # 경계에 걸친 사람은 하차 칸 안이면 그대로 하차. 거짓이면 예전처럼 하차 먼저
@@ -6922,6 +6922,10 @@ YT_DEFAULT_CONFIG = {
     # 격자 구역(작업+옆 위험구역·운전자 하차·차 진행 차로)은 사람 상자 전체가 들어와야 안으로 봄(12/10 사용자 "사람 객체가
     # 다 들어왔을 때", 이어서 "전부 완전 진입"). False면 예전처럼 조금만 겹쳐도 안. 격자가 아닌 구역(PLC·스프레더 방식)은 늘 조금만 겹쳐도 안.
     "grid_person_full_inside": True,
+    # (사용자 결정 전, 기본 끔. 12/22) True면 작업·하차 칸은 사람 상자 전체의 가운데 점 하나가 구역 안이면 안으로 봄. 작업·하차 칸에서는
+    # 위 grid_person_full_inside보다 이 설정이 먼저이고, 차 진행 차로와 격자가 아닌 구역은 그대로. 2열 구역에서 컨테이너 모서리 옆에 선
+    # 작업자 상자가 경계를 1~18px 넘어 빠지는 것 때문에 준비함. 줄이기만 하는 규칙은 아님: 구역 위·아래 끝선에 걸친 사람이 새로 걸림
+    "grid_person_center": False,
     "grid_side_rows": 0,         # 옆 위험구역: 작업 칸 행 ± 이 행(위 grid_side_cols와 같이 12/10 0)
     "lane_dir": 0,               # 작업 차선 진행 방향 기본값(+1 화면 아래, -1 위, 0 모름). 작업 칸을 달린 YT 2대 넘게 같은 쪽이면 그 값
     "head_len_px": 75.0,         # 헤드 길이(ref 화면 px): 하차 구역 헤드 자리 판단
@@ -8208,7 +8212,7 @@ class YTGridZones:
         # (vision_release_on_empty) 이번 양하작업에 착지를 봄 / 그 뒤 빈 스프레더를 처음 본 시각 / 스프레더가 안 보이기 시작한 시각 / 그 해제 뒤 새 들기 상자를 기다리는 (차선, 차량진입 켠 시각)
         self.rel_land, self.rel_empty, self.rel_gone, self.rel_block = False, None, None, None
         self.plc_F = None                      # PLC 방식 이번 프레임 F(격자 차선 키의 _lane_land 높이)
-        self.plc_wc = {}                       # PLC 방식 차선 키 → 마지막으로 정한 작업 칸 열(YT가 잠깐 가려도 그 열 유지)
+        self.plc_wc = {}                       # PLC 방식 차선 키 → 마지막으로 정한 작업 칸 열(방식이 바뀔 때만 지움: YT가 가려져도, 다음 YT가 아직 안 보여도 그 열 유지)
 
     # ---------- 격자 ----------
     def _scale(self, frame_size):
@@ -8279,7 +8283,7 @@ class YTGridZones:
         """PLC 방식 작업 칸 열(12/22 현장 요청: 작업 차선 2칸만. 12/13 밤~12/22는 "위험 차선은 좌우 2칸 더해 4칸"): 차선 key("c0-c1")의
         차량진입 YT(샤시, 없으면 헤드, 여럿이면 큰 상자)가 선 점선 한 칸(_lane_cell: 밀리지 않는 쪽 끝 기준, 그 차선 안으로 맞춤. YT를 못 봤을
         때의 _work_lane_cols와 같은 칸) ± grid_work_lane_pad_cols(기본 0. 1 이상이면 차선 밖이어도 더하고, 격자 끝이면 안쪽으로 밀어 폭 유지.
-        설정 None은 여기서 0으로 본다(영상 길은 차선 전체)). 12/22 전에는 상자 가운데 x(_foot)가 든 칸이라, 226 왼쪽 자리에서 왼쪽으로 기운 실린 컨테이너 상자가 옆 칸(0~1열)을 골라
+        설정 None은 여기서 0으로 본다(YT를 못 봤을 때 길은 차선 전체, 영상 길은 착지 상자가 걸친 열)). 12/22 전에는 상자 가운데 x(_foot)가 든 칸이라, 226 왼쪽 자리에서 왼쪽으로 기운 실린 컨테이너 상자가 옆 칸(0~1열)을 골라
         헤드만 보일 때(2~3열)와 오갔음. 그 YT가 지금 안 보이면 그 차선에서 마지막으로 정한 열(없으면 None)."""
         ks = [k for k in self.etrk.values() if k["lane"] == key]
         ks = [k for k in ks if k["kind"] == "chassis"] or ks
@@ -8812,7 +8816,7 @@ class YTGridZones:
 
     def update_plc(self, t, drop, heads, frame_size, objects=(), entry=True):
         """PLC 낙하 위치 방식(2-2 226, 12/10 사용자 "2번"): 켜는 시점은 PLC 창(open·hds_open) 그대로 두고 구역만 격자 칸으로 좁힙니다.
-        작업 칸 = 그 차선 YT(못 봤으면 PLC F)가 선 점선 한 칸 × F가 걸친 행(12/22), 옆 위험구역 = ± grid_side_cols·grid_side_rows(영상 방식과 같음), 하차 = heads(감시 중이고
+        작업 칸 = 그 차선 YT(못 봤으면 PLC F)가 선 점선 칸 기준(± grid_work_lane_pad_cols, 기본 0이면 한 칸) × F가 걸친 행(12/22), 옆 위험구역 = ± grid_side_cols·grid_side_rows(영상 방식과 같음), 하차 = heads(감시 중이고
         샤시가 F에 걸린, 헤드를 본 YT). 차 진행 차로(T)는 PLC 창이 닫혀도 구역이 생겨 범위가 넓어지므로 안 넣습니다.
         (12/13 사용자, grid_entry_state) 차선은 PLC 트롤리(plc_lane), 없으면 F(lane_cols). 차량진입은 바닥 발자국으로 갱신만 함(entry가
         거짓이면 이미 상태 흐름에서 돌림). 영상 지도 차선이 있는 PLC 차선은 이 함수 대신 상태 흐름(update + _plc_state)으로 구역을 정함."""
@@ -8884,7 +8888,8 @@ class YTGridZones:
             q = self.quad(*D_)
             cells = lambda c: f"열 {c[0]}~{c[1]} 행 {c[2]}~{c[3]}"
             fit = (f"차선 점선 {lane[1][0]}~{lane[1][1]}에 맞춤({f'PLC 차선 {lane[3]}, ' if len(lane) > 3 else ''}F 가운데가 차선 가운데보다 {lane[2]:+g}px)" if lane
-                   else ("차선 목록에 없는 자리라 F가 놓인 점선 한 칸" if self.lanes else "F가 놓인 점선 한 칸(차선 목록 없음)"))
+                   else ("차선 목록에 없는 자리라 F가 놓인 점선 칸 기준(± grid_work_lane_pad_cols)" if self.lanes
+                         else "F가 놓인 점선 칸 기준(± grid_work_lane_pad_cols, 차선 목록 없음)"))
             logger.info(f"[YT GRID] {self.name} PLC 위험구역 {'바뀜' if was_on else '켬'}: 작업 칸 {cells(W_)}({fit}), 구역 {cells(D_)}"
                         f"(x {round(min(p[0] for p in q))}~{round(max(p[0] for p in q))}, y {round(q[0][1])}~{round(q[2][1])}), "
                         f"하차 {', '.join(cells(c) for c in drv) or '없음(본 헤드 없음)'}, F={[round(v) for v in F]}")
@@ -9422,7 +9427,8 @@ class YTGridZones:
 
 
 def _selfcheck_hds_work_lane():
-    """자체 검사(앱은 안 부름. 손으로: python3 -c "import multi_event_port as m; m._selfcheck_hds_work_lane()"):
+    """자체 검사(앱은 안 부름. 손으로, 사본 폴더에서 그 폴더를 현재 폴더로 두고(불러오면 모듈 옆 system_config.json을 다시 쓰고 현재 폴더에
+    로그 폴더가 생김): python3 -c "import multi_event_port as m; m._selfcheck_hds_work_lane()"):
     기본 설정(grid_work_lane_pad_cols 0)이면 영상 방식(_work_lane_cols)·PLC 방식(_plc_work_cols) 모두 작업 칸 W = 위험구역 D = 작업 차선
     2열이고 격자 양 끝 차선에서도 2열(12/22 현장 요청). 1을 주면 4열(끝 차선은 영상 3열·PLC 4열)로 돌아와 이 값이 폭을 정함도 봅니다.
     lanes를 적은 격자(226)에서 그 차선 YT를 못 봤을 때의 길도 2열인지, lanes가 없는 격자는 고르는 칸이 전과 같은지도 봅니다."""
@@ -9490,6 +9496,15 @@ def _selfcheck_hds_work_lane():
     g.entry["6-9"] = {"on": True}
     g.update_plc(0.0, {"box": [410, 200, 520, 500], "T": None, "hds_open": True, "open": False, "lane": None}, [], (1280, 720), entry=False)
     assert g.view["W"][:2] == g.view["D"][:2] == (8, 9), g.view
+    # 실제 길에서도 차선 안으로 맞춤: YT를 봤을 때(_plc_work_cols)와 update_plc에서 못 봤을 때, 상자가 차선 밖 칸에 걸려도 차선 6~9열 안
+    for lean, box, want in ((-1, [540, 200, 720, 500], (8, 9)), (1, [280, 200, 460, 500], (6, 7))):
+        g = lgrid(lean)
+        g.etrk = {1: {"lane": "6-9", "kind": "chassis", "box": box}}
+        assert g._plc_work_cols("6-9") == want, (lean, g._plc_work_cols("6-9"))
+    g = lgrid(-1)
+    g.entry["6-9"] = {"on": True}
+    g.update_plc(0.0, {"box": [540, 200, 720, 500], "T": None, "hds_open": True, "open": False, "lane": None}, [], (1280, 720), entry=False)
+    assert g.view["W"][:2] == (8, 9), g.view
     # 밀리지 않는 쪽 끝이 차선 밖 칸에 걸려도 그 차선 안 칸(226 차선 사이 빈 칸으로 안 나감), 차선을 모르면 F가 놓인 칸
     g = lgrid(1)
     assert g._work_lane_cols([280, 200, 460, 500], (6, 9)) == (6, 7) and g._work_lane_cols([280, 200, 460, 500]) == (4, 5)
@@ -9615,6 +9630,30 @@ def _selfcheck_hds_work_lane():
     assert upd226([400, 200, 490, 500], {}) == ((6, 7), [(6, 7, 1, 5), (6, 7, 7, 11)])
     assert upd226([480, 200, 640, 500], {}) == ((8, 9), [(8, 9, 1, 5), (8, 9, 7, 11)])   # F가 차선 밖 칸으로 넘어가도 차선 안
     assert upd226([400, 200, 490, 500], {1: {"lane": "6-9", "kind": "chassis", "box": [505, 150, 595, 600]}})[0] == (8, 9)
+
+    # 사람 판정(grid_person_center, 기본 끔): 판정기 process를 실제로 돌려 구역 안으로 센 사람 번호를 봄. 구역 x 500~600, y 200~500
+    def inside(kind, lean=None, **cfg):
+        det = YTZonePersonDetector(dict(cfg, use_roi=False))
+        unit = dict({"uid": None, "cycle": 0, "chassis_box": [500, 200, 600, 500], "plc": None},
+                    **({"grid": kind} if kind else {}), **({"lean": lean} if lean is not None else {}))
+        det.zone_shapes = lambda snapshot: [(unit, [(500, 200), (600, 200), (600, 500), (500, 500)])]
+        pc = TOPDOWN_CLASS_NAMES.index("PERSON")
+        rows = [[540, 300, 560, 330, 1, 0.9, pc],    # 1: 다 안
+                [570, 300, 610, 330, 2, 0.9, pc],    # 2: 오른쪽 경계에 걸침, 가운데 점(590)은 안
+                [585, 300, 625, 330, 3, 0.9, pc],    # 3: 오른쪽 경계에 걸침, 가운데 점(605)은 밖
+                [540, 185, 560, 225, 4, 0.9, pc],    # 4: 위 끝선에 걸침, 가운데 점(y 205)은 안
+                [700, 300, 720, 330, 5, 0.9, pc]]    # 5: 다 밖
+        det.process(None, None, None, 0, yt_snapshot={"timestamp": 1.0}, topdown_tracks=rows)
+        return sorted(det.inside_since)
+
+    for kind in ("work", "driver"):
+        assert inside(kind) == [1], kind                                             # 기본(끔): 상자 전체가 안이어야
+        assert inside(kind, grid_person_center=True) == [1, 2, 4], kind              # 켬: 가운데 점. 위 끝선에 걸친 사람도 새로 걸림
+        assert inside(kind, grid_person_center=True, grid_person_full_inside=False) == [1, 2, 4], kind   # 작업·하차 칸은 이 설정이 먼저
+    for on in (False, True):   # 차로(밀리는 쪽 −1이면 오른쪽 절반 네 모서리)와 격자가 아닌 구역(조금만 겹쳐도 안)은 켜도 그대로
+        assert inside("traffic", lean=-1, grid_person_center=on) == [1], on
+        assert inside("traffic", lean=1, grid_person_center=on) == [1, 2], on
+        assert inside(None, grid_person_center=on) == [1, 2, 3, 4], on
     return True
 
 
@@ -10830,6 +10869,7 @@ class YTZonePersonDetector(_YTDetectorBase):
         triggered, inside = _yt_reported_events(self, YT_ZONE_PERSON_EVENT, frame, fid, kwargs), set()
         frame_copy = None
         full = bool(self.config.get("grid_person_full_inside", True))
+        center = bool(self.config.get("grid_person_center", False))
         for person in persons:
             x1, y1, x2, y2 = person.box[:4]
             # 격자 구역(작업·하차·차로)은 사람 상자 네 모서리가 모두 안이어야(12/10 사용자), 격자가 아닌 구역은 조금만 겹쳐도 안.
@@ -10840,8 +10880,10 @@ class YTZonePersonDetector(_YTDetectorBase):
                 a = (x1 + x2) / 2 if lean < 0 else x1
                 b = (x1 + x2) / 2 if lean > 0 else x2
                 return ((a, y1), (b, y1), (b, y2), (a, y2))
+            # (grid_person_center, 기본 끔) 작업·하차 칸은 사람 상자 가운데 점 하나가 안이면 안. 차로와 격자가 아닌 구역은 아래 규칙 그대로
             hits = [(unit, zone) for unit, zone in zones
-                    if (all(point_in_polygon(zone, x, y) for x, y in corners(unit)) if full and unit.get("grid")
+                    if (point_in_polygon(zone, (x1 + x2) / 2, (y1 + y2) / 2) if center and unit.get("grid") in ("work", "driver")
+                        else all(point_in_polygon(zone, x, y) for x, y in corners(unit)) if full and unit.get("grid")
                         else _yt_box_touches_polygon(person.box, zone))]
             if not hits:
                 continue
