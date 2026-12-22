@@ -8282,7 +8282,7 @@ class YTGridZones:
         fx, fy = self._foot(max((k["box"] for k in ks), key=_yt_box_area))
         n = len(self.dash_bounds) - 1
         c = next((k for k in range(n - 1) if fx < self.X((k + 1) * self.split, fy)), n - 1) * self.split
-        pad = int(self.cfg.get("grid_work_lane_pad_cols", 1) or 0)
+        pad = int(self.cfg.get("grid_work_lane_pad_cols", 0) or 0)
         w = min(self.split + 2 * pad, self.ncols)
         c0 = min(max(0, c - pad), self.ncols - w)   # 옆 열이 격자 밖이면 안쪽으로 밀어 폭 유지(pad 0이면 늘 점선 한 칸)
         self.plc_wc[key] = (c0, c0 + w - 1)
@@ -8887,7 +8887,7 @@ class YTGridZones:
     def _work_lane_cols(self, box):
         """영상 방식 HDS 작업 칸 열: 착지 상자(box)가 선 실제 차선(_ground_lane, 2열) ± grid_work_lane_pad_cols(기본 0: 12/22 현장 요청
         "작업차선만". 12/10~12/22는 1, "작업 차선 좌우로 1칸씩"). 설정이 None이면 예전처럼 착지 상자가 걸친 열."""
-        pad = self.cfg.get("grid_work_lane_pad_cols", 1)
+        pad = self.cfg.get("grid_work_lane_pad_cols", 0)
         if pad is None:
             return self.cols_of(box)
         c0, c1 = self._ground_lane(box)
