@@ -9671,7 +9671,7 @@ def _selfcheck_hds_work_lane():
 def _selfcheck_entry_cargo():
     """자체 검사(앱은 안 부름. 손으로, _selfcheck_hds_work_lane처럼 사본 폴더에서: python3 -c "import multi_event_port as m; m._selfcheck_entry_cargo()"):
     차량진입을 켤 때 YT 관측 기록 비우기와 작업 구분 처음 값 고정(_entry_set, update)을 실제로 지나는 세 장면(12/22).
-    빈 스프레더가 차선 위에 떠 있고 20ft 둘 실은 YT가 옴. 10Hz."""
+    빈 스프레더가 차선 위에 떠 있고 20ft 실은 YT가 옴. 10Hz."""
     class _V:
         lanes = [{"id": 0, "landing": {"40": [505, 200, 595, 500]}, "x_band": [450, 650], "L0": {"40": 300.0}}]
         loaded_at = grab_model = hit_since = None
@@ -9691,10 +9691,10 @@ def _selfcheck_entry_cargo():
             if scene == "boot":       # 이미 선 YT. 실림 관측 3번 뒤 컨테이너가 가려져 헤드만 보임
                 objs = [obj([520, 520, 580, 580], 1, "YT_HEADER")] + ([obj([505, 200, 595, 500], 2, "CONTAINER_20FT")] if i < 3 else [])
             else:
-                if scene == "prev" and i < 8:   # 앞 YT의 빈 샤시 관측 8번(선 지 1초가 안 돼 시작 직후 길로는 안 켜짐)
-                    objs = [obj([505, 200, 595, 500], 9, "YT_CHASSIS_EMPTY")]
-                y = min(30 * (i - 10), 520)     # 1초부터 위 끝에서 들어와 섬
-                if i >= 10:
+                if scene == "prev" and i < 20:   # 앞 YT의 빈 샤시 관측 20번(움직이는 중이라 시작 직후 길로는 안 켜짐)
+                    objs = [obj([505, 200 + 10 * i, 595, 500 + 10 * i], 9, "YT_CHASSIS_EMPTY")]
+                y = min(30 * (i - 20), 520)     # 2초부터 위 끝에서 들어와 섬
+                if i >= 20:
                     objs += [obj([520, y, 580, y + 60], 1, "YT_HEADER"), obj([505, y - 320, 595, y - 20], 2, "CONTAINER_20FT")]
             g.update(t, {"vision": {"state": "EMPTY_HOVER", "lane": 0, "s": 1.5, "grab": False}, "box": None, "driver_heads": []},
                      objs, (1280, 720))
@@ -9708,7 +9708,7 @@ def _selfcheck_entry_cargo():
     for scene in ("enter", "prev"):
         s = run(scene)
         assert s[0] == (False, None, 0), (scene, s[0])                                      # 들어와서 켬: 켠 프레임에 기록을 비움
-        assert all(c is None for _, c, n in s if n < 10), (scene, s)                        # 관측 10번 전에는 고정 안 함(앞 YT의 빈 샤시 관측으로도)
+        assert all(c is None for _, c, n in s if n < 10), (scene, s)   # 관측 10번 전에는 고정 안 함(안 비우면 prev는 켠 프레임에 DISCHARGE)
         assert [c for _, c, n in s if n >= 10] and all(c == "LOAD" for _, c, n in s if n >= 10), (scene, s)   # 10번 뒤 LOAD
 
 
