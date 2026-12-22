@@ -8792,12 +8792,8 @@ class YTGridZones:
         self._head_mem(t, [o.box for o in objects if o.name in cfg["head_classes"] and o.score >= float(cfg["vision_head_score"])]
                        if cfg.get("grid_head_mem_refresh") else ())
         if hds_on and D_:
-            heads = drop.get("driver_heads") or []   # 상태 머신이 기억한 헤드(0.5점, 서 있음)
-            if heads:
-                src = "head"
-            elif self.head_mem is not None and t - self.head_mem[0] <= 180.0:
-                heads, src = [self.head_mem[1]], "head_seen"
-            drv = self._drv_lane(self._driver_cells([h for h in heads if self._in_work_lane(h, D_)]), D_)
+            heads, src = self._hds_heads(t, drop.get("driver_heads") or [], D_)   # 상태 머신이 기억한 헤드(0.5점, 서 있음)
+            drv = self._drv_lane(self._driver_cells(heads), D_)
         work = self.cols_of(self._lane_land()) if self.vision.lanes else None
         self.view = {"phase": self.phase, "state": state, "eff": eff, "op": self.op, "op_src": self.op_src, "lane": lane,
                      "head_on": head_on,
@@ -8951,6 +8947,17 @@ class YTGridZones:
                 cc = (min(cc[0] + trim, hc[0]), max(cc[1] - trim, hc[1]))
                 out.append((cc[0], cc[1], rr[0], rr[1]))
         return out
+
+    def _hds_heads(self, t, seen, D):
+        """영상 방식 하차 칸 헤드와 출처: 지금 보이는 헤드(seen) 가운데 작업 차선 것("head"), 없으면 3분 기억 헤드("head_seen").
+        보이는 헤드가 모두 옆 차선 것이면 헤드가 안 보일 때처럼 기억 헤드로 넘어감(12/22 재생: 넘어가지 않아 하차 칸이 빈 프레임이
+        226 5,124·236 158, 그중 5,089·150은 기억 헤드가 살아 있었음). 기억 헤드도 작업 차선 것이어야 함."""
+        heads = [h for h in seen if self._in_work_lane(h, D)]
+        if heads:
+            return heads, "head"
+        if self.head_mem is not None and t - self.head_mem[0] <= 180.0 and self._in_work_lane(self.head_mem[1], D):
+            return [self.head_mem[1]], "head_seen"
+        return [], None
 
     def _drv_lane(self, cells, D):
         """(grid_driver_lane_cols, 12/22 현장 요청) 운전자 하차 칸의 열을 작업 칸 D의 열로 바꾸고 행은 그대로 둡니다. 바꾼 뒤 같아진
@@ -9557,6 +9564,26 @@ def _selfcheck_hds_work_lane():
             assert [kept(lean, lanes, hb(cx)) for cx in (425, 475)] == [bool(lanes)] * 2, (lean, lanes)
         assert not kept(lean, [[0, 2], [3, 5]], hb(350)) and not kept(lean, [[0, 2], [3, 5]], hb(250))   # 차선 사이 빈 칸 / 다른 차선
     assert kept(0, None, [505, 0, 595, 400], edge=True) and not kept(0, None, [590, 0, 690, 400], edge=True)   # 화면 끝 칸은 샤시로
+
+    # 영상 방식: 보이는 헤드가 모두 옆 차선이면 기억한 자기 차선 헤드로(없으면 칸 없음), 자기 차선 헤드가 보이면 전과 같음
+    def pick(on, seen, mem):
+        g = YTGridZones({"bounds": [{"x": 100 + 100 * i, "slope": 0.0} for i in range(11)]}, _V2(),
+                        dict(YT_DEFAULT_CONFIG, grid_driver_lane_cols=on), "selfcheck")
+        g._scale((1280, 720))
+        g.lean = 0
+        g.head_mem = mem and (mem[0], mem[1], 1)
+        heads, src = g._hds_heads(100.0, seen, (8, 9, 6, 12))
+        return g._drv_lane(g._driver_cells(heads), (8, 9, 6, 12)), src
+
+    own, side, old_own = hb(550), hb(650), [520, 400, 580, 460]
+    assert pick(True, [side], (50.0, old_own)) == ([(8, 9, 9, 13)], "head_seen")   # (1) 옆 차선 헤드만 보임 + 자기 차선 기억
+    assert pick(True, [side], None) == ([], None)                                  # (2) 옆 차선 헤드만 보임, 기억 없음
+    assert pick(True, [side], (-100.0, old_own)) == ([], None)                     #     기억이 3분 지남
+    assert pick(True, [side], (50.0, side)) == ([], None)                          #     기억 헤드도 옆 차선
+    assert pick(True, [own, side], (50.0, old_own)) == ([(8, 9, 1, 5)], "head")    # (3) 자기 차선 헤드가 보임: 전과 같음
+    assert pick(True, [], (50.0, old_own)) == ([(8, 9, 9, 13)], "head_seen")       #     헤드가 안 보임: 전과 같음
+    assert pick(False, [side], (50.0, old_own)) == ([(9, 13, 1, 5)], "head")       # 끄면 예전 그대로(보이는 헤드 먼저)
+    assert pick(False, [], (50.0, old_own)) == ([(7, 11, 9, 13)], "head_seen") and pick(False, [], None) == ([], None)
     return True
 
 
