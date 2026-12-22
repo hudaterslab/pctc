@@ -5693,6 +5693,21 @@ class ConeNgDetector(SourceFrameDetector):
         self.overlay = None  # GUI용 마지막 관측(원본 좌표): 컨테이너·모서리 크롭·콘·판정 단계
         self.overlay_fresh = True   # 이번 프레임에 관측했는지(대기 중 건너뛴 프레임은 False, 화면에서 얕게)
         self.last_obs = None  # 이번 프레임 side 검출 {'fid', 'wh', 'containers', 'others'}: 같은 카메라 작업중 트럭출발이 같이 씀
+        self._gantry_obs, self._gantry_obs_t = None, None   # 갠트리 이동 중 안전모·조끼용 side 검출(ppe_side_obs)과 본 시각
+
+    def ppe_side_obs(self, image, fid, t, has_person):
+        """안전모·조끼의 대피소·샤시·운전석 거르기에 쓸 side 검출. 평소에는 콘 판정이 본 last_obs이고, 갠트리 이동으로 콘 판정이
+        쉬는 동안은 사람이 있을 때만 idle_observe_hz로 따로 봅니다(12/21 2호기 222 20:10: 이동 15초째 샤시에 가린 사람이 조끼
+        오탐). last_obs는 그대로 두어 콘 판정·작업중 트럭출발은 이 검출을 쓰지 않습니다."""
+        if self.group is None or not self.group.gantry_moving:
+            return self.last_obs
+        hz = float(self.config.get("idle_observe_hz", 3.0))
+        due = self._gantry_obs_t is None or hz <= 0 or not 0 <= t - self._gantry_obs_t < 1.0 / hz
+        observer = get_cone_observer() if has_person and image is not None and due else None
+        if observer is not None:
+            _, _, others = observer.observe(image, with_cones=False)
+            self._gantry_obs, self._gantry_obs_t = {"fid": fid, "wh": image.shape[1::-1], "others": others}, t
+        return self._gantry_obs
 
     def _log_stats(self, camera_key, t, observe_ms, cones, state):
         """10초마다 판정 횟수(Hz)·관측 시간·모서리 콘 점수를 남깁니다(ARMED 조건: 2초 안 3회, 그중 2회 0.3 이상).
@@ -11212,16 +11227,18 @@ class NoHelmetDetector(TopdownDetector):
         """안전모·조끼 공통 입력: topdown 자리의 한진 사람 추적, 차량 상자(운전석 안 사람 빼기), side 대피소·샤시 상자
         (그 프레임 판정 빼기, 12/14), 색 판정용 원본."""
         cone = cam.handlers.get(CONE_NG_EVENT)
-        cone_obs = getattr(cone, "last_obs", None)
         shape = ctx.fr.shape if ctx.fr is not None else None
         # 카메라 시각: 콘 NG와 같은 기준(SourceFrameDetector.frame_inputs), 없으면 PC monotonic
         meta = cam.current_frame_meta or {}
         camera_time_of = getattr(cam.reader, 'camera_time_of', None)
         t = (camera_time_of(meta.get("pts")) if callable(camera_time_of) and meta.get("pts") is not None
              else meta.get("recv_monotonic"))
+        t = time.monotonic() if t is None else float(t)
+        image = cam.logic_source_frame if cam.logic_source_frame is not None else ctx.fr
+        has_person = ctx.t_topdown is not None and len(ctx.t_topdown) > 0
+        cone_obs = cone.ppe_side_obs(image, ctx.fid, t, has_person) if cone is not None else None
         # 콘 NG가 갠트리 이동으로 쉬는 동안(overlay None, CONE_NG process)은 대피소 붙잡기를 비움
-        shelters, chassis = self._side_hold(cone_obs, ctx.fid, shape, time.monotonic() if t is None else float(t),
-                                            cone is not None and cone.overlay is None)
+        shelters, chassis = self._side_hold(cone_obs, ctx.fid, shape, t, cone is not None and cone.overlay is None)
         return {**super().frame_inputs(cam, ctx),
                 'vehicle_boxes': ppe_vehicle_boxes(cam.last_vehicle_res, cone_obs, ctx.fid, shape),
                 'shelter_boxes': shelters,
