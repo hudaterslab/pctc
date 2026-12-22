@@ -8393,6 +8393,8 @@ class YTGridZones:
         self.job_done = False   # 차량이 바뀜
         if on:
             e.update(t_on=t, stood=e["stopped"])
+            # 앞 YT의 관측으로 새 차량진입의 작업 구분이 고정되지 않게 비움(216 12/19 23:42: 빈 샤시 YT가 나간 4초 뒤 실은 YT가 들어옴)
+            self.ytlog.pop(lid, None)
         else:
             e.update(stopped=False, stood=False)
             if self.flow is not None and self.flow[0] == lid:
@@ -8655,7 +8657,11 @@ class YTGridZones:
                 # 차량진입 동안은 처음 정해진 작업 구분을 고정: 몇 초 None이면 지금 규칙으로 돌아가 216 12/12 02:59·05:16 헤드압착이 다시 켜지고,
                 # 매달린 컨테이너를 YT 위로 잘못 세면 LOAD↔DISCHARGE가 뒤집힘(20ft 들기를 빈 SPREADER로 잡으면 LOAD로 헤드압착 꺼짐, 실은
                 # 컨테이너가 스프레더에 가려 빠지면 DISCHARGE로 양하작업 켜짐). 차량진입이 꺼지면 풂
-                e["cargo"] = e["cargo"] or cargo
+                # 켤 때 기록을 비우므로(_entry_set) len(ytlog)는 켠 뒤 관측 수. DISCHARGE(켜는 쪽)는 첫 판독에서 바로, LOAD(끄는 쪽)는 관측
+                # 10번이 모인 뒤에만 고정하고 그 전에는 None(단계 규칙): 틀린 첫 관측 한 번으로 그 진입 내내 꺼지지 않게. 10은 재생으로 정한
+                # 값이 아닌 잠정값(12/22). cargo == "DISCHARGE" or를 빼면 관측이 드문 진입에서 main보다 덜 켬. PLC 값은 바로 고정
+                if e["cargo"] is None and (cargo == "DISCHARGE" or plc_cargo is not False or len(self.ytlog.get(lane) or ()) >= 10):
+                    e["cargo"] = cargo
                 cargo = e["cargo"]
             for lid, ee in self.entry.items():
                 if ee["again"] == "wait" and lane != lid:
