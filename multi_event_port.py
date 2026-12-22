@@ -6794,6 +6794,10 @@ YT_DEFAULT_CONFIG = {
     # 넓힌 가로 허용(cross_ratio > 1)으로만 차선에 붙은 스프레더 아래 헤드가 최근 1초 차선 방향으로 이 px/s 넘게 움직이면 head_under_load로
     # 안 셈(12/22 사용자 안 A: 236 12/20 19:44:57 YT가 들어와 서는 중 9.2px/s, 현장 시험·합성 알람은 0.8px/s 이하). 0이면 끔
     "vision_head_move_px_s": 5.0,
+    # 빈 스프레더(surely_empty: 3초 안에 빈 것을 봤고 10초 동안 든 것을 못 봄)면 영상 방식 헤드압착을 아예 안 셈: 상태 셈(head_under_load·
+    # head_unseen_chassis)과 YT 통과(yt_passing_under_load) 모두(12/22 사용자, 216 12/19 23:42~23:45 묶음 오탐. 적하 때 빈 스프레더가 헤드 위로
+    # 내려오는 것을 못 잡는 것을 알고 고름). false면 예전대로 셈. PLC 방식(226)은 이 값과 관계없음
+    "vision_empty_no_crush": True,
     # 헤드압착 셈 이어 세기(초, 12/11 사용자): 셈 조건이 이 시간 이하로 끊겼다 다시 맞으면 처음부터 다시 세지 않고 이어 셈. 0이면 끔.
     "vision_hit_gap_sec": 0.0,
     # 헤드를 못 본 YT(12/10 사용자, 3호기 236은 12/09 착지 42번 모두 헤드 못 봄): vision_nohead_chassis를 켜면 그 차선에 선 온 샤시
@@ -7993,6 +7997,12 @@ class VisionCraneState:
         return bool((self.grab_model or TOPDOWN_HAS_GRAB) and self.empty_at is not None and t - self.empty_at <= 3.0 and t - self.view_at >= 5.0
                     and (self.grab_at is None or t - self.grab_at > YT_LANE_ACTIVE_SEC))
 
+    def no_crush_empty(self, t):
+        """빈 스프레더라 헤드압착을 안 셈(vision_empty_no_crush, 12/22 사용자). 빈 = surely_empty. 지금 상태 이름(EMPTY_DOWN·EMPTY_HOVER)으로
+        정하면 든 스프레더도 낮게 떠 있으면 EMPTY_HOVER라 현장 시험 알람을 지움(12/22 비교: 236 15:57 11건 모두 없어지고 16:05는 29초,
+        216 14:26은 20초 늦음. surely_empty는 현장 시험 50건 중 0건 지움)"""
+        return bool(self.cfg.get("vision_empty_no_crush")) and self.surely_empty(t)
+
     def _descending(self, t, ln):
         """스프레더가 실제로 내려오는 중인지: 최근 4초 중 가장 높던 s보다 pass_chassis_desc_drop 넘게 낮고, 그때부터 차선 쪽 끝이
         차선 쪽으로 같이 움직였음(pass_chassis_desc_move). 지도 값이 없거나 원근 이동이 없는 차선은 s만 봅니다."""
@@ -8058,18 +8068,13 @@ class VisionCraneState:
                 if head_ok:
                     shift = max((standing[a] - f[a]) if d < 0 else (f[a + 2] - standing[a + 2]) for d in side)
             counting = self.state in self.HIT_COUNT or (self.state == self.CARRY_HIGH and cfg.get("vision_hit_carry_high")
-                                                           and (self.flow_on or not self.surely_empty(t)))   # 246 12/20 08:37. 양하작업 중이면 든 것을 빈 것으로 잘못 봐도 셈
-            # 화면 좌우 끝에 잘린 빈 스프레더를 넓힌 가로 허용(cross_ratio > 1)으로만 차선에 붙인 것은 세지 않음(236 12/21 21:15, 216 12/19 23:42).
-            # 든 스프레더는 그대로 셈: 236 현장 시험 첫 알람도 화면 끝 + cross_ratio 2~2.8이라 끝·비율만으로는 못 가름. 끝 상자 버리기는 12/17에 기각
-            fw = float(frame_size[0]) if frame_size else 1280.0
-            sp = self.hist[-1][5]
-            edge_empty = self.cross_ratio > 1.0 and (sp[0] <= 2 or sp[2] >= fw - 2) and self.surely_empty(t)
+                                                           and (self.flow_on or not self.surely_empty(t)))   # 246 12/20 08:37. 양하작업 중이면 든 것을 빈 것으로 잘못 봐도 셈(vision_empty_no_crush가 켜져 있으면 surely_empty는 이 예외 없이 안 셈, 12/22)
             # 넓힌 가로 허용으로만 차선에 붙은 스프레더(cross_ratio > 1) 아래로 헤드가 차선 따라 움직이는 중이면 세지 않음: 옆에서 컨테이너를 든 채
             # 기다리는데 YT가 들어와 서는 중(236 12/20 19:44:57, 9.2px/s). 현장 시험·합성 알람은 0.8px/s 이하(12/22 사용자 안 A)
             vmove = float(cfg.get("vision_head_move_px_s") or 0)
             moving = (vmove > 0 and head is not None and self.cross_ratio > 1.0 and t - self.heads[ln["id"]][1] <= 0.5
                       and self._head_speed(ln["id"], t, a) > vmove)
-            if (counting and head_ok and not edge_empty and not moving
+            if (counting and head_ok and not self.no_crush_empty(t) and not moving
                     and shift >= float(cfg["vision_min_shift"]) * L0):
                 self.hit_since = self.hit_since if self.hit_since is not None else t
                 hit = {"sec": t - self.hit_since, "box": list(f), "head_box": head, "ioa": round(ioa, 3),
@@ -8092,7 +8097,8 @@ class VisionCraneState:
                 "lane_len": None if chassis is None else max(chassis[2] - chassis[0], chassis[3] - chassis[1]),
                 "vision": {"state": self.state, "s": None if self.s is None else round(self.s, 3), "lane": self.lane,
                            "size": self.size, "since": self.since, "grab": self.grab_state(t), "desc": desc,
-                           "cross_ratio": None if self.s is None else round(self.cross_ratio, 2)},
+                           "cross_ratio": None if self.s is None else round(self.cross_ratio, 2),
+                           "no_crush": ln is not None and self.no_crush_empty(t)},
                 "vision_hit": hit, "driver_heads": driver}
 
 
@@ -9997,6 +10003,8 @@ class YTDischargeMonitor:
         k = float(cfg.get("pass_chassis_cross_tol") or 0)
         if vis is not None and k > 0 and (vis.get("cross_ratio") is None or vis["cross_ratio"] > k):
             hover = True   # 컨테이너가 아직 차선 옆(가로로 오는 중)
+        if vis is not None and vis.get("no_crush"):
+            hover = True   # 빈 스프레더면 YT 통과도 안 셈(vision_empty_no_crush, 12/22 사용자)
         Fo = box if box is not None and drop.get("open") and not high and not hover else None
         min_ioa = float(cfg["pass_chassis_min_ioa"])
 
