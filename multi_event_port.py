@@ -6913,8 +6913,8 @@ YT_DEFAULT_CONFIG = {
     # 비우면 grid_driver_cells 크기로, 기억한 헤드 칸이 없어진 뒤에만
     "grid_driver_exit_cells": [4, 2],
     # 운전자 하차 칸의 열을 작업 칸 열(작업 차선 2열)에 맞춤(12/22 현장 요청 "운전자 위험구역도 작업 차선으로"): 위 세 크기
-    # (grid_driver_cells·edge_cells·exit_cells)의 열 수 대신 작업 칸 열을 쓰고 행은 그대로. 작업 칸 열과 한 열도 안 겹치는 하차 칸은
-    # 다른 차선 헤드라 안 만듦(옮겨 그리지 않음). False면 예전 크기 그대로
+    # (grid_driver_cells·edge_cells·exit_cells)의 열 수 대신 작업 칸 열을 쓰고 행은 그대로. 칸을 만든 상자(헤드, 화면 끝 칸은 샤시)가 선 점선 칸이
+    # 작업 칸 열 밖이면 다른 차선 것이라 안 만듦(옮겨 그리지 않음. lanes 격자는 같은 차선의 다른 점선 칸도 같은 차선). False면 예전 크기 그대로
     "grid_driver_lane_cols": True,
     # 하차 칸과 HDS 작업 구역이 겹친 곳은 HDS로만 봄(12/16 사용자): 작업 구역에 다 들어온 사람은 HDS로 기록하고 화면도 겹친 곳은 노랑만.
     # 경계에 걸친 사람은 하차 칸 안이면 그대로 하차. 거짓이면 예전처럼 하차 먼저
@@ -8164,7 +8164,7 @@ class YTGridZones:
         self.ncols = len(self.bounds) - 1
         self.split = split
         # 차선 목록(12/10 사용자 "PLC 방식도 그리드에 맞춰"): 차선마다 점선 번호 쌍 [시작, 끝](차선 = 점선 2칸). 226은 차선 사이에 빈 칸이
-        # 있어 카메라마다 적음. PLC 방식 작업 칸을 이 차선 열에 맞춥니다(없으면 F가 걸친 열 그대로).
+        # 있어 카메라마다 적음. PLC 방식 작업 칸(점선 한 칸)을 이 차선 열 안에서 고릅니다(없으면 F가 놓인 점선 한 칸).
         self.lanes = [(int(a), int(b)) for a, b in (grid.get("lanes") or []) if 0 <= int(a) < int(b) <= 10]
         self.ref_w, self.ref_h = float(grid.get("ref_w", 1280)), float(grid.get("ref_h", 720))
         self.rows, self.flip = int(grid.get("rows", 20)), bool(grid.get("flip", False))
@@ -8278,8 +8278,8 @@ class YTGridZones:
     def _plc_work_cols(self, key):
         """PLC 방식 작업 칸 열(12/22 현장 요청: 작업 차선 2칸만. 12/13 밤~12/22는 "위험 차선은 좌우 2칸 더해 4칸"): 차선 key("c0-c1")의
         차량진입 YT(샤시, 없으면 헤드, 여럿이면 큰 상자)가 선 점선 한 칸(_lane_cell: 밀리지 않는 쪽 끝 기준, 그 차선 안으로 맞춤. YT를 못 봤을
-        때의 _work_lane_cols와 같은 칸) ± grid_work_lane_pad_cols(기본 0. 1 이상이면 차선 밖이어도 더하고, 격자 끝이면 안쪽으로 밀어 폭 유지).
-        12/22 전에는 상자 가운데 x(_foot)가 든 칸이라, 226 왼쪽 자리에서 왼쪽으로 기운 실린 컨테이너 상자가 옆 칸(0~1열)을 골라
+        때의 _work_lane_cols와 같은 칸) ± grid_work_lane_pad_cols(기본 0. 1 이상이면 차선 밖이어도 더하고, 격자 끝이면 안쪽으로 밀어 폭 유지.
+        설정 None은 여기서 0으로 본다(영상 길은 차선 전체)). 12/22 전에는 상자 가운데 x(_foot)가 든 칸이라, 226 왼쪽 자리에서 왼쪽으로 기운 실린 컨테이너 상자가 옆 칸(0~1열)을 골라
         헤드만 보일 때(2~3열)와 오갔음. 그 YT가 지금 안 보이면 그 차선에서 마지막으로 정한 열(없으면 None)."""
         ks = [k for k in self.etrk.values() if k["lane"] == key]
         ks = [k for k in ks if k["kind"] == "chassis"] or ks
@@ -8792,8 +8792,12 @@ class YTGridZones:
         self._head_mem(t, [o.box for o in objects if o.name in cfg["head_classes"] and o.score >= float(cfg["vision_head_score"])]
                        if cfg.get("grid_head_mem_refresh") else ())
         if hds_on and D_:
-            heads, src = self._hds_heads(t, drop.get("driver_heads") or [], D_)   # 상태 머신이 기억한 헤드(0.5점, 서 있음)
-            drv = self._drv_lane(self._driver_cells(heads), D_)
+            heads = drop.get("driver_heads") or []   # 상태 머신이 기억한 헤드(0.5점, 서 있음)
+            if heads:
+                src = "head"
+            elif self.head_mem is not None and t - self.head_mem[0] <= 180.0:
+                heads, src = [self.head_mem[1]], "head_seen"
+            drv = self._drv_lane(self._driver_cells([h for h in heads if self._in_work_lane(h, D_)]), D_)
         work = self.cols_of(self._lane_land()) if self.vision.lanes else None
         self.view = {"phase": self.phase, "state": state, "eff": eff, "op": self.op, "op_src": self.op_src, "lane": lane,
                      "head_on": head_on,
@@ -8808,7 +8812,7 @@ class YTGridZones:
 
     def update_plc(self, t, drop, heads, frame_size, objects=(), entry=True):
         """PLC 낙하 위치 방식(2-2 226, 12/10 사용자 "2번"): 켜는 시점은 PLC 창(open·hds_open) 그대로 두고 구역만 격자 칸으로 좁힙니다.
-        작업 칸 = PLC F가 걸친 열·행, 옆 위험구역 = ± grid_side_cols·grid_side_rows(영상 방식과 같음), 하차 = heads(감시 중이고
+        작업 칸 = 그 차선 YT(못 봤으면 PLC F)가 선 점선 한 칸 × F가 걸친 행(12/22), 옆 위험구역 = ± grid_side_cols·grid_side_rows(영상 방식과 같음), 하차 = heads(감시 중이고
         샤시가 F에 걸린, 헤드를 본 YT). 차 진행 차로(T)는 PLC 창이 닫혀도 구역이 생겨 범위가 넓어지므로 안 넣습니다.
         (12/13 사용자, grid_entry_state) 차선은 PLC 트롤리(plc_lane), 없으면 F(lane_cols). 차량진입은 바닥 발자국으로 갱신만 함(entry가
         거짓이면 이미 상태 흐름에서 돌림). 영상 지도 차선이 있는 PLC 차선은 이 함수 대신 상태 흐름(update + _plc_state)으로 구역을 정함."""
@@ -8880,7 +8884,7 @@ class YTGridZones:
             q = self.quad(*D_)
             cells = lambda c: f"열 {c[0]}~{c[1]} 행 {c[2]}~{c[3]}"
             fit = (f"차선 점선 {lane[1][0]}~{lane[1][1]}에 맞춤({f'PLC 차선 {lane[3]}, ' if len(lane) > 3 else ''}F 가운데가 차선 가운데보다 {lane[2]:+g}px)" if lane
-                   else ("차선 목록에 없는 자리라 F가 걸친 열" if self.lanes else "F가 걸친 열(차선 목록 없음)"))
+                   else ("차선 목록에 없는 자리라 F가 놓인 점선 한 칸" if self.lanes else "F가 놓인 점선 한 칸(차선 목록 없음)"))
             logger.info(f"[YT GRID] {self.name} PLC 위험구역 {'바뀜' if was_on else '켬'}: 작업 칸 {cells(W_)}({fit}), 구역 {cells(D_)}"
                         f"(x {round(min(p[0] for p in q))}~{round(max(p[0] for p in q))}, y {round(q[0][1])}~{round(q[2][1])}), "
                         f"하차 {', '.join(cells(c) for c in drv) or '없음(본 헤드 없음)'}, F={[round(v) for v in F]}")
@@ -8892,7 +8896,7 @@ class YTGridZones:
     def _work_lane_cols(self, box, within=None):
         """HDS 작업 칸 열(영상 방식, PLC 방식에서 그 차선 YT를 못 봤을 때): 착지 상자·F(box)가 선 점선 한 칸(_ground_lane cells, 2열)
         ± grid_work_lane_pad_cols(기본 0: 12/22 현장 요청 "작업차선만". 12/10~12/22는 1, "작업 차선 좌우로 1칸씩").
-        vision_grid lanes(226, 차선 = 점선 2칸)는 안 씀: 쓰면 차선 전체 4열이 됨(12/22, lanes가 없는 216·236·246은 결과가 같음).
+        vision_grid lanes(226, 차선 = 점선 2칸)는 안 씀: 쓰면 차선 전체 4열이 됨(12/22, lanes가 없는 216·236·246은 영상 길에서 결과가 같음).
         within(PLC 격자 차선 열)을 주면 그 차선 안의 칸으로 맞춤(226 F 폭 138px이 칸 폭 약 75px보다 넓어, 밀리지 않는 쪽 끝이 차선 밖
         칸에 5~9px 차이로 걸림). 설정이 None이면 예전처럼 within, 없으면 상자가 걸친 열."""
         pad = self.cfg.get("grid_work_lane_pad_cols", 0)
@@ -8902,7 +8906,7 @@ class YTGridZones:
         return max(0, c0 - int(pad)), min(self.ncols - 1, c0 + self.split - 1 + int(pad))
 
     def _lane_cell(self, box, within=None):
-        """상자가 선 점선 칸의 첫 열(_ground_lane cells: 밀리지 않는 쪽 상자 끝 기준). within(차선 열)을 주면 그 차선 안의 칸으로 맞춤."""
+        """상자가 선 점선 칸의 첫 열(_ground_lane cells: 밀리지 않는 쪽 상자 끝 기준, lean 0이면 가장 많이 겹친 칸). within(차선 열)을 주면 그 차선 안의 칸으로 맞춤."""
         c0 = self._ground_lane(box, cells=True)[0]
         return min(max(c0, within[0]), max(within[0], within[1] + 1 - self.split)) if within else c0
 
@@ -8947,17 +8951,6 @@ class YTGridZones:
                 cc = (min(cc[0] + trim, hc[0]), max(cc[1] - trim, hc[1]))
                 out.append((cc[0], cc[1], rr[0], rr[1]))
         return out
-
-    def _hds_heads(self, t, seen, D):
-        """영상 방식 하차 칸 헤드와 출처: 지금 보이는 헤드(seen) 가운데 작업 차선 것("head"), 없으면 3분 기억 헤드("head_seen").
-        보이는 헤드가 모두 옆 차선 것이면 헤드가 안 보일 때처럼 기억 헤드로 넘어감(12/22 재생: 넘어가지 않아 하차 칸이 빈 프레임이
-        226 5,124·236 158, 그중 5,089·150은 기억 헤드가 살아 있었음). 기억 헤드도 작업 차선 것이어야 함."""
-        heads = [h for h in seen if self._in_work_lane(h, D)]
-        if heads:
-            return heads, "head"
-        if self.head_mem is not None and t - self.head_mem[0] <= 180.0 and self._in_work_lane(self.head_mem[1], D):
-            return [self.head_mem[1]], "head_seen"
-        return [], None
 
     def _drv_lane(self, cells, D):
         """(grid_driver_lane_cols, 12/22 현장 요청) 운전자 하차 칸의 열을 작업 칸 D의 열로 바꾸고 행은 그대로 둡니다. 바꾼 뒤 같아진
@@ -9491,6 +9484,12 @@ def _selfcheck_hds_work_lane():
             g.cfg = dict(g.cfg, grid_work_lane_pad_cols=1)
             g.etrk = {1: {"lane": "6-9", "kind": kind, "box": box}}
             assert g._plc_work_cols("6-9") == (c[0] - 1, c[1] + 1), (lean, kind)
+    # update_plc 길도 YT가 선 칸(F는 왼쪽 칸 6~7열, 샤시는 8~9열): 그 길에서 _plc_work_cols를 빼면 F 칸이 나와 잡힘(12/22 리뷰)
+    g = lgrid(-1)
+    g.etrk = {1: {"lane": "6-9", "kind": "chassis", "box": [510, 200, 590, 500]}}
+    g.entry["6-9"] = {"on": True}
+    g.update_plc(0.0, {"box": [410, 200, 520, 500], "T": None, "hds_open": True, "open": False, "lane": None}, [], (1280, 720), entry=False)
+    assert g.view["W"][:2] == g.view["D"][:2] == (8, 9), g.view
     # 밀리지 않는 쪽 끝이 차선 밖 칸에 걸려도 그 차선 안 칸(226 차선 사이 빈 칸으로 안 나감), 차선을 모르면 F가 놓인 칸
     g = lgrid(1)
     assert g._work_lane_cols([280, 200, 460, 500], (6, 9)) == (6, 7) and g._work_lane_cols([280, 200, 460, 500]) == (4, 5)
@@ -9515,11 +9514,11 @@ def _selfcheck_hds_work_lane():
         g._scale((1280, 720))
         g.lean = 0
         D, F = (8, 9, 6, 12), [505, 200, 595, 500]
-        head, far = [520, 100, 580, 160], [820, 100, 880, 160]   # 작업 차선(열 8~9) 헤드 / 세 칸 옆 차선 헤드
+        head, far = [520, 100, 580, 160], [820, 300, 880, 360]   # 작업 차선(열 8~9) 헤드 / 세 칸 옆 차선 헤드(행도 다름: 열만 옮기면 칸이 둘)
         g.view = {"hds_on": True, "W": D, "D": D, "T": {}, "DRV": [], "DRV_SRC": None}
         unit = {"armed": True, "chassis_source": "detected", "head_seen_ago": 1.0, "chassis_box": F}
-        if kind == "head":     # update의 head·head_seen과 같은 호출
-            return g._drv_lane(g._driver_cells([head, far]), D)
+        if kind == "head":     # update의 head·head_seen과 같은 호출(update 전체는 아래 upd·upd226)
+            return g._drv_lane(g._driver_cells([h for h in (head, far) if g._in_work_lane(h, D)]), D)
         if kind == "plc":
             g.update_plc(0.0, {"box": F, "T": None, "hds_open": True, "open": False, "lane": None}, [head, far], (1280, 720))
             assert g.view["D"][:2] == (8, 9), g.view["D"]
@@ -9532,7 +9531,7 @@ def _selfcheck_hds_work_lane():
             g.add_edge_drivers([dict(unit, chassis_source="chassis_only", head_seen_ago=None, chassis_box=[505, 0, 595, 400])])
         return list(g.view["DRV"])
 
-    old = {"head": [(7, 11, 1, 5), (13, 17, 1, 5)], "exit": [(7, 10, 0, 1)], "edge": [(7, 11, 0, 2)]}
+    old = {"head": [(7, 11, 1, 5), (13, 17, 7, 11)], "exit": [(7, 10, 0, 1)], "edge": [(7, 11, 0, 2)]}
     for lanes in (None, [[0, 2], [3, 5]]):
         for kind in ("head", "plc", "unit", "exit", "edge"):
             off, on = drv(False, lanes, kind), drv(True, lanes, kind)
@@ -9565,25 +9564,57 @@ def _selfcheck_hds_work_lane():
         assert not kept(lean, [[0, 2], [3, 5]], hb(350)) and not kept(lean, [[0, 2], [3, 5]], hb(250))   # 차선 사이 빈 칸 / 다른 차선
     assert kept(0, None, [505, 0, 595, 400], edge=True) and not kept(0, None, [590, 0, 690, 400], edge=True)   # 화면 끝 칸은 샤시로
 
-    # 영상 방식: 보이는 헤드가 모두 옆 차선이면 기억한 자기 차선 헤드로(없으면 칸 없음), 자기 차선 헤드가 보이면 전과 같음
-    def pick(on, seen, mem):
-        g = YTGridZones({"bounds": [{"x": 100 + 100 * i, "slope": 0.0} for i in range(11)]}, _V2(),
-                        dict(YT_DEFAULT_CONFIG, grid_driver_lane_cols=on), "selfcheck")
-        g._scale((1280, 720))
-        g.lean = 0
-        g.head_mem = mem and (mem[0], mem[1], 1)
-        heads, src = g._hds_heads(100.0, seen, (8, 9, 6, 12))
-        return g._drv_lane(g._driver_cells(heads), (8, 9, 6, 12)), src
+    # update()를 실제로 지나는 장면(12/22 리뷰: 위 검사는 update를 안 불러, 그 안의 고친 줄을 main 꼴로 되돌려도 통과했음)
+    class _V3(_V2):
+        loaded_at = grab_model = hit_since = None
+        flow_on = False
+        surely_empty = staticmethod(lambda t: False)
 
-    own, side, old_own = hb(550), hb(650), [520, 400, 580, 460]
-    assert pick(True, [side], (50.0, old_own)) == ([(8, 9, 9, 13)], "head_seen")   # (1) 옆 차선 헤드만 보임 + 자기 차선 기억
-    assert pick(True, [side], None) == ([], None)                                  # (2) 옆 차선 헤드만 보임, 기억 없음
-    assert pick(True, [side], (-100.0, old_own)) == ([], None)                     #     기억이 3분 지남
-    assert pick(True, [side], (50.0, side)) == ([], None)                          #     기억 헤드도 옆 차선
-    assert pick(True, [own, side], (50.0, old_own)) == ([(8, 9, 1, 5)], "head")    # (3) 자기 차선 헤드가 보임: 전과 같음
-    assert pick(True, [], (50.0, old_own)) == ([(8, 9, 9, 13)], "head_seen")       #     헤드가 안 보임: 전과 같음
-    assert pick(False, [side], (50.0, old_own)) == ([(9, 13, 1, 5)], "head")       # 끄면 예전 그대로(보이는 헤드 먼저)
-    assert pick(False, [], (50.0, old_own)) == ([(7, 11, 9, 13)], "head_seen") and pick(False, [], None) == ([], None)
+    B11 = [{"x": 100 + 100 * i, "slope": 0.0} for i in range(11)]
+
+    def upd(seen, mem, on=True):
+        """영상 방식(숫자 차선). 착지 자리(x 505~640)가 기운 쪽(오른쪽)으로 한 열 넘어가도 작업 칸은 8~9열."""
+        v = _V3()
+        v.lanes = [{"id": 0, "landing": {"40": [505, 200, 640, 500]}, "x_band": [450, 650], "L0": {"40": 300.0}}]
+        g = YTGridZones({"bounds": B11}, v, dict(YT_DEFAULT_CONFIG, grid_driver_lane_cols=on), "selfcheck")
+        g._scale((1280, 720))
+        g.lean = 1
+        for t in (0.0, 1.0):   # 스프레더가 차선에 0.5초 넘게 잡혀야 다가옴 단계로 켜짐
+            g.head_mem = mem and (t, mem, 1)
+            g.update(t, {"vision": {"state": "DISCHARGE_DOWN", "lane": 0, "s": 1.5}, "box": [505, 200, 640, 500],
+                         "driver_heads": seen}, [], (1280, 720))
+        assert g.view["hds_on"] and g.view["D"][:2] == (8, 9), g.view
+        return list(g.view["DRV"]), g.view["DRV_SRC"]
+
+    own, side, memb = [520, 100, 580, 160], [595, 300, 655, 360], [520, 520, 580, 580]   # side: 바로 옆 차선(가운데 10열), 다른 행
+    assert upd([own, side], None) == ([(8, 9, 1, 5)], "head")                  # 옆 차선 헤드는 옮겨 그리지 않음
+    assert upd([side], memb) == ([], None)   # 옆 차선 헤드만 보이면 기억이 있어도 칸 없음(기억으로 넘기는 고침은 12/22 재생에서 효과 없어 뺌)
+    assert upd([], memb) == ([(8, 9, 13, 17)], "head_seen")                    # 헤드가 안 보이면 기억 헤드(전과 같음)
+    assert upd([side], None) == ([], None)                                     # 옆 차선 헤드만 보임, 기억 없음
+    assert upd([own, side], memb, on=False) == ([(7, 11, 1, 5), (8, 12, 7, 11)], "head")    # 끄면 예전 칸
+
+    def upd226(F, etrk):
+        """226 꼴(lanes 격자, PLC 상태 흐름: 차선 키가 문자열 "6-9"). 차량진입은 손으로 켬(_entry는 이번에 안 바뀜)."""
+        g = YTGridZones({"bounds": B11, "lanes": [[0, 2], [3, 5]]}, _V3(),
+                        dict(YT_DEFAULT_CONFIG, grid_op_from_yt=True, grid_entry_state=True), "selfcheck")
+        g._scale((1280, 720))
+        g.lean = -1
+        g._entry = lambda *a, **k: None
+        for t in (0.0, 1.0, 2.0):
+            g.plc_F = F
+            g.update(t, {"vision": {"state": "DISCHARGE_DOWN", "lane": "6-9", "s": 1.5, "hold": True}, "box": F, "kind": "carry",
+                         "driver_heads": [[420, 100, 480, 160], [520, 300, 580, 360], [620, 500, 680, 560]]},
+                     [], (1280, 720), plc_cargo="DISCHARGE")
+            g.entry["6-9"] = dict(g.entry.get("6-9") or {}, on=True, t_on=0.0, stopped=True, stood=True, again=None,
+                                  cargo="DISCHARGE", exit=set(), dir=1)
+            g.etrk = etrk
+        assert g.view["hds_on"], g.view
+        return g.view["D"][:2], list(g.view["DRV"])
+
+    # YT를 못 봤으면 F가 놓인 칸(차선 6~9열 안), 봤으면 그 샤시가 선 칸. 하차 칸은 같은 차선 헤드 둘(다른 점선 칸 포함)만, 차선 밖 헤드는 없음
+    assert upd226([400, 200, 490, 500], {}) == ((6, 7), [(6, 7, 1, 5), (6, 7, 7, 11)])
+    assert upd226([480, 200, 640, 500], {}) == ((8, 9), [(8, 9, 1, 5), (8, 9, 7, 11)])   # F가 차선 밖 칸으로 넘어가도 차선 안
+    assert upd226([400, 200, 490, 500], {1: {"lane": "6-9", "kind": "chassis", "box": [505, 150, 595, 600]}})[0] == (8, 9)
     return True
 
 
