@@ -6801,7 +6801,7 @@ YT_DEFAULT_CONFIG = {
     # 높이 매달려만 있으면 헤드압착을 안 셈(12/22 사용자 FH 안): s가 vision_high_s 넘으면 최근 30초 가장 높던 s보다 vision_high_fall 넘게
     # 낮아졌을 때(실제로 내려옴)만 셈. 낮게 매달린 것(s ≤ vision_high_s)은 그대로 셈: 12/11 236 시험1은 헤드 위 s 1.20에서 착지 없이
     # 1.10까지 매달렸다 올라감(12/12 '떠 있으면 안 셈은 안 됨'). 현장 시험 첫 알람 236 1557 +1초·1605·1649 +7초, 216·226 그대로.
-    # 이미 세는 중이면 끊길 때까지 다시 안 봄. vision_high_fall이 0이거나 둘 중 하나가 null이면 끔
+    # 이미 세는 중이면 끊길 때까지 다시 안 봄. 둘 중 하나가 0이나 null이면 끔
     "vision_high_s": 1.20,
     "vision_high_fall": 0.03,
     # 헤드압착 셈 이어 세기(초, 12/11 사용자): 셈 조건이 이 시간 이하로 끊겼다 다시 맞으면 처음부터 다시 세지 않고 이어 셈. 0이면 끔.
@@ -8019,7 +8019,7 @@ class VisionCraneState:
         while h and t - h[0][0] > 30.0:
             h.popleft()
         top, fall = self.cfg.get("vision_high_s"), self.cfg.get("vision_high_fall")
-        if top is None or not fall or self.hit_since is not None:
+        if not top or not fall or self.hit_since is not None:   # 0·null이면 끔(0을 문턱으로 쓰면 모든 높이가 높음이 됨)
             return False
         if self.s is None:
             return True
