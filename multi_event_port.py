@@ -8276,16 +8276,16 @@ class YTGridZones:
         return (box[0] + box[2]) / 2.0, box[1] if (self.cfg.get("plc_drop") or {}).get("head_end") == "top" else box[3]
 
     def _plc_work_cols(self, key):
-        """PLC 방식 작업 칸 열(12/22 현장 요청: 작업 차선 2칸만. 12/13 밤~12/22는 "위험 차선은 좌우 2칸 더해 4칸"): 차선 key의 차량진입 YT(샤시, 없으면 헤드,
-        여럿이면 큰 상자) 바닥 발자국이 기울어진 격자에서 든 점선 한 칸 ± grid_work_lane_pad_cols(기본 0. 1 이상이면 차선 밖이어도 더하고, 격자 끝이면 안쪽으로 밀어 폭 유지).
-        그 YT가 지금 안 보이면 그 차선에서 마지막으로 정한 열(없으면 None)."""
+        """PLC 방식 작업 칸 열(12/22 현장 요청: 작업 차선 2칸만. 12/13 밤~12/22는 "위험 차선은 좌우 2칸 더해 4칸"): 차선 key("c0-c1")의
+        차량진입 YT(샤시, 없으면 헤드, 여럿이면 큰 상자)가 선 점선 한 칸(_lane_cell: 밀리지 않는 쪽 끝 기준, 그 차선 안으로 맞춤. YT를 못 봤을
+        때의 _work_lane_cols와 같은 칸) ± grid_work_lane_pad_cols(기본 0. 1 이상이면 차선 밖이어도 더하고, 격자 끝이면 안쪽으로 밀어 폭 유지).
+        12/22 전에는 상자 가운데 x(_foot)가 든 칸이라, 226 왼쪽 자리에서 왼쪽으로 기운 실린 컨테이너 상자가 옆 칸(0~1열)을 골라
+        헤드만 보일 때(2~3열)와 오갔음. 그 YT가 지금 안 보이면 그 차선에서 마지막으로 정한 열(없으면 None)."""
         ks = [k for k in self.etrk.values() if k["lane"] == key]
         ks = [k for k in ks if k["kind"] == "chassis"] or ks
         if not ks:
             return self.plc_wc.get(key)
-        fx, fy = self._foot(max((k["box"] for k in ks), key=_yt_box_area))
-        n = len(self.dash_bounds) - 1
-        c = next((k for k in range(n - 1) if fx < self.X((k + 1) * self.split, fy)), n - 1) * self.split
+        c = self._lane_cell(max((k["box"] for k in ks), key=_yt_box_area), tuple(map(int, key.split("-"))))
         pad = int(self.cfg.get("grid_work_lane_pad_cols", 0) or 0)
         w = min(self.split + 2 * pad, self.ncols)
         c0 = min(max(0, c - pad), self.ncols - w)   # 옆 열이 격자 밖이면 안쪽으로 밀어 폭 유지(pad 0이면 늘 점선 한 칸)
@@ -8902,10 +8902,13 @@ class YTGridZones:
         pad = self.cfg.get("grid_work_lane_pad_cols", 0)
         if pad is None:
             return within or self.cols_of(box)
-        c0 = self._ground_lane(box, cells=True)[0]
-        if within:
-            c0 = min(max(c0, within[0]), max(within[0], within[1] + 1 - self.split))
+        c0 = self._lane_cell(box, within)
         return max(0, c0 - int(pad)), min(self.ncols - 1, c0 + self.split - 1 + int(pad))
+
+    def _lane_cell(self, box, within=None):
+        """상자가 선 점선 칸의 첫 열(_ground_lane cells: 밀리지 않는 쪽 상자 끝 기준). within(차선 열)을 주면 그 차선 안의 칸으로 맞춤."""
+        c0 = self._ground_lane(box, cells=True)[0]
+        return min(max(c0, within[0]), max(within[0], within[1] + 1 - self.split)) if within else c0
 
     def _work_cells(self, cc, rr):
         """작업 칸 W(열 cc × 행 rr)와 옆 위험구역 D(± grid_side_cols 열, ± grid_side_rows 행). 칸을 못 정하면 (None, None)."""
@@ -9432,8 +9435,8 @@ def _selfcheck_hds_work_lane():
         g._scale((1280, 720))
         box = [105 + 100 * k, 200, 195 + 100 * k, 500]   # 점선 k번째 칸(열 2k~2k+1)에 선 YT·착지 상자
         if plc:
-            g.etrk = {1: {"lane": "x", "kind": "chassis", "box": box}}
-        W, D = g._work_cells(g._plc_work_cols("x") if plc else g._work_lane_cols(box), g.rows_of(box))
+            g.etrk = {1: {"lane": f"{2 * k}-{2 * k + 1}", "kind": "chassis", "box": box}}
+        W, D = g._work_cells(g._plc_work_cols(f"{2 * k}-{2 * k + 1}") if plc else g._work_lane_cols(box), g.rows_of(box))
         assert W == D, (pad, k, plc, W, D)
         return W[:2]
 
@@ -9466,6 +9469,21 @@ def _selfcheck_hds_work_lane():
         g.cfg = dict(g.cfg, grid_op_from_yt=False)                                           # 차량진입을 안 쓰는 카메라
         g.update_plc(0.2, drop, [], (1280, 720))
         assert g.view["W"][:2] == want, (lean, g.view["W"])
+    # PLC 방식에서 YT가 보일 때(_plc_work_cols)도 같은 칸: 왼쪽으로 기울어 왼쪽 점선 칸까지 덮은 실린 컨테이너 상자(가운데는 6~7열),
+    # 샤시만 잡힌 상자, 헤드 모두 밀리지 않는 쪽(lean -1이면 오른쪽) 칸. lean 0·+1에서도 차선(6~9열) 밖으로 안 나감. pad 1이면 예전 폭
+    wide, chas, head = [400, 200, 580, 500], [510, 200, 590, 500], [520, 100, 580, 160]
+    for lean in (-1, 0, 1):
+        for kind, box in (("chassis", wide), ("chassis", chas), ("head", head)):
+            g = lgrid(lean)
+            g.etrk = {1: {"lane": "6-9", "kind": kind, "box": box}}
+            c = g._plc_work_cols("6-9")
+            assert c in ((6, 7), (8, 9)) and (lean != -1 or c == (8, 9)), (lean, kind, box, c)
+            assert c == g._work_lane_cols(box, (6, 9)), (lean, kind, c)          # YT를 못 봤을 때의 길과 같은 규칙
+            g.etrk = {}
+            assert g._plc_work_cols("6-9") == c                                 # 안 보이면 마지막으로 정한 칸(그대로)
+            g.cfg = dict(g.cfg, grid_work_lane_pad_cols=1)
+            g.etrk = {1: {"lane": "6-9", "kind": kind, "box": box}}
+            assert g._plc_work_cols("6-9") == (c[0] - 1, c[1] + 1), (lean, kind)
     # 밀리지 않는 쪽 끝이 차선 밖 칸에 걸려도 그 차선 안 칸(226 차선 사이 빈 칸으로 안 나감), 차선을 모르면 F가 놓인 칸
     g = lgrid(1)
     assert g._work_lane_cols([280, 200, 460, 500], (6, 9)) == (6, 7) and g._work_lane_cols([280, 200, 460, 500]) == (4, 5)
