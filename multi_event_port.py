@@ -8384,15 +8384,20 @@ class YTGridZones:
         self.grab_seen = self.flow_land = False
         return True
 
-    def _entry_set(self, lid, on, t, why, note=None, d=None, head_ok=True):
+    def _entry_set(self, lid, on, t, why, note=None, d=None, head_ok=True, boot=False):
         """(grid_entry_state) 차선 lid 차량진입을 켜거나 끔(켤 때 그 차량진입의 진행 방향 d). 끌 때 그 차선 양하작업도 해제."""
         e = self.entry[lid]
         logger.info(f"[YT GRID] {self.name} 차량진입 {'켜짐' if on else '꺼짐'}: 차선 {lid}, 근거({why})"
                     + (f", 진행 방향 {'아래' if d > 0 else '위'}" if on and d else ""))
-        e.update(on=on, dir=d if on else None, head_ok=head_ok, exit={}, back={}, cargo=None, again=None)
+        e.update(on=on, dir=d if on else None, head_ok=head_ok, exit={}, back={}, cargo=None, again=None, boot=boot)
         self.job_done = False   # 차량이 바뀜
         if on:
             e.update(t_on=t, stood=e["stopped"])
+            # 앞 YT의 관측으로 새 차량진입의 작업 구분이 고정되지 않게 비움(216 12/19 23:42: 빈 샤시 YT가 나간 4초 뒤 실은 YT가 들어옴).
+            # 앱 시작 직후 이미 선 YT(boot)는 안 비움: 스프레더에 가린 채 켜지면 작업 뒤 모습으로 고정됨(236 12/21 21:15). 이때 기록은 그 YT
+            # 것만이 아니라 시작 뒤 그 차선 띠의 모든 관측. 설정을 다시 읽어 판정기를 새로 만든 뒤 30초(entry_lost_sec)도 이 길
+            if not boot:
+                self.ytlog.pop(lid, None)
         else:
             e.update(stopped=False, stood=False)
             if self.flow is not None and self.flow[0] == lid:
@@ -8545,7 +8550,7 @@ class YTGridZones:
                 e["stood"] = e["stood"] or e["stopped"]
             if not e["on"]:
                 if e["t_on"] is None and e["stopped"] and t - self.t_start <= lost:
-                    self._entry_set(lid, True, t, f"앱 시작 직후 이미 선 YT({stop_sec:g}초)")
+                    self._entry_set(lid, True, t, f"앱 시작 직후 이미 선 YT({stop_sec:g}초)", boot=True)
             elif t - e["t_on"] > float(cfg.get("entry_max_sec", 600.0)):
                 self._entry_set(lid, False, t, f"최대 유지 {float(cfg.get('entry_max_sec', 600.0)):g}초 넘음")
             elif t - e["seen"] > lost:
@@ -8655,7 +8660,13 @@ class YTGridZones:
                 # 차량진입 동안은 처음 정해진 작업 구분을 고정: 몇 초 None이면 지금 규칙으로 돌아가 216 12/12 02:59·05:16 헤드압착이 다시 켜지고,
                 # 매달린 컨테이너를 YT 위로 잘못 세면 LOAD↔DISCHARGE가 뒤집힘(20ft 들기를 빈 SPREADER로 잡으면 LOAD로 헤드압착 꺼짐, 실은
                 # 컨테이너가 스프레더에 가려 빠지면 DISCHARGE로 양하작업 켜짐). 차량진입이 꺼지면 풂
-                e["cargo"] = e["cargo"] or cargo
+                # 켤 때 기록을 비움(_entry_set). len(ytlog)는 켠 뒤 관측 수가 아니라 마지막 관측 앞 5초 창 안의 수(_yt_log): 넓힌 띠 안의 모든
+                # YT를 세고(옆 차선·아직 안 나간 앞 YT 포함) 헤드만 보인 프레임은 안 셈. DISCHARGE(켜는 쪽)는 첫 판독에서 바로, LOAD(끄는 쪽)는
+                # 관측 10번이 모인 뒤에만 고정하고 그 전에는 None(단계 규칙): 틀린 첫 관측 한 번으로 그 진입 내내 꺼지지 않게. 10은 재생으로 정한
+                # 값이 아닌 잠정값(12/22). cargo == "DISCHARGE" or를 빼면 관측이 드문 진입에서 main보다 덜 켬. PLC 값은 바로 고정.
+                # 앱 시작 직후 이미 선 YT(boot)는 예전대로 첫 판독에서 고정(246 12/20 13:29: 실림 관측 2번 뒤 들어 올려 빈 샤시만 남음)
+                if e["cargo"] is None and (e.get("boot") or cargo == "DISCHARGE" or plc_cargo is not False or len(self.ytlog.get(lane) or ()) >= 10):
+                    e["cargo"] = cargo
                 cargo = e["cargo"]
             for lid, ee in self.entry.items():
                 if ee["again"] == "wait" and lane != lid:
@@ -9655,6 +9666,50 @@ def _selfcheck_hds_work_lane():
         assert inside("traffic", lean=1, grid_person_center=on) == [1, 2], on
         assert inside(None, grid_person_center=on) == [1, 2, 3, 4], on
     return True
+
+
+def _selfcheck_entry_cargo():
+    """자체 검사(앱은 안 부름. 손으로, _selfcheck_hds_work_lane처럼 사본 폴더에서: python3 -c "import multi_event_port as m; m._selfcheck_entry_cargo()"):
+    차량진입을 켤 때 YT 관측 기록 비우기와 작업 구분 처음 값 고정(_entry_set, update)을 실제로 지나는 세 장면(12/22).
+    빈 스프레더가 차선 위에 떠 있고 20ft 실은 YT가 옴. 10Hz."""
+    class _V:
+        lanes = [{"id": 0, "landing": {"40": [505, 200, 595, 500]}, "x_band": [450, 650], "L0": {"40": 300.0}}]
+        loaded_at = grab_model = hit_since = None
+        flow_on = False
+        surely_empty = staticmethod(lambda t: False)
+        rear_unit = staticmethod(lambda box: False)
+
+    def run(scene):
+        v = _V()
+        v.heads, v.bases = {}, {}
+        g = YTGridZones({"bounds": [{"x": 100 + 100 * i, "slope": 0.0} for i in range(11)]}, v,
+                        dict(YT_DEFAULT_CONFIG, grid_op_from_yt=True, grid_entry_state=True), "selfcheck")
+        obj = lambda box, tid, name: _YTObj(box, tid, 0.9, name, TOPDOWN_CLASS_NAMES.index(name))
+        seen = []   # 켠 뒤 프레임마다 (boot, 고정 값, 창 안 관측 수)
+        for i in range(60):
+            t, objs = i / 10, []
+            if scene == "boot":       # 이미 선 YT. 실림 관측 3번 뒤 컨테이너가 가려져 헤드만 보임
+                objs = [obj([520, 520, 580, 580], 1, "YT_HEADER")] + ([obj([505, 200, 595, 500], 2, "CONTAINER_20FT")] if i < 3 else [])
+            else:
+                if scene == "prev" and i < 20:   # 앞 YT의 빈 샤시 관측 20번(움직이는 중이라 시작 직후 길로는 안 켜짐)
+                    objs = [obj([505, 200 + 10 * i, 595, 500 + 10 * i], 9, "YT_CHASSIS_EMPTY")]
+                y = min(30 * (i - 20), 520)     # 2초부터 위 끝에서 들어와 섬
+                if i >= 20:
+                    objs += [obj([520, y, 580, y + 60], 1, "YT_HEADER"), obj([505, y - 320, 595, y - 20], 2, "CONTAINER_20FT")]
+            g.update(t, {"vision": {"state": "EMPTY_HOVER", "lane": 0, "s": 1.5, "grab": False}, "box": None, "driver_heads": []},
+                     objs, (1280, 720))
+            e = g.entry.get(0)
+            if e and e["on"]:
+                seen.append((bool(e.get("boot")), e["cargo"], len(g.ytlog.get(0) or ())))
+        return seen
+
+    # 앱 시작 직후 이미 선 YT: 기록을 안 비우고 관측 3번뿐이어도 켠 프레임에 바로 고정(main과 같음)
+    assert run("boot")[0] == (True, "LOAD", 3), run("boot")[0]
+    for scene in ("enter", "prev"):
+        s = run(scene)
+        assert s[0] == (False, None, 0), (scene, s[0])                                      # 들어와서 켬: 켠 프레임에 기록을 비움
+        assert all(c is None for _, c, n in s if n < 10), (scene, s)   # 관측 10번 전에는 고정 안 함(안 비우면 prev는 켠 프레임에 DISCHARGE)
+        assert [c for _, c, n in s if n >= 10] and all(c == "LOAD" for _, c, n in s if n >= 10), (scene, s)   # 10번 뒤 LOAD
 
 
 class YTDischargeMonitor:
