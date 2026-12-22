@@ -120,6 +120,8 @@ TOPDOWN_MODEL = "TOPDOWN"
 
 # topdown.dxnn 클래스(1280x736). 0~8은 9클래스 모델과 같고, 13클래스 모델(12/10 train_v1)은 9~12를 더 냅니다.
 # 9클래스 모델도 이 이름표로 그대로 돕니다(9~12를 안 낼 뿐). 트위스트락은 cone.dxnn이 찾습니다.
+# 14클래스 모델(12/23 v6·v7)의 13번 EXTRA(비정형 화물)는 판정에 안 써서 이름표에 넣지 않습니다(넣으면 기본 점수 기준이 붙어
+# 판정에 들어옴). load_event_models가 버립니다.
 TOPDOWN_CLASS_NAMES = ("YT_HEADER", "CONTAINER_40FT", "CONTAINER_20FT", "YT_CHASSIS_EMPTY", "YT_CHASSIS_HALF",
                        "TANK_20FT", "SPREADER", "PERSON", "VEHICLE",
                        "GRAB_SPREADER_20FT", "GRAB_SPREADER_40FT", "FLOOR_CONE_GROUP", "GRAB_SPREADER_TWIN")
@@ -130,7 +132,7 @@ TOPDOWN_GRAB = {"GRAB_SPREADER_20FT": "20", "GRAB_SPREADER_40FT": "40", "GRAB_SP
 # 바닥 콘 무더기는 사람 오검출을 막는 네거티브 클래스(12/10 사용자): 점수 기준에 안 넣어 추론에서 버립니다.
 TOPDOWN_NEGATIVE = ("FLOOR_CONE_GROUP",)
 
-# 올린 topdown이 13클래스이고 짐 집은 스프레더 점수 기준이 있으면 True(check_topdown_class_count가 정함): 영상 크레인 상태가
+# 올린 topdown이 13·14클래스이고 짐 집은 스프레더 점수 기준이 있으면 True(check_topdown_class_count가 정함): 영상 크레인 상태가
 # 첫 사이클부터 빈 SPREADER를 빈 스프레더로 봅니다. 9클래스면 False(짐 집은 스프레더를 한 번 보기 전까지 짐 상태 모름).
 TOPDOWN_HAS_GRAB = False
 
@@ -1219,24 +1221,76 @@ class PeriodicWorker:
 # § 나눌 때: dx_engine이 없는 PC에서도 import 되어야 함. check_topdown_class_count가 config의 TOPDOWN_HAS_GRAB을 global로 다시 묶고 yt 섹션이 읽음(나누면 yt가 굳은 값을 봄): RECEIVER_ACTIVE_STREAMING처럼 dict 칸으로 바꿀 것
 # ============================================================================
 def check_topdown_class_count(count):
-    """올린 topdown.dxnn의 클래스 수가 이름표(TOPDOWN_CLASS_NAMES)의 9클래스·13클래스 구성과 맞는지 봅니다. 다르면 클래스
-    번호가 어긋나 YT·사진 블러가 엉뚱한 물체를 보므로 경고합니다(이름표는 그대로). 13클래스인데 짐 집은 스프레더 점수 기준이
+    """올린 topdown.dxnn의 클래스 수가 이름표(TOPDOWN_CLASS_NAMES)의 9클래스·13클래스 구성이나 14클래스(13번 EXTRA는 버림)와 맞는지 봅니다. 다르면 클래스
+    번호가 어긋나 YT·사진 블러가 엉뚱한 물체를 보므로 경고합니다(이름표는 그대로). 13·14클래스인데 짐 집은 스프레더 점수 기준이
     없으면 그 클래스를 버리게 되므로(model_confidences는 파일에 적힌 클래스만 씀) 알려 줍니다."""
     global TOPDOWN_HAS_GRAB
     names = TOPDOWN_CLASS_NAMES
     TOPDOWN_HAS_GRAB = False
-    if count not in (9, len(names)):
+    if count not in (9, len(names), len(names) + 1):
         logger.warning(f"[MODEL] topdown.dxnn 클래스 수({count})가 이름표(9 또는 {len(names)}클래스)와 달라 클래스 번호가 "
-                       f"맞지 않습니다. 9클래스나 13클래스 topdown을 쓰세요.")
+                       f"맞지 않습니다. 9·13·14클래스 topdown을 쓰세요.")
         return
     logger.info(f"[MODEL] topdown 클래스 {count}개: {', '.join(names[:count])}")
-    if count == len(names):
+    if count == len(names) + 1:
+        logger.info(f"[MODEL] 14클래스 topdown: {len(names)}번 EXTRA(비정형 화물)는 판정에 쓰지 않고 버립니다")
+    if count >= len(names):   # 14클래스도 컨테이너를 든 스프레더(9·10·12)는 13클래스와 같음
         table = {str(k).lower() for k in (SYS_CFG["model_confidences"].get(TOPDOWN_MODEL) or {})}
         miss = [n for n in TOPDOWN_GRAB if n.lower() not in table]
         if miss:
-            logger.warning(f"[MODEL] 13클래스 topdown인데 model_confidences.TOPDOWN에 {', '.join(miss)}가 없어 짐 집은 "
+            logger.warning(f"[MODEL] {count}클래스 topdown인데 model_confidences.TOPDOWN에 {', '.join(miss)}가 없어 짐 집은 "
                            f"스프레더를 버립니다. 영상 크레인 상태가 짐 상태를 쓰려면 넣으세요(SPREADER와 같은 값).")
         TOPDOWN_HAS_GRAB = not miss
+
+
+def _selfcheck_topdown_class_count():
+    """자체 검사(앱은 안 부름. 손으로, 사본 폴더에서: python3 -c "import multi_event_port as m; m._selfcheck_topdown_class_count()"):
+    클래스 수만 흉내 낸 가짜 엔진(dx_engine 없이)으로 load_event_models → infer를 9·13·14·15클래스로 지납니다(12/23).
+    후보 셋: 0번 0.9, 9번(GRAB_20FT) 0.8, 마지막 클래스 0.95. 설정에 번호 "13" 기준을 일부러 적어 둡니다."""
+    import types
+    global YoLoDeepX, TOPDOWN_HAS_GRAB
+    real, conf, grab = YoLoDeepX, SYS_CFG["model_confidences"].get(TOPDOWN_MODEL), TOPDOWN_HAS_GRAB
+
+    class _Engine:
+        def __init__(self, n):
+            self.n = n
+
+        def run(self, _):
+            out = np.zeros((1, 4 + self.n, 1000), dtype=np.float32)
+            for i, (cls, score) in enumerate(((0, 0.9), (9, 0.8), (self.n - 1, 0.95))):
+                if cls < self.n:
+                    out[0, :4, i], out[0, 4 + cls, i] = (200 + 300 * i, 300, 100, 100), score
+            return [out]
+
+    def fake(n):
+        class _Fake(real):
+            def __init__(self, *a, **k):
+                self.engine_path, self.output_format, self.max_det, self.match_input_shape = "fake", "yolo", 1000, True
+                self.input_width, self.input_height = 1280, 736
+                self.engines_ref, self.engine_pool = [_Engine(n)], queue.Queue()
+                self.engine_pool.put(self.engines_ref[0])
+        return _Fake
+
+    def run(n, table):
+        global YoLoDeepX
+        SYS_CFG["model_confidences"][TOPDOWN_MODEL], YoLoDeepX = table, fake(n)
+        app = types.SimpleNamespace(event_models={}, models_cfg={TOPDOWN_MODEL: "fake.dxnn"})
+        load_event_models(app, [YT_EVENTS[0]])
+        model = app.event_models[TOPDOWN_MODEL]
+        return TOPDOWN_HAS_GRAB, sorted(int(c) for c in model.infer(np.zeros((720, 1280, 3), np.uint8))[:, 5]), model.class_conf
+
+    try:
+        full = {**{name: 0.25 for name in TOPDOWN_CLASS_NAMES if name not in TOPDOWN_NEGATIVE}, "13": 0.25}
+        nograb = {k: v for k, v in full.items() if k not in TOPDOWN_GRAB}
+        assert run(9, full)[:2] == (False, [0, 8]), run(9, full)
+        g13, c13, t13 = run(13, full)
+        assert (g13, c13) == (True, [0, 9, 12]) and 13 in t13, (g13, c13, t13)
+        g14, c14, t14 = run(14, full)   # 13클래스와 같은 집음, 13번은 "13" 기준이 있어도 안 나옴
+        assert (g14, c14) == (True, [0, 9]) and 13 not in t14, (g14, c14, t14)
+        assert run(13, nograb)[:2] == run(14, nograb)[:2] == (False, [0]), (run(13, nograb), run(14, nograb))
+        assert run(15, full)[0] is False                # 그 밖의 수: 경고하고 집음 끔(지금처럼)
+    finally:
+        SYS_CFG["model_confidences"][TOPDOWN_MODEL], YoLoDeepX, TOPDOWN_HAS_GRAB = conf, real, grab
 
 
 def model_class_names(model_key):
@@ -14214,14 +14268,19 @@ def load_event_models(app, events):
             max_det=1000 if topdown else None,
         )
         if key == TOPDOWN_MODEL:
-            # 올린 topdown이 9클래스(이름표)인지 봅니다. 다르면 클래스 번호가 어긋나 경고합니다.
-            check_topdown_class_count(app.event_models[key].raw_yolo_num_classes())
+            # 올린 topdown이 9·13·14클래스인지 봅니다. 다르면 클래스 번호가 어긋나 경고합니다.
+            count = app.event_models[key].raw_yolo_num_classes()
+            check_topdown_class_count(count)
         if key == SEASIDE_MODEL:
             count = app.event_models[key].raw_yolo_num_classes()
             if count != len(SEASIDE_CLASS_NAMES):   # 다른 모델이면 0번이 사람이 아니라 엉뚱한 물체로 알람함
                 logger.warning(f"[MODEL] SEASIDE 모델 클래스 수({count})가 {len(SEASIDE_CLASS_NAMES)}(사람·볼라드)이 아닙니다. "
                                f"models.SEASIDE 파일을 확인하세요.")
         apply_class_confidences(app.event_models[key], key)
+        if topdown and count == len(TOPDOWN_CLASS_NAMES) + 1:
+            # 14클래스의 13번 EXTRA: 설정에 번호 "13"으로 기준이 적혀 있어도 빼서, infer가 풀자마자 버리게 합니다(적지 않은 클래스는 버림).
+            if app.event_models[key].class_conf.pop(len(TOPDOWN_CLASS_NAMES), None) is not None:
+                logger.info(f"[MODEL] model_confidences.TOPDOWN의 {len(TOPDOWN_CLASS_NAMES)}번 기준은 14클래스 모델에서 쓰지 않습니다")
         # 단말 system_config.json의 점수 기준은 적힌 클래스만 써서, 11/29 전 파일이면 차량이 안 나옵니다.
         if key == HANJIN_MODEL and (NO_HELMET_EVENT in events or NO_VEST_EVENT in events) and not any(
                 name in (SYS_CFG["model_confidences"].get(key) or {}) for name in ("normalvehicle", "trunklinetruck")):
