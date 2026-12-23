@@ -556,16 +556,16 @@ def load_system_config():
         },
         "model_output_formats": {
             "FACE": "ppu",
-            "PLATE": "yolo",
-            "TOPDOWN": "yolo",
+            "PLATE": "raw",
+            "TOPDOWN": "raw",
             "HANJIN_V2": "ppu",
-            "SEASIDE": "yolo",
+            "SEASIDE": "raw",
             "HELMET": "ppu",
-            "VEST": "yolo",
-            "PPE_CROP": "yolo",
-            "SIDE": "yolo",
-            "CONE": "yolo",
-            "CONTAINER_OCR_DET": "yolo"
+            "VEST": "raw",
+            "PPE_CROP": "raw",
+            "SIDE": "raw",
+            "CONE": "raw",
+            "CONTAINER_OCR_DET": "raw"
         },
         # NPU 엔진 수. 엔진 하나는 한 번에 한 장만 처리해(코어 하나), 여러 카메라가 같은 모델을 쓰면 엔진이 많아야 코어
         # 3개를 나눠 씁니다. 엔진마다 NPU 메모리를 따로 씁니다. topdown(YT 카메라 여러 대)·
@@ -1218,7 +1218,7 @@ class PeriodicWorker:
 
 # ============================================================================
 # § [4/20] infer — NPU 추론  (나중 파일: port_cctv/infer.py)
-# § 담은 것: dx_engine 확인(HAS_DX_ENGINE), 모델 경로·출력 형식·클래스 점수 기준, YoLoDeepX, SimpleTracker
+# § 담은 것: dx_engine 확인(HAS_DX_ENGINE), 모델 경로·출력 형식·클래스 점수 기준, NpuModel, SimpleTracker
 # § 쓰는 섹션: 이 섹션보다 위(config, log, util)만
 # § 나눌 때: dx_engine이 없는 PC에서도 import 되어야 함. check_topdown_class_count가 config의 TOPDOWN_HAS_GRAB을 global로 다시 묶고 yt 섹션이 읽음(나누면 yt가 굳은 값을 봄): RECEIVER_ACTIVE_STREAMING처럼 dict 칸으로 바꿀 것
 # ============================================================================
@@ -1250,8 +1250,8 @@ def _selfcheck_topdown_class_count():
     클래스 수만 흉내 낸 가짜 엔진(dx_engine 없이)으로 load_event_models → infer를 9·13·14·15클래스로 지납니다(12/23).
     후보 셋: 0번 0.9, 9번(GRAB_20FT) 0.8, 마지막 클래스 0.95. 설정에 번호 "13" 기준을 일부러 적어 둡니다."""
     import types
-    global YoLoDeepX, TOPDOWN_HAS_GRAB
-    real, conf, grab = YoLoDeepX, SYS_CFG["model_confidences"].get(TOPDOWN_MODEL), TOPDOWN_HAS_GRAB
+    global NpuModel, TOPDOWN_HAS_GRAB
+    real, conf, grab = NpuModel, SYS_CFG["model_confidences"].get(TOPDOWN_MODEL), TOPDOWN_HAS_GRAB
 
     class _Engine:
         def __init__(self, n):
@@ -1267,15 +1267,15 @@ def _selfcheck_topdown_class_count():
     def fake(n):
         class _Fake(real):
             def __init__(self, *a, **k):
-                self.engine_path, self.output_format, self.max_det, self.match_input_shape = "fake", "yolo", 1000, True
+                self.engine_path, self.output_format, self.max_det, self.match_input_shape = "fake", "raw", 1000, True
                 self.input_width, self.input_height = 1280, 736
                 self.engines_ref, self.engine_pool = [_Engine(n)], queue.Queue()
                 self.engine_pool.put(self.engines_ref[0])
         return _Fake
 
     def run(n, table):
-        global YoLoDeepX
-        SYS_CFG["model_confidences"][TOPDOWN_MODEL], YoLoDeepX = table, fake(n)
+        global NpuModel
+        SYS_CFG["model_confidences"][TOPDOWN_MODEL], NpuModel = table, fake(n)
         app = types.SimpleNamespace(event_models={}, models_cfg={TOPDOWN_MODEL: "fake.dxnn"})
         load_event_models(app, [YT_EVENTS[0]])
         model = app.event_models[TOPDOWN_MODEL]
@@ -1292,7 +1292,7 @@ def _selfcheck_topdown_class_count():
         assert run(13, nograb)[:2] == run(14, nograb)[:2] == (False, [0]), (run(13, nograb), run(14, nograb))
         assert run(15, full)[0] is False                # 그 밖의 수: 경고하고 집음 끔(지금처럼)
     finally:
-        SYS_CFG["model_confidences"][TOPDOWN_MODEL], YoLoDeepX, TOPDOWN_HAS_GRAB = conf, real, grab
+        SYS_CFG["model_confidences"][TOPDOWN_MODEL], NpuModel, TOPDOWN_HAS_GRAB = conf, real, grab
 
 
 def model_class_names(model_key):
@@ -1331,7 +1331,7 @@ def class_confidences(model_key):
 
 
 def apply_class_confidences(model, model_key):
-    """모델에 클래스별 기준(YoLoDeepX.class_conf)을 붙이고, 클래스별 기준을 로그 한 줄로 남깁니다."""
+    """모델에 클래스별 기준(NpuModel.class_conf)을 붙이고, 클래스별 기준을 로그 한 줄로 남깁니다."""
     model.class_conf = class_confidences(model_key)
     if not model.class_conf:
         logger.warning(f"[MODEL] {model_key} 점수 기준: model_confidences.{model_key}에 적힌 클래스가 없어 "
@@ -1366,15 +1366,15 @@ try:
 except ImportError:
     logger.warning(" [환경 알림] dx_engine 모듈을 찾을 수 없습니다. 서버(GPU/CPU) 환경으로 간주합니다.")
 
-class YoLoDeepX:
+class NpuModel:
     # 클래스별 점수 기준 {클래스 번호: 기준}(apply_class_confidences). 적지 않은 클래스는 버립니다.
     # None(기준을 붙이지 않은 모델)이면 infer의 conf_override 하나를 모든 클래스에 씁니다.
     class_conf = None
 
-    def __init__(self, engine_path, output_format="yolo", pool_size=1,
+    def __init__(self, engine_path, output_format="raw", pool_size=1,
                  use_ort=None, match_input_shape=False, max_det=None):
         if not HAS_DX_ENGINE:
-            raise RuntimeError("dx_engine is not installed; YoLoDeepX can only run on a DeepX/NPU runtime.")
+            raise RuntimeError("dx_engine is not installed; NpuModel can only run on a DeepX/NPU runtime.")
 
         self.engine_path = engine_path
         self.output_format = self._output_format(output_format)
@@ -1423,10 +1423,12 @@ class YoLoDeepX:
 
     @staticmethod
     def _output_format(output_format):
-        """설정의 출력 형식: "ppu"(장치가 거른 상자 목록) 또는 "yolo"(raw YOLO, 앞 4칸 = 중심 x·y·폭·높이)."""
+        """설정의 출력 형식: "ppu"(장치가 거른 상자 목록) 또는 "raw"(거르지 않은 출력, 앞 4칸 = 중심 x·y·폭·높이)."""
         fmt = str(output_format or "").strip().lower()
-        if fmt not in ("ppu", "yolo"):
-            raise ValueError(f"모델 출력 형식은 ppu 또는 yolo여야 합니다: {output_format!r}")
+        if fmt == "yolo":   # 단말 system_config.json에 남아 있는 raw의 옛 이름
+            fmt = "raw"
+        if fmt not in ("ppu", "raw"):
+            raise ValueError(f"모델 출력 형식은 ppu 또는 raw여야 합니다: {output_format!r}")
         return fmt
 
     def prepare(self, img):
@@ -1481,17 +1483,17 @@ class YoLoDeepX:
         finally:
             self.engine_pool.put(engine)
 
-    def raw_yolo_num_classes(self):
-        """raw YOLO 출력([1, 4+클래스 수, 후보 수])의 클래스 수입니다. topdown·콘 모델이 맞는 모델인지 볼 때 씁니다
+    def raw_num_classes(self):
+        """raw 출력([1, 4+클래스 수, 후보 수])의 클래스 수입니다. topdown·콘 모델이 맞는 모델인지 볼 때 씁니다
         (check_topdown_class_count, ConeObserver). 회색 빈 그림 한 장을 넣어 실제 출력 모양으로 셉니다.
-        raw YOLO가 아니거나 셀 수 없으면 None."""
-        if self.output_format != "yolo" or not self.engines_ref:
+        raw 출력이 아니거나 셀 수 없으면 None."""
+        if self.output_format != "raw" or not self.engines_ref:
             return None
         engine = self.engine_pool.get()
         try:
             blank = np.full((self.input_height, self.input_width, 3), 114, dtype=np.uint8)
             outputs = engine.run([self._prepare_input_tensor(blank)])
-            counts = [count for count in (self._raw_yolo_class_count(np.shape(o)) for o in outputs) if count]
+            counts = [count for count in (self._raw_class_count(np.shape(o)) for o in outputs) if count]
         except Exception as e:
             logger.warning(f"[DeepX] 클래스 수 확인 실패({os.path.basename(self.engine_path)}): {e}")
             return None
@@ -1500,7 +1502,7 @@ class YoLoDeepX:
         return counts[0] if counts else None
 
     @staticmethod
-    def _raw_yolo_class_count(shape):
+    def _raw_class_count(shape):
         dims = [int(x) for x in shape if int(x) > 1]
         if len(dims) == 2 and max(dims) >= 1000 and min(dims) > 4:
             return min(dims) - 4
@@ -1539,7 +1541,7 @@ class YoLoDeepX:
     def _prepare_input_tensor(self, npu_input):
         input_tensor = cv2.cvtColor(npu_input, cv2.COLOR_BGR2RGB)
         # PPU 모델과 topdown은 SDK가 알려 준 입력 모양 [1, 높이, 폭, 3]에 맞춰 배치 차원을 붙입니다.
-        # 그 밖의 raw YOLO 모델(번호판·side·cone)은 HWC 그대로 넣습니다.
+        # 그 밖의 raw 출력 모델(번호판·side·cone)은 HWC 그대로 넣습니다.
         if self.output_format == "ppu" or self.match_input_shape:
             input_tensor = input_tensor[np.newaxis]
         return np.ascontiguousarray(input_tensor, dtype=np.uint8)
@@ -1548,7 +1550,7 @@ class YoLoDeepX:
         try:
             pred = np.array(output_tensor[0])
 
-            # YOLOv8 배열 형태 보정
+            # 모델 출력 배열 형태 보정
             if pred.ndim == 3 and pred.shape[1] < pred.shape[2]:
                 pred = pred.transpose((0, 2, 1))
             if pred.ndim == 3:
@@ -1556,7 +1558,7 @@ class YoLoDeepX:
 
             class_scores = pred[:, 4:]
             if class_scores.shape[1] == 1:
-                # Single-class YOLO heads expose one score column after xywh.
+                # 클래스가 하나인 모델은 xywh 뒤에 점수 칸이 하나뿐입니다.
                 scores = class_scores[:, 0]
                 class_ids = np.zeros(scores.shape, dtype=np.int32)
             else:
@@ -2069,11 +2071,11 @@ class ContainerOcrReader:
         self.cfg = cfg
         # 번호 영역 모델·출력 형식·엔진 수·점수 기준은 models·model_output_formats·model_engine_pool_sizes·
         # model_confidences의 CONTAINER_OCR_DET
-        self.det = YoLoDeepX(resolve_model_path(SYS_CFG["models"]["CONTAINER_OCR_DET"]),
-                             output_format=get_model_output_format("CONTAINER_OCR_DET"),
-                             pool_size=get_model_engine_pool_size("CONTAINER_OCR_DET"))
+        self.det = NpuModel(resolve_model_path(SYS_CFG["models"]["CONTAINER_OCR_DET"]),
+                            output_format=get_model_output_format("CONTAINER_OCR_DET"),
+                            pool_size=get_model_engine_pool_size("CONTAINER_OCR_DET"))
         apply_class_confidences(self.det, "CONTAINER_OCR_DET")
-        count = self.det.raw_yolo_num_classes()
+        count = self.det.raw_num_classes()
         if count is not None and count != len(CONTAINER_OCR_DET_CLASS_NAMES):
             raise RuntimeError(f"번호 영역 모델 {os.path.basename(str(self.det.engine_path))}(클래스 {count}개)이 "
                                f"BIC·TYPE 2클래스 모델이 아닙니다. models.CONTAINER_OCR_DET을 "
@@ -5315,7 +5317,7 @@ class ConeObserver:
     """콘 카메라 화면 검출(side.dxnn: 0 container, 1 tank, 2 spreader, 3 person, 4 YT_HEADER, 7클래스면 5 shelter, 6 chassis)과
     모서리 크롭의 콘 검출(cone.dxnn: 0 콘). 판정에는 컨테이너·탱크만, NG 사진 얼굴 가리기에는 사람만 쓰고, 모든 클래스를 화면에 그립니다.
 
-    두 모델 모두 NPU(YoLoDeepX) raw 출력이어야 합니다. 콘은 0.05 아래 점수까지 판정에 쓰므로
+    두 모델 모두 NPU(NpuModel) raw 출력이어야 합니다. 콘은 0.05 아래 점수까지 판정에 쓰므로
     장치에서 0.25 미만을 버리는 PPU 출력은 쓸 수 없습니다.
     NPU는 한 장씩 차례로 넣으면 코어 하나만 씁니다(컨테이너 58ms, 콘 39ms). 엔진을 여러 개 두고 모서리 크롭을
     스레드로 동시에 넣어, 카메라 여러 대와 크롭 두 장이 코어 3개를 나눠 쓰게 합니다."""
@@ -5330,15 +5332,15 @@ class ConeObserver:
         # 모델·출력 형식·엔진 수·점수 기준은 models·model_output_formats·model_engine_pool_sizes·model_confidences의 SIDE·CONE
         models = SYS_CFG["models"]
         cone_pool = get_model_engine_pool_size("CONE")
-        self.det_container = YoLoDeepX(resolve_model_path(models["SIDE"]),
-                                       output_format=get_model_output_format("SIDE"),
-                                       pool_size=get_model_engine_pool_size("SIDE"))
-        self.det_cone = YoLoDeepX(resolve_model_path(models["CONE"]),
-                                  output_format=get_model_output_format("CONE"), pool_size=cone_pool)
+        self.det_container = NpuModel(resolve_model_path(models["SIDE"]),
+                                      output_format=get_model_output_format("SIDE"),
+                                      pool_size=get_model_engine_pool_size("SIDE"))
+        self.det_cone = NpuModel(resolve_model_path(models["CONE"]),
+                                 output_format=get_model_output_format("CONE"), pool_size=cone_pool)
         apply_class_confidences(self.det_container, "SIDE")
         apply_class_confidences(self.det_cone, "CONE")
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(2, cone_pool), thread_name_prefix="cone-npu")
-        side_count = self.det_container.raw_yolo_num_classes()
+        side_count = self.det_container.raw_num_classes()
         self.has_chassis = side_count == len(SIDE_CLASS_NAMES) and any(
             str(k).lower() == "chassis" for k in (SYS_CFG["model_confidences"].get("SIDE") or {}))
         if side_count not in (None, 5, len(SIDE_CLASS_NAMES)):
@@ -5350,7 +5352,7 @@ class ConeObserver:
                 logger.warning(f"[CONE_NG] {side_count}클래스 side인데 model_confidences.SIDE에 {', '.join(miss)}가 없어 그 클래스를 "
                                f"버립니다(안전모·조끼 샤시·대피소 거르기가 안 됨).")
         cone_name = os.path.basename(str(self.det_cone.engine_path))
-        cone_count = self.det_cone.raw_yolo_num_classes()
+        cone_count = self.det_cone.raw_num_classes()
         self.cone_class = self.CONE_CLASS if cone_count == 1 else None
         logger.info(f"[CONE_NG] 모델 로드: side={os.path.basename(str(self.det_container.engine_path))} "
                     f"cone={cone_name} (엔진 {self.det_container.pool_size}/{cone_pool}, 콘 클래스 {self.cone_class})")
@@ -14267,7 +14269,7 @@ class AppContext:
 
     def __init__(self, models_cfg):
         self.models_cfg = models_cfg     # SYS_CFG["models"](모델 키 -> 파일)
-        self.event_models = {}           # 모델 키 -> YoLoDeepX. 설정된 이벤트가 쓰는 모델만, 실행 중 이벤트가 더해지면 더 올림
+        self.event_models = {}           # 모델 키 -> NpuModel. 설정된 이벤트가 쓰는 모델만, 실행 중 이벤트가 더해지면 더 올림
         self.d_face = None               # 얼굴 가리기 모델(face.dxnn)
         self.d_plate = None              # 번호판 가리기 모델(plate.dxnn)
         self.runtime = {"target_fps": None}   # 메인 스레드와 카메라 워커가 같이 보는 목표 FPS
@@ -14278,7 +14280,7 @@ def load_event_models(app, events):
         if key in app.event_models:
             continue
         topdown = key == TOPDOWN_MODEL
-        app.event_models[key] = YoLoDeepX(
+        app.event_models[key] = NpuModel(
             resolve_model_path(app.models_cfg[key]),
             output_format=get_model_output_format(key),
             pool_size=get_model_engine_pool_size(key),
@@ -14288,10 +14290,10 @@ def load_event_models(app, events):
         )
         if key == TOPDOWN_MODEL:
             # 올린 topdown이 9·13·14클래스인지 봅니다. 다르면 클래스 번호가 어긋나 경고합니다.
-            count = app.event_models[key].raw_yolo_num_classes()
+            count = app.event_models[key].raw_num_classes()
             check_topdown_class_count(count)
         if key == SEASIDE_MODEL:
-            count = app.event_models[key].raw_yolo_num_classes()
+            count = app.event_models[key].raw_num_classes()
             if count != len(SEASIDE_CLASS_NAMES):   # 다른 모델이면 0번이 사람이 아니라 엉뚱한 물체로 알람함
                 logger.warning(f"[MODEL] SEASIDE 모델 클래스 수({count})가 {len(SEASIDE_CLASS_NAMES)}(사람·볼라드)이 아닙니다. "
                                f"models.SEASIDE 파일을 확인하세요.")
@@ -14524,13 +14526,13 @@ def main():
         logger.info(f"DeepX 모델을 NPU 메모리로 할당 중... (설정된 이벤트: {sorted(configured_events)})")
         load_event_models(app, configured_events)
 
-        # 얼굴(face.dxnn, PPU)과 번호판(plate.dxnn, raw YOLO: 앞 4칸이 중심 x·y·폭·높이) 모델.
-        d_face = YoLoDeepX(
+        # 얼굴(face.dxnn, PPU)과 번호판(plate.dxnn, raw 출력: 앞 4칸이 중심 x·y·폭·높이) 모델.
+        d_face = NpuModel(
             resolve_model_path(models_cfg["FACE"]),
             output_format=get_model_output_format("FACE"),
             pool_size=get_model_engine_pool_size("FACE")
         )
-        d_plate = YoLoDeepX(
+        d_plate = NpuModel(
             resolve_model_path(models_cfg["PLATE"]),
             output_format=get_model_output_format("PLATE"),
             pool_size=get_model_engine_pool_size("PLATE")
