@@ -213,6 +213,8 @@ RECEIVER_ACTIVE_SETTINGS = {}      # {관제 이벤트 이름(RECEIVER_EVENT_NAM
 
 # {관제 이벤트 이름: 현장 방송 횟수}(헬스체크 응답 activeSettings soundNum, 0 = 방송 안 함(12/11 사용자), 99 = 무한, 12/10 사용자). 받기 전이면 SITE_SOUND_REPEAT
 RECEIVER_SOUND_NUM = {}
+# {관제 이벤트 이름: 현장 방송 크기 %}(헬스체크 응답 activeSettings volume, 1~100, 12/23). 받기 전이면 단말 site_sound_volume(site_sound_volume)
+RECEIVER_SOUND_VOLUME = {}
 # 관제 activeStreaming(bool, 받기 전 None): 이벤트 영상을 관제로 보내는지. 헬스체크가 ["on"]만 바꾸고 다시 묶지 않아,
 # 나중에 모듈로 나눠도 전송 대기열·녹화기가 같은 dict를 봅니다(전역 global 대신).
 RECEIVER_ACTIVE_STREAMING = {"on": None}
@@ -2681,7 +2683,7 @@ def sip_parse(data):
     return lines[0], headers, body
 
 
-def site_sound_call(speaker, sound, tag, connect_timeout=2.0, repeat=None):
+def site_sound_call(speaker, sound, tag, connect_timeout=2.0, repeat=None, volume=None):
     """스피커에 SIP 전화를 걸어 음성 파일을 SITE_SOUND_REPEAT번 이어서 틀고 끊습니다. 방송을 끝까지 보냈으면 True,
     스피커가 통화 중(SIP 486 Busy)이라 거절했으면 None, 그 밖의 실패는 False.
     connect_timeout(성공 응답 200 OK를 기다리는 시간, 현장 요구 2초, 11/30)이 지나면 세션을 끝냅니다(CANCEL, 늦게 온 200 OK는 ACK·BYE)."""
@@ -2778,7 +2780,7 @@ def site_sound_call(speaker, sound, tag, connect_timeout=2.0, repeat=None):
             logger.warning(f"[SITE SOUND] 스피커가 전화를 거절했습니다(SIP {status}). {tag}")
             speaker_hud(hud, f"SPK {host} FAIL SIP {status}", "fail")
             return False
-        volume = site_sound_volume()
+        volume = site_sound_volume() if volume is None else volume   # 이벤트 방송은 대기열에 넣을 때 정한 크기(play_site_sound)
         # 반복 횟수: 관제 soundNum(이벤트별, site_sound_repeat) 또는 SITE_SOUND_REPEAT. -1(관제 99 = 무한)은 최대 길이까지
         repeat = SITE_SOUND_REPEAT if repeat is None else int(repeat)
         times = f"{SITE_SOUND_MAX_SEC:g}초까지 반복" if repeat < 0 else f"{repeat}번"
@@ -2921,7 +2923,7 @@ def _site_sound_play(speaker, sound, tag, record, retry_busy=False):
     started = time.monotonic()
     hud = ("sip", speaker)
     try:
-        ok = site_sound_call(speaker, sound, tag, repeat=record.get("repeat"))
+        ok = site_sound_call(speaker, sound, tag, repeat=record.get("repeat"), volume=record.get("volume"))
         if ok is None and retry_busy:
             return None
         elapsed = {"elapsed_ms": round((time.monotonic() - started) * 1000)}
@@ -2974,8 +2976,15 @@ def _site_sound_worker(speaker):
             time.sleep(SITE_SOUND_BUSY_RETRY_SEC)
 
 
-def site_sound_volume():
-    """SYS_CFG site_sound_volume(원래 음성의 %, 1~100) → ffmpeg volume 배율(0.01~1). 잘못 적은 값은 경고하고 원래 크기(1)."""
+def site_sound_volume(event_name=None, api_event_type=None):
+    """현장 방송 크기(ffmpeg volume 배율 0.01~1)를 정하는 곳은 여기 하나입니다. 관제 헬스체크 응답의 이벤트별 volume
+    (RECEIVER_SOUND_VOLUME, 원래 음성의 % 1~100)이 있으면 단말 설정 대신 그 값을 씁니다(12/23 기본안 "대신하기").
+    아직 못 받았거나 관제 번호가 없는 이벤트, 이벤트를 안 준 호출은 SYS_CFG site_sound_volume(%, 1~100)이고,
+    잘못 적은 단말 값은 경고하고 원래 크기(1)입니다. 이벤트 찾는 법은 site_sound_repeat와 같습니다."""
+    api_type = api_event_type if api_event_type is not None else (receiver_event_type(event_name) if event_name else None)
+    remote = RECEIVER_SOUND_VOLUME.get(RECEIVER_EVENT_NAMES.get(api_type)) if api_type is not None else None
+    if remote is not None:
+        return remote / 100   # "곱하기"로 바꾸려면 이 줄에서 아래 단말 값에 곱합니다
     value = SYS_CFG.get("site_sound_volume", 100)
     try:
         if not isinstance(value, bool) and 1 <= float(value) <= 100:
@@ -3035,7 +3044,9 @@ def play_site_sound(cctv_id, event_id, event_name=None, api_event_type=None):
         append_event_audit_record(record, stage="site_sound", status="skipped", extra={"reason": "no_sound_for_event"})
         return False
     repeat = site_sound_repeat(event_name, api_event_type)
-    record.update(speaker=speaker, sound=os.path.basename(sound), repeat=repeat)
+    # 크기도 횟수처럼 대기열에 넣을 때 값으로 정합니다(배율 0.01~1, 감사 기록에도 남음)
+    record.update(speaker=speaker, sound=os.path.basename(sound), repeat=repeat,
+                  volume=site_sound_volume(event_name, api_event_type))
     tag = f"event_id={event_id} cam={cctv_id} speaker={speaker} sound={os.path.basename(sound)}"
     if repeat == 0:
         # 관제가 이 이벤트의 방송 횟수(soundNum)를 0으로 주면 현장 스피커로 방송하지 않습니다(12/11 사용자).
@@ -14052,6 +14063,14 @@ class HealthCheckDaemon(PeriodicWorker):
         if any(RECEIVER_SOUND_NUM.get(name) != value for name, value in sound_num.items()):
             RECEIVER_SOUND_NUM.update(sound_num)
             logger.info(f"[Health Check] 관제 현장 방송 횟수(soundNum, 0 = 방송 안 함, 99 = {SITE_SOUND_MAX_SEC:g}초까지 반복): {sound_num}")
+        # 이벤트별 현장 방송 크기 volume(1~100 정수, 12/23). 0·100 초과·숫자 아닌 값은 버리고 전 값(없으면 단말 site_sound_volume):
+        # 틀린 값으로 안전 알람이 조용해지면 안 되고, 방송을 끄는 일은 soundNum 0과 eventStatus false가 맡습니다.
+        volume = {item["eventType"]: item["volume"] for item in (data.get("activeSettings") or [])
+                  if isinstance(item, dict) and isinstance(item.get("eventType"), str)
+                  and isinstance(item.get("volume"), int) and not isinstance(item.get("volume"), bool) and 1 <= item["volume"] <= 100}
+        if any(RECEIVER_SOUND_VOLUME.get(name) != value for name, value in volume.items()):
+            RECEIVER_SOUND_VOLUME.update(volume)
+            logger.info(f"[Health Check] 관제 현장 방송 크기(volume, 원래 음성의 %, 단말 site_sound_volume 대신 씀): {volume}")
         streaming = data.get("activeStreaming")
         if isinstance(streaming, bool) and streaming is not RECEIVER_ACTIVE_STREAMING["on"]:
             RECEIVER_ACTIVE_STREAMING["on"] = streaming
