@@ -6874,6 +6874,9 @@ YT_DEFAULT_CONFIG = {
     "vision_high_fall": 0.03,
     # 헤드압착 셈 이어 세기(초, 12/11 사용자): 셈 조건이 이 시간 이하로 끊겼다 다시 맞으면 처음부터 다시 세지 않고 이어 셈. 0이면 끔.
     "vision_hit_gap_sec": 0.0,
+    # 화면 좌우 끝에 걸린 든 스프레더는 안쪽 끝이 최근 1.5초에 이 px 넘게 안으로 들어올 때만 헤드압착을 셈(12/24 사용자, 236에서 10으로 확인).
+    # 0이면 예전처럼 늘 셈. 236 하루 영상으로만 확인해 기본은 끔, 카메라 지도로 차선 위 컨테이너가 끝에 안 닿는지 본 단말 설정에만 넣음
+    "vision_edge_in_px": 0.0,
     # 헤드를 못 본 YT(12/10 사용자, 3호기 236은 12/09 착지 42번 모두 헤드 못 봄): vision_nohead_chassis를 켜면 그 차선에 선 온 샤시
     # (길이가 40ft 착지 상자 × vision_nohead_full_ratio 이상)의 헤드 쪽 끝(lane_dir: -1 화면 위·왼쪽, 1 아래·오른쪽)보다 F가
     # vision_min_shift × L0 넘게 나가면 셈. 반 길이 물체(20ft·반 샤시)를 기준으로 쓰면 정상 작업에서 약 210px 넘쳐 보여 뺌
@@ -8102,6 +8105,28 @@ class VisionCraneState:
             return True
         return self.s > float(top) and max(v for _, v in h) - self.s <= float(fall)
 
+    def _edge_hold(self, t, width):
+        """화면 좌우 끝에 걸린 채 안쪽으로 들어오지 않는 든 스프레더라 헤드압착을 안 셈(vision_edge_in_px, 12/24 사용자 "끝에 걸린 컨테이너는
+        안쪽으로 들어올 때만"): 마지막으로 본 스프레더가 든 것이고 상자가 좌우 끝(4px)에 닿았는데, 안쪽 끝이 최근 1.5초 가장 바깥이던 자리보다
+        이 px만큼 안으로 오지 않음. 236 12/11 멈춘 조각의 흔들림은 1.5초에 6.9px 이하, 들어오는 스프레더는 초당 11px 이상"""
+        need = float(self.cfg.get("vision_edge_in_px") or 0)
+        if need <= 0 or not self.hist or self.grab_at is None or (self.empty_at is not None and self.empty_at > self.grab_at):
+            return False
+        b = self.hist[-1][5]
+        if b[2] >= width - 4:
+            k, sg = 0, -1.0   # 오른쪽 끝: 안쪽 끝은 x1, 줄면 들어옴
+        elif b[0] <= 4:
+            k, sg = 2, 1.0
+        else:
+            return False
+        past = [sg * x[5][k] for x in self.hist if t - x[0] <= 1.5] + [sg * b[k]]   # 마지막 상자가 창보다 오래됐으면 이동 0
+        hold = sg * b[k] - min(past) < need
+        if hold and not getattr(self, "edge_logged", False):   # 현장에서 규칙이 걸렸는지 보도록 처음 한 번만 남김
+            self.edge_logged = True
+            logger.info(f"[YT] vision {self.name} 화면 끝에 걸린 든 스프레더가 안으로 안 들어와 헤드압착을 안 셈"
+                        f"(vision_edge_in_px {need:g}, 상자 x {b[0]:.0f}~{b[2]:.0f}). 이 로그는 처음 한 번만 남김")
+        return hold
+
     def _descending(self, t, ln):
         """스프레더가 실제로 내려오는 중인지: 최근 4초 중 가장 높던 s보다 pass_chassis_desc_drop 넘게 낮고, 그때부터 차선 쪽 끝이
         차선 쪽으로 같이 움직였음(pass_chassis_desc_move). 지도 값이 없거나 원근 이동이 없는 차선은 s만 봅니다."""
@@ -8174,7 +8199,7 @@ class VisionCraneState:
             moving = (vmove > 0 and head is not None and self.cross_ratio > 1.0 and t - self.heads[ln["id"]][1] <= 0.5
                       and self._head_speed(ln["id"], t, a) > vmove)
             high = self._high_hold(t)   # 높이 매달려만 있음(12/22 FH)
-            if (counting and head_ok and not self.no_crush_empty(t) and not moving and not high
+            if (counting and head_ok and not self.no_crush_empty(t) and not moving and not high and not self._edge_hold(t, frame_size[0])
                     and shift >= float(cfg["vision_min_shift"]) * L0):
                 self.hit_since = self.hit_since if self.hit_since is not None else t
                 hit = {"sec": t - self.hit_since, "box": list(f), "head_box": head, "ioa": round(ioa, 3),
